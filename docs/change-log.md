@@ -1,0 +1,405 @@
+# Change log
+
+A plain-English record of every change made to offserve: what was wanted, how things work now,
+and which files changed. The newest entry is at the top. The rules for writing entries are in
+`CLAUDE.md` at the root of the project.
+
+---
+
+## Phase 2: model registry and deployment manager
+
+**Date and time:** 2026-11-14 20:28 IST
+
+### What the user wanted
+After Phase 1, the only model was written by hand into the Compose file, so adding or changing
+a model meant editing that file and restarting the stack. The user wanted the Phase 2 goal of
+the build plan: manage models with commands that a real person would find easy to use. Register
+the model files they downloaded, start a model with one command, have the platform check first
+that it fits in memory, restart it by itself when it crashes, and have the gateway find the
+running models without a restart. They also asked for tests written from the agreed rules (not
+from the code), clean code where changing one part does not affect the others, clear names, and
+the work done on its own branch.
+
+### Agreed rules
+
+**A. Where models live**
+
+1. You download model files yourself into your models folder (`MODELS_DIR` in `.env`, for example `~/models`). Putting files there does nothing by itself: the platform only knows about models you register with `platform model add`. **(you)**
+2. The control plane can read the models folder but can never change or delete anything in it. **(you)**
+3. When you register a model, you give its path *relative to the models folder*, for example `qwen3-0.6b` or `qwen3-0.6b-gguf/Qwen3-0.6B-Q8_0.gguf`. A path that tries to leave the models folder (for example `../secret` or `/etc/passwd`) is refused with `error: path must be inside the models folder`. **(standard: OWASP path traversal protection)**
+
+**B. Registering a model: `platform model add`**
+
+4. Command: `platform model add <path> --name <name> --version <version> --license <license> [--description <text>]`. **(you)**
+5. A model name may use small letters, numbers, `.`, `-` and `_`, and be up to 64 characters (for example `qwen3-0.6b`). A version follows the same characters, up to 32 (for example `1`, `2`, `2026-11`). Anything else is refused with a message showing the allowed characters. **(suggestion: names appear in URLs, container names and the OpenAI `model` field, so they must be safe in all of them)**
+6. The platform detects the format by itself: a **folder** containing `config.json` and `.safetensors` files → format `safetensors`; a **single `.gguf` file** → format `gguf`; anything else is refused: `error: <path> is not a model: expected a folder with config.json and .safetensors files, or a .gguf file`. **(you)**
+7. If the path doesn't exist: `error: nothing found at <path> in the models folder`. **(suggestion: says exactly what's wrong)**
+8. The platform reads the model's details from its files (layers, KV heads, head size, max context, parameter count, size in bytes). If a needed value is missing (for example a broken `config.json`), the model is refused and the message names the missing value. **(you)**
+9. The platform calculates a SHA-256 hash for every file, reading each file in small chunks so memory use stays low even for big models. **(you)**
+10. Hashing a large model takes time (about 1 to 2 seconds per GB). While it runs, the CLI prints `Reading and hashing files...` and waits for as long as hashing takes, instead of giving up after the CLI's usual 10 seconds. **(suggestion: otherwise registering anything bigger than about 5 GB would always time out)**
+11. On success it prints one summary: name, version, format, size, parameter count, max context, and the hash. Exit code 0. **(you)**
+12. Registering a name and version that already exist is refused: `error: qwen3-0.6b:1 is already registered`, HTTP **409**. This happens even if the files are the same. To register changed files, use a new version. **(you, standard: HTTP 409 Conflict)**
+13. The licence belongs to the model, not to each version. `--license` is required the first time a name is registered. For a new version of an existing model it can be left out. If you give a different licence than the stored one, the version is refused: `error: qwen3-0.6b is registered with license apache-2.0, not mit`. **(suggestion: one model shouldn't silently change its licence between versions)**
+14. The engine comes from the format: `safetensors` runs on **vLLM (GPU)** and `gguf` runs on **llama.cpp (CPU)**. There is no engine option to choose. **(suggestion: there's only one sensible engine per format right now, so a flag would only make mistakes possible)**
+
+**C. Seeing and checking models**
+
+15. `platform model list` shows a table with one row per version: NAME, VERSION, FORMAT, ENGINE, SIZE, LICENSE, ADDED. With nothing registered, it prints only the header. **(you)**
+16. `platform model show <name>:<version>` shows every stored detail, including each file's hash, and whether the version is deployed and in which state. **(you)**
+17. `platform model verify <name>:<version>` hashes the files again and compares: all the same → `ok: all files match`, exit code 0; a file changed → `changed: <file>`, exit code 1; a file is missing → `missing: <file>`, exit code 1. It lists every bad file, not only the first one. **(you)**
+18. Any command given a name or version that isn't registered prints `error: qwen3-0.6b:9 is not registered` (HTTP **404**), exit code 1. **(standard: HTTP 404 Not Found)**
+
+**D. Deleting a model: `platform model delete`**
+
+19. `platform model delete <name>:<version>` removes the version from the platform's records. **It never deletes the files on disk.** The message says so: `deleted qwen3-0.6b:1 from the registry (files in the models folder were not touched)`. **(you; the message is a suggestion, so nobody worries their files are gone)**
+20. Delete is refused while that version is deployed in any state except `stopped`: `error: qwen3-0.6b:1 is deployed (state: ready); run platform undeploy qwen3-0.6b:1 first`, HTTP **409**. **(you)**
+21. When a model's last version is deleted, the model name is removed too, so `model list` no longer shows it. **(suggestion: no empty leftovers)**
+
+**E. Deploying: `platform deploy`**
+
+22. Command: `platform deploy <name>:<version> [--max-model-len N] [--gpu-share F] [--wait] [--timeout DURATION]`. **(you)**
+23. You always refer to a deployment by `<name>:<version>`, for example `platform logs qwen3-0.6b:1`. You never need to copy an ID. **(suggestion: each version has at most one deployment, so the name is enough and easier to type)**
+24. `--max-model-len` (the longest prompt plus answer, in tokens) defaults to 2048, or to the model's own maximum if that's smaller. A value above the model's maximum is refused: `error: qwen3-0.6b:1 supports at most 40960 tokens`. **(suggestion: 2048 is what works on your 4 GB GPU today; the model's own maximum would never fit)**
+25. Before anything starts, the deploy checks that the model's files are still there. If they're missing, it's refused at once and the message names the missing file. **(suggestion: quick, and avoids a confusing crash inside the container)**
+26. For a vLLM deploy, the platform calculates the memory needed: weights + KV cache for `--max-model-len` tokens + fixed overhead. It compares this with the memory this deployment may use: GPU memory (a setting, 4 GB on your laptop) × `--gpu-share` (default 0.6, the value used in Phase 1). **(you)**
+27. If it doesn't fit, the deploy is refused within about a second, with HTTP **422** and a message showing the numbers, for example: `error: qwen3-0.6b:1 does not fit: needs 3.1 GB (weights 1.2 GB + KV cache 1.5 GB + overhead 0.4 GB), but its share of the GPU is 2.4 GB (4 GB × 0.6). Try a smaller --max-model-len or a bigger --gpu-share.` No container is started. **(you; status 422 and the hint are suggestions: 422 means "valid request, can't be done")**
+28. The fit check also counts other GPU deployments that are running. If the shares of all GPU deployments would add up to more than 0.9 of the GPU, the deploy is refused: `error: not enough GPU memory left: qwen3-0.6b:1 already uses 0.6 of the GPU`. **(suggestion: your GPU fits one vLLM model; without this check, a second deploy would pass the fit check and then crash while loading)**
+29. llama.cpp (CPU) models skip the GPU check. They're checked the same way against a CPU memory setting (default 4 GB), and refused with the same kind of message if they don't fit. **(suggestion: a too-big CPU model can use up all of WSL's memory and freeze the whole stack)**
+30. Without `--wait`, the command returns at once with `deploying qwen3-0.6b:1 (state: pending)`, exit code 0. The model keeps starting in the background. **(you)**
+31. With `--wait`, the command waits and shows each new state as it happens (`pending → loading → ready`): `ready` → prints `qwen3-0.6b:1 is ready`, exit code 0; `failed` → prints the reason and the last log lines, exit code 1; still not ready after `--timeout` (default 15 minutes) → `still loading after 15m; it keeps starting in the background. Check: platform status`, exit code 1. **(you; the exit codes and timeout are suggestions, so scripts and the demo can tell success from failure)**
+32. Pressing Ctrl+C during `--wait` only stops the waiting. The deployment keeps starting. **(suggestion: what users expect from tools like `docker compose up -d`)**
+33. Running the same deploy again with the same settings doesn't start a second copy. It prints `qwen3-0.6b:1 is already deployed (state: ready)`, exit code 0. With `--wait`, it waits on the existing deployment. **(you)**
+34. Running the same deploy with **different** settings (for example another `--max-model-len`) is refused: `error: qwen3-0.6b:1 is already deployed with --max-model-len 2048; undeploy it first`, HTTP **409**. **(suggestion: silently ignoring the new value, or silently restarting a working model, would both surprise you)**
+35. Deploying a version that is `stopped` or `failed` starts it again with the given settings and resets its crash count to zero. This is how you retry after fixing a problem. **(suggestion: one clear way to retry)**
+
+**F. States you can see**
+
+36. A deployment is always in exactly one of these states: `pending` (accepted, container not created yet), `loading` (container running, model not answering yet), `ready` (health check passes, receives requests), `restarting` (crashed, waiting before the next try), `failed` (gave up after repeated crashes), `stopping` (being stopped), `stopped` (not running). **(you)**
+37. A deployment becomes `ready` only when its health URL returns HTTP 200. Before that it gets no requests. **(you)**
+38. A deployment that stays in `loading` for more than 10 minutes counts as one failed start (its container is stopped and the restart rules apply). **(suggestion: a model stuck while loading would otherwise show `loading` forever)**
+39. `failed` never changes to `ready` by itself. Only a new `platform deploy` (rule 35) starts it again. **(you)**
+
+**G. Crashes and restarts**
+
+40. If a model's container exits or is killed (for example with `docker kill`), the platform notices within about 5 seconds, shows `restarting`, and starts it again after 10 seconds, then 30, then 60 for the next crashes. **(you)**
+41. After 3 failures within 10 minutes, the deployment becomes `failed`. The last 50 log lines are saved, so you can read them even after the container is gone. **(you)**
+42. A model that runs without crashing for 10 minutes has its crash count reset, so a crash a week later doesn't count toward old ones. **(suggestion: follows from "3 failures in 10 minutes")**
+
+**H. Status and logs**
+
+43. `platform status` shows one row per deployment: MODEL, VERSION, ENGINE, STATE, RESTARTS, SINCE (how long it's been in that state), and REASON (one short line, for `failed` only). With no deployments, it prints only the header. **(you)**
+44. `platform status <name>:<version>` shows one deployment in full, including its settings and, if `failed`, the 50 saved log lines. **(you)**
+45. `platform logs <name>:<version> [--tail N]` prints the model container's last N lines (default 100). For a `failed` deployment whose container is gone, it prints the saved lines and says they are saved lines. For a deployment that was never started: `error: qwen3-0.6b:1 is not deployed`. **(you; `--tail` is a suggestion, because model logs are very long)**
+
+**I. Undeploying: `platform undeploy`**
+
+46. `platform undeploy <name>:<version> [--wait]` stops the model. It prints `stopping qwen3-0.6b:1`. With `--wait`, it returns when the state is `stopped`. **(you)**
+47. Undeploying stops the container right away. Answers still in progress are cut off. This is listed in the known-limits doc. **(suggestion: graceful stopping is Phase 4 work, so this phase only documents it)**
+48. Undeploying something already `stopped` prints `qwen3-0.6b:1 is already stopped`, exit code 0. Undeploying a registered version that was never deployed: `error: qwen3-0.6b:1 is not deployed`, exit code 1. **(suggestion: repeating a stop is harmless; a version never deployed is likely a typo)**
+
+**J. Sending requests through the gateway**
+
+49. Apps still send requests to the same gateway address with the same API keys. Nothing changes for them. **(you)**
+50. The gateway learns about models that become ready, or stop, within about 2 seconds, without restarting. **(you)**
+51. The `model` field in a request is the **registered model name** (for example `qwen3-0.6b` or `qwen3-0.6b-gguf`), not `name:version`. **(you)**
+52. A name with no deployment at all (not registered, or only `stopped`) → HTTP **404** `model_not_found`, as today. **(standard: OpenAI API error format)**
+53. A name that is deployed but has no `ready` copy (for example still loading) → HTTP **503** with code `model_not_ready`, the message `model 'qwen3-0.6b' is not ready yet (state: loading)`, and a `Retry-After: 5` header. **(standard: HTTP 503 and Retry-After, RFC 9110; the code name is a suggestion)**
+54. If two versions of the same name are both `ready`, each request goes to the one with fewer requests in progress. **(you)**
+55. `/v1/models` lists only models with at least one `ready` copy that the API key is allowed to use. **(you)**
+56. The API key rules from Phase 1 still apply: a key may only use its allowed models (otherwise **403**), and team rate limits still apply (**429**). **(you)**
+57. If the control plane stops answering, the gateway keeps serving with the last model list it received. If the gateway starts while the control plane is down, it answers **503** until it gets a first list. **(you)**
+
+**K. Running the stack**
+
+58. `compose.yaml` no longer starts any model. `./dev.sh up` starts the gateway, the control plane and PostgreSQL, and waits only for those. After `up`, it prints the next steps: register a model and deploy it. **(you)**
+59. Registered models and deployments are kept when the stack restarts. After `./dev.sh down` and `./dev.sh up`, every deployment that was running before starts again by itself. Stopped ones stay stopped. **(suggestion: follows from "decisions come from the database")**
+60. `./dev.sh down` also stops and removes all model containers. **(suggestion: model containers aren't part of Compose, so without this they keep running and using the GPU after "down", and Docker can't remove the network they're attached to)**
+61. Restarting only the control plane (`docker restart offserve-controlplane-1`) doesn't stop running models, doesn't start duplicates, and doesn't lose any deployment. The gateway keeps serving while it's down. **(you)**
+62. Model containers are named `offserve-model-<name>-<version>`, so `docker ps` shows clearly what is running. **(suggestion: easy to recognise in `docker ps`)**
+63. Model containers publish no port on your machine. Only the gateway can reach them, over the Compose network. **(suggestion: requests must always go through the gateway's key check)**
+64. Model containers run with the offline settings from Phase 1 (`HF_HUB_OFFLINE=1` and the others), and mount their model files read-only. **(you)**
+
+**L. The second model**
+
+65. A GGUF copy of Qwen3-0.6B (the `Q8_0` file) can be registered as `qwen3-0.6b-gguf` and deployed on the CPU at the same time as the GPU model. Requests reach the right one based on the `model` field. **(you)**
+
+### What changed
+Models are now managed with commands instead of being written into the Compose file.
+
+Before, the stack always started one model, and changing it meant editing `compose.yaml`:
+
+```
+./dev.sh up      # started vLLM with qwen3-0.6b, nothing else possible
+```
+
+Now `./dev.sh up` starts only the platform (gateway, control plane and PostgreSQL), and you
+choose which models run:
+
+```
+platform model add qwen3-0.6b --name qwen3-0.6b --version 1 --license apache-2.0
+platform deploy qwen3-0.6b:1 --wait
+platform status
+```
+
+- **The registry** (the platform's record of models) stores each model version: where its
+  files are, its format, size, parameter count, maximum context, licence, and a SHA-256 hash
+  (a fingerprint of a file's contents) for every file. `platform model verify` checks the
+  fingerprints again later.
+- **The fit check** works out the memory a model needs before anything starts: weights, plus the
+  KV cache (memory the model uses to remember the conversation while answering), plus some
+  overhead. A model that cannot fit is refused at once, with the numbers.
+- **Two engines.** Models in Hugging Face format run on vLLM on the GPU. `.gguf` files run on
+  llama.cpp on the CPU. Both can run at the same time; the `model` field of a request picks one.
+- **The deployment manager** is a loop inside the control plane that runs every 5 seconds. It
+  compares what should run (saved in the database) with what really runs (Docker containers),
+  and takes one step to fix any difference. It marks a model `ready` only when its health check
+  answers, restarts crashed models after 10, 30 and then 60 seconds, and gives up after 3
+  crashes in 10 minutes (state `failed`, with the last 50 log lines saved). It finds its
+  containers by labels, not from memory, so restarting the control plane loses nothing.
+- **The gateway** asks the control plane every 2 seconds which models are ready and where. New
+  models get requests without a restart. A model that is deployed but not ready answers 503
+  with `Retry-After: 5`. If the control plane is down, the gateway keeps using the last list.
+- **`./dev.sh down`** now also removes model containers, and `./dev.sh up` brings back every
+  model that was running before.
+- The platform **never downloads images**, because it must work offline. A missing image makes
+  the deploy fail with the `docker pull` command to run.
+
+A few small details came up while building that the rules did not cover. They follow the
+spirit of the rules and are waiting for the user's confirmation:
+
+- Names and versions must also *start* with a letter or number (so `..` or `-x` are refused).
+- Deploying a version that is still `stopping` is refused (409): "try again in a few seconds".
+- `--gpu-share` on a CPU model is refused instead of ignored, and a share above 0.9 gets its own
+  message.
+- Path and format problems on `model add`, and a missing licence, use HTTP 400.
+- Ctrl+C during `--wait` exits with code 130, the usual code for "stopped by Ctrl+C".
+- A model that is not ready does not use up the team's rate limit.
+- The failed reason reads `failed 3 times in 10 minutes; last: <what happened>`.
+- A model container removed from outside (not crashed) is started again without counting as a
+  crash. This is what makes rule 59 work after `./dev.sh down`.
+- Containers left over from deleted models are removed by the loop.
+
+All tests pass: 49 gateway, 112 control plane (3 of them use real Docker) and 53 CLI tests. The
+whole flow was also checked on the real stack: register, fit check, deploy with `--wait`, chat
+with both models, `docker kill` recovery, control plane restart, `./dev.sh down` and `up`, and
+the smoke test.
+
+### Files changed
+- `controlplane/src/controlplane/features/registry/`: new. The model registry: tables, reading
+  model files (Hugging Face folders and `.gguf` files), hashing, and the add, list, show,
+  verify and delete endpoints.
+- `controlplane/src/controlplane/features/deployments/`: new. Deployments and their states, the
+  fit check, deploy, undeploy, status and logs endpoints, the route list for the gateway, and
+  the loop that keeps containers in line with the database.
+- `controlplane/src/controlplane/runtime/`: new. The one interface for running containers, the
+  Docker version of it, one adapter per engine (vLLM, llama.cpp), and the health check.
+- `controlplane/src/controlplane/core/names.py`, `core/engines.py`, `core/http_errors.py`: new.
+  The allowed spelling of names, which engine runs which format, and one table that turns
+  errors into HTTP status codes.
+- `controlplane/src/controlplane/core/config.py`: new settings for the models folder, memory
+  limits, engine images and the loop.
+- `controlplane/src/controlplane/core/security.py`: a name (`admin`) to record who added a model
+  until named users exist.
+- `controlplane/src/controlplane/main.py`: connects the new parts and starts the loop.
+- `controlplane/migrations/versions/0002_registry_and_deployments.py`: new. Creates the tables
+  for models, versions, files and deployments.
+- `controlplane/pyproject.toml`, `controlplane/uv.lock`: add the `docker` package (to start
+  containers) and `httpx` (for health checks).
+- `controlplane/tests/`: new tests for every rule, a fake Docker, fake health checks, a fake
+  clock and small real model files; the existing fixtures and migration test now cover the new
+  tables.
+- `gateway/src/gateway/features/routing/`: new. The route list from the control plane, and
+  picking the least busy ready copy.
+- `gateway/src/gateway/features/chat/`, `features/models/router.py`, `core/config.py`,
+  `core/upstream.py`, `main.py`: requests go to the copy the route list names instead of one
+  fixed vLLM address; `/v1/models` lists only ready models.
+- `gateway/tests/`: tests for the routing rules; the existing tests use a fake route list.
+- `cli/src/platform_cli/features/models/`, `features/deployments/`: new. The `platform model`
+  commands and `deploy`, `status`, `logs`, `undeploy`.
+- `cli/src/platform_cli/core/`: helpers for `name:version`, durations and sizes, and a client
+  option to wait as long as hashing takes.
+- `cli/src/platform_cli/main.py`: adds the new commands, in the order people use them.
+- `cli/tests/`: tests for the new commands.
+- `deploy/compose/compose.yaml`: vLLM is removed. The control plane gets read-only access to the
+  models folder and access to Docker.
+- `dev.sh`: `up` waits only for the platform and prints the next steps; `down` also removes
+  model containers; the Docker socket's group is found by itself.
+- `.env.example`: explains the models folder and the optional `DOCKER_GID`.
+- `tests/e2e/smoke.sh`: registers and deploys the model before testing, since a fresh stack has
+  none now.
+- `docs/phase-2.md`: new. How to use Phase 2.
+- `docs/known-limits.md`: updated for Phase 2.
+
+---
+
+## Fix the failing gateway checks
+
+**Date and time:** 2026-11-14 16:34 IST
+
+### What the user wanted
+The automatic checks that GitHub runs on every push (CI) were failing for the gateway. The user
+wanted them fixed, so the project shows a green check again and real problems are not hidden
+behind an old failure.
+
+### What changed
+Nothing changes for anyone using the project: the gateway answers exactly as before. The failures
+came from the code-style checker ("lint"), not from the tests. One test file loaded many pieces of
+code it never used (probably copied from another test file), and one line of code was one
+character longer than the project's limit of 100. The unused pieces were removed and the long line
+was split in two. All gateway checks now pass: style, formatting and all 38 tests.
+
+No rules list was needed, because the gateway's behaviour did not change.
+
+### Files changed
+- `gateway/tests/features/models/test_router.py`: removed 22 unused imports (code the file loaded
+  but never used), which the style checker reports as errors.
+- `gateway/src/gateway/features/models/router.py`: split one line that was over the 100-character
+  limit into two shorter lines. The `/v1/models` answer is the same as before.
+
+---
+
+## Project rule: agree on the rules before building
+
+**Date and time:** 2026-11-14 16:22 IST
+
+### What the user wanted
+The user noticed a problem with having an AI write both the code and its tests: the tests tend to
+check what the code happens to do, not what it should do, so a wrong idea can pass its own tests.
+They also asked who decides how every small detail should behave. They wanted a way of working
+where they stay in control of the behaviour, and where tests are built from the agreed behaviour
+instead of from the code or the request.
+
+### What changed
+There is now a fixed order for any change that affects how the project behaves:
+
+1. Claude first writes a short numbered list of **rules**: plain sentences about what a user will
+   see happen, including the unusual cases (duplicates, missing things, bad input). Each rule is
+   marked as coming from the user, from an outside standard, or as Claude's own suggestion.
+2. The user approves the list or changes it. Nothing is built until then, so even the small
+   details become the user's decisions.
+3. Tests are written from the approved rules, at least one per rule, and they check what a user
+   could see from outside.
+4. Only then is the code written, until those tests pass.
+
+Bug fixes start with a rule describing the correct behaviour, and a test that fails before the
+fix. Changes that do not change behaviour, like formatting fixes or docs, skip the list.
+
+Each change-log entry now also has an "Agreed rules" section with the approved list, so the
+reason behind every behaviour can be looked up later.
+
+### Files changed
+- `CLAUDE.md`: added the "agree on the rules before building" steps, and an "Agreed rules"
+  section to the change-log entry format.
+
+---
+
+## Separate commands for teams and keys
+
+**Date and time:** 2026-11-13 21:06 IST
+
+### What the user wanted
+Creating a key was confusing. One command made a key, but it also quietly made a team and
+set that team's rate limit (how many requests the team may send). The rate limit options only
+did something when the team was brand new. For a team that already existed, they were silently
+ignored, and nothing said so. It was also unclear which team a limit belonged to. The user wanted
+the command-line tool to be easier to understand and to follow how production tools are usually
+designed: each command should do one clear job, and nothing should be ignored without a message.
+
+### What changed
+Teams and keys are now managed with **separate commands**, and you make a team before you make
+its keys.
+
+Before:
+```bash
+platform keys create --team demo --burst 5      # made the team (only if new) AND a key
+```
+
+Now:
+```bash
+platform teams create demo --burst 5 --refill-per-second 1   # make the team and set its limit
+platform teams list                                          # see all teams, their limits and how many active keys each has
+platform teams update demo --burst 50                        # change a team's limit at any time
+platform keys create --team demo                             # make a key for a team that already exists
+```
+
+What you will notice:
+- `platform teams create` makes a team. If you leave out the limits, it uses the defaults
+  (20 requests at once, 2 more allowed every second).
+- Creating a team that already exists gives a clear error ("team 'demo' already exists") instead
+  of quietly doing nothing.
+- `platform teams update` changes a team's limit. You can change one value or both. If you give
+  no values, it tells you there is nothing to change. The gateway starts using the new limit
+  within about 5 seconds, without a restart.
+- `platform teams list` shows a table of teams with their limits and the number of keys that
+  still work (revoked keys are not counted).
+- `platform keys create` now only makes keys. If the team does not exist, it says so
+  ("team 'ghost' does not exist; create the team first") and nothing is created. It no longer
+  accepts `--burst` or `--refill-per-second`, so a limit can never be silently ignored again.
+- The control plane (the service the CLI talks to) has matching new web addresses for teams:
+  create, list and update.
+- Teams cannot be renamed or deleted yet; this is noted in the known-limits doc.
+
+### Files changed
+- `controlplane/src/controlplane/features/teams/schemas.py` (new): describes what a "create team"
+  and "update team" request must contain, and what a team looks like in an answer. It also holds
+  the team-name rule (small letters, numbers, `-` and `_`).
+- `controlplane/src/controlplane/features/teams/router.py` (new): the new web addresses for
+  creating, listing and updating teams, with clear errors for "already exists" and "does not exist".
+- `controlplane/src/controlplane/features/teams/service.py`: the database work for teams. It now
+  creates, finds, lists (with key counts) and updates teams. The old "find or quietly create" step
+  was removed.
+- `controlplane/src/controlplane/features/keys/schemas.py`: a key request no longer accepts rate
+  limits, and it uses the shared team-name rule.
+- `controlplane/src/controlplane/features/keys/service.py`: making a key now needs an existing
+  team, and reports clearly when the team is missing.
+- `controlplane/src/controlplane/features/keys/router.py`: turns "team is missing" into a clear
+  "not found" answer.
+- `controlplane/src/controlplane/main.py`: switches on the new team web addresses, protected by
+  the same admin token as the key ones.
+- `controlplane/tests/features/teams/test_router.py` (new): tests every team rule: defaults, custom
+  limits, duplicates, bad input, listing with key counts and updating.
+- `controlplane/tests/features/keys/test_router.py`: key tests now create the team first, check
+  the new "team does not exist" error, and check that rate limits are refused on keys.
+- `controlplane/tests/support.py`: shared test helpers for making a team and a key.
+- `controlplane/tests/test_migrations.py`: this test makes a key, so it now makes the team first.
+- `cli/src/platform_cli/features/teams/commands.py` and `__init__.py` (new): the new
+  `platform teams create | list | update` commands.
+- `cli/src/platform_cli/features/keys/commands.py`: `keys create` lost `--burst` and
+  `--refill-per-second`, and its help now says the team must exist.
+- `cli/src/platform_cli/main.py`: adds the `teams` group to the `platform` command.
+- `cli/src/platform_cli/core/client.py`: one shared helper for calling the control plane and
+  printing errors as a single line, used by both `keys` and `teams`.
+- `cli/src/platform_cli/core/output.py` (new): shared helpers for printing tables and dates, used
+  by both `keys list` and `teams list`.
+- `cli/tests/features/teams/test_commands.py` (new): tests for the new team commands.
+- `cli/tests/features/keys/test_commands.py`: updated for the simpler `keys create`, plus checks
+  that `--burst` is refused and that a missing team shows a clear message.
+- `cli/tests/conftest.py` and `cli/tests/support.py` (new): the fake control plane the CLI tests
+  use, moved here so both test files can share it.
+- `tests/e2e/smoke.sh`: the end-to-end check now creates each team before creating its key.
+- `dev.sh`: the "how to get started" message it prints now creates a team first.
+- `examples/chat.py`: its help message now mentions creating a team first.
+- `docs/phase-1.md`: the "run it" steps now show the team commands.
+- `docs/known-limits.md`: notes that teams cannot be renamed or deleted yet.
+
+---
+
+## Project rule: keep a change log
+
+**Date and time:** 2026-11-13 21:01 IST
+
+### What the user wanted
+The user is learning while building this project. They wanted a simple, readable history of
+every change, so they can always look back and understand what was asked for, how the project
+behaves differently afterwards, and which files were touched and why, without having to read code
+or Git history.
+
+### What changed
+There is now a standing rule for Claude: after every change to the project, add an entry to this
+change log. Each entry has a title, the date and time, what the user wanted, how things work now
+(in simple words, without file names), and a list of the files that changed with the reason for
+each. The newest entry always goes at the top.
+
+### Files changed
+- `CLAUDE.md` (new): the instructions Claude reads at the start of every session. It holds the
+  change-log rule and the exact format for entries.

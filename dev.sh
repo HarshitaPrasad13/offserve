@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Dev helper for the offserve stack (Docker Compose).
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+GATEWAY_URL="http://localhost:8000"
+WAIT_SECONDS=180
+# Every model container the control plane starts carries this label.
+MODEL_LABEL="offserve.managed=true"
+
+usage() {
+  cat <<EOF
+Usage: ./dev.sh <command>
+
+  init            create .env with random secrets (never overwrites)
+  up              build and start the stack, wait until it is ready
+  down            stop the stack and its model containers (data volume is kept)
+  logs [service]  follow logs (all services, or one)
+EOF
+}
+
+compose() {
+  DOCKER_GID="${DOCKER_GID:-$(docker_socket_group)}" \
+    docker compose -p offserve -f deploy/compose/compose.yaml --env-file .env "$@"
+}
+
+# The group that owns the Docker socket as containers see it. The control plane runs as a
+# normal user and needs this group to start model containers. The number differs between
+# machines (Docker Desktop, native Linux), so it is looked up instead of written down.
+docker_socket_group() {
+  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+    postgres:17.11-bookworm stat -c %g /var/run/docker.sock
+}
+
+require_env() {
+  if [[ ! -f .env ]]; then
+    echo "No .env found. Run ./dev.sh init first (or copy .env.example to .env)." >&2
+    exit 1
+  fi
+}
+
+cmd_init() {
+  if [[ -e .env ]]; then
+    echo ".env already exists; not overwriting it." >&2
+    exit 1
+  fi
+  umask 077
+  cat >.env <<EOF
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+GATEWAY_DB_PASSWORD=$(openssl rand -hex 24)
+ADMIN_TOKEN=$(openssl rand -hex 24)
+MODELS_DIR=$HOME/models
+EOF
+  echo "Created .env (MODELS_DIR=$HOME/models; edit it if your model folder is elsewhere)."
+}
+
+cmd_up() {
+  require_env
+  compose up -d --build
+
+  local port controlplane_url
+  port="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
+  controlplane_url="http://127.0.0.1:${port:-8080}"
+
+  echo "Waiting for the gateway and the control plane (up to $((WAIT_SECONDS / 60)) min)..."
+  local start=$SECONDS gateway controlplane
+  while true; do
+    gateway="starting"
+    controlplane="starting"
+    curl -fs -o /dev/null --max-time 3 "$GATEWAY_URL/healthz" && gateway="ok"
+    curl -fs -o /dev/null --max-time 3 "$controlplane_url/healthz" && controlplane="ok"
+    if [[ "$gateway" == "ok" && "$controlplane" == "ok" ]]; then
+      break
+    fi
+    if ((SECONDS - start >= WAIT_SECONDS)); then
+      echo "Timed out: gateway=$gateway controlplane=$controlplane. Check ./dev.sh logs" >&2
+      exit 1
+    fi
+    echo "  $((SECONDS - start))s: gateway=$gateway controlplane=$controlplane"
+    sleep 5
+  done
+
+  cat <<EOF
+
+offserve is up.
+  Gateway (OpenAI API): $GATEWAY_URL/v1
+  Control plane:        $controlplane_url
+
+Use the CLI:
+  export PLATFORM_URL="$controlplane_url"
+  export PLATFORM_ADMIN_TOKEN="\$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)"
+  alias platform='uv run --project cli platform'
+
+Register a model from your models folder, then deploy it (models you deployed
+before start again by themselves):
+  platform model add qwen3-0.6b --name qwen3-0.6b --version 1 --license apache-2.0
+  platform deploy qwen3-0.6b:1 --wait
+
+Create a team and an API key for it:
+  platform teams create demo
+  platform keys create --team demo
+
+Then try it:
+  OFFSERVE_API_KEY=<key> uv run examples/chat.py
+EOF
+}
+
+cmd_down() {
+  require_env
+  # Stop the control plane first, or it would start the model containers again at once.
+  compose stop controlplane
+  local models
+  models="$(docker ps -aq --filter "label=$MODEL_LABEL")"
+  if [[ -n "$models" ]]; then
+    echo "Removing model containers..."
+    # shellcheck disable=SC2086  # one container ID per word
+    docker rm -f $models >/dev/null
+  fi
+  compose down
+}
+
+cmd_logs() {
+  require_env
+  compose logs -f "$@"
+}
+
+case "${1:-}" in
+  init) cmd_init ;;
+  up) cmd_up ;;
+  down) cmd_down ;;
+  logs) shift; cmd_logs "$@" ;;
+  -h | --help | help | "") usage ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac

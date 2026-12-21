@@ -1,0 +1,19 @@
+import typer
+
+from platform_cli.features.deployments import commands as deployments
+from platform_cli.features.keys.commands import app as keys_app
+from platform_cli.features.models.commands import app as models_app
+from platform_cli.features.teams.commands import app as teams_app
+
+# show_locals=False: tracebacks must never print the admin token.
+app = typer.Typer(
+    help="offserve admin CLI.", no_args_is_help=True, pretty_exceptions_show_locals=False
+)
+# Listed in --help in the order people use them: register, deploy, watch, then access.
+app.add_typer(models_app, name="model")
+deployments.register(app)
+app.add_typer(teams_app, name="teams")
+app.add_typer(keys_app, name="keys")
+
+if __name__ == "__main__":
+    app()

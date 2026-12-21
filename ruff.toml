@@ -1,0 +1,10 @@
+# One lint/format config for every component (gateway, controlplane, cli, examples).
+target-version = "py312"
+line-length = 100
+# Our own packages (and test helper modules), so isort groups them as first-party.
+src = ["gateway/src", "gateway/tests", "controlplane/src", "controlplane/tests", "cli/src", "cli/tests"]
+
+[lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+# B008: FastAPI's Depends()/Query() in argument defaults is the intended pattern.
+ignore = ["B008"]

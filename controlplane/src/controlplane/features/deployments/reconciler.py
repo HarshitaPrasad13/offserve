@@ -1,0 +1,214 @@
+"""The deployment manager's loop: make the containers match the database.
+
+Every few seconds, for each deployment, compare what should be running (the database) with
+what is running (the driver), and take one step to close the gap. Every decision is made from
+those two sources, never from memory, so the loop recovers from crashes, including its own.
+A PostgreSQL advisory lock makes sure only one loop works at a time.
+"""
+
+import asyncio
+import contextlib
+import logging
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from controlplane.core.engines import Engine
+from controlplane.features.deployments.models import Deployment
+from controlplane.features.deployments.states import Desired, State, move
+from controlplane.runtime.driver import ContainerStatus, RuntimeDriver, StartFailed
+from controlplane.runtime.engines import EngineAdapter, ServerPlan
+from controlplane.runtime.health import HealthProbe
+
+log = logging.getLogger("controlplane.reconciler")
+
+RECONCILER_LOCK_ID = 7_301_002
+# Waits before restarting after the 1st, 2nd and later crashes in a row (rule 40).
+RESTART_WAITS = (timedelta(seconds=10), timedelta(seconds=30), timedelta(seconds=60))
+# 3 crashes in 10 minutes means failed (rule 41); 10 quiet minutes reset the count (rule 42).
+FAILURE_WINDOW = timedelta(minutes=10)
+FAILURES_BEFORE_GIVING_UP = 3
+STABLE_PERIOD = timedelta(minutes=10)
+# A model still not answering after this long counts as a failed start (rule 38).
+LOADING_TIMEOUT = timedelta(minutes=10)
+SAVED_LOG_LINES = 50
+
+Clock = Callable[[], datetime]
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class Reconciler:
+    def __init__(
+        self,
+        *,
+        engine: AsyncEngine,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        driver: RuntimeDriver,
+        adapters: dict[Engine, EngineAdapter],
+        probe: HealthProbe,
+        host_models_dir: str,
+        clock: Clock = utc_now,
+    ) -> None:
+        self._engine = engine
+        self._sessionmaker = sessionmaker
+        self._driver = driver
+        self._adapters = adapters
+        self._probe = probe
+        self._host_models_dir = host_models_dir
+        self._clock = clock
+
+    async def run_forever(self, interval_seconds: float) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("reconcile pass failed")
+            await asyncio.sleep(interval_seconds)
+
+    async def tick(self) -> bool:
+        """One pass over every deployment. Returns False if another loop holds the lock."""
+        async with self._engine.connect() as lock_conn:
+            got_lock = await lock_conn.scalar(
+                text("SELECT pg_try_advisory_lock(:id)"), {"id": RECONCILER_LOCK_ID}
+            )
+            await lock_conn.commit()
+            if not got_lock:
+                return False
+            try:
+                await self._reconcile_all()
+            finally:
+                await lock_conn.execute(
+                    text("SELECT pg_advisory_unlock(:id)"), {"id": RECONCILER_LOCK_ID}
+                )
+                await lock_conn.commit()
+        return True
+
+    async def _reconcile_all(self) -> None:
+        async with self._sessionmaker() as session:
+            ids = list(await session.scalars(select(Deployment.id)))
+        for deployment_id in ids:
+            try:
+                await self._reconcile_one(deployment_id)
+            except Exception:
+                log.exception("reconcile failed", extra={"deployment_id": str(deployment_id)})
+        await self._remove_orphans({str(i) for i in ids})
+
+    async def _reconcile_one(self, deployment_id: uuid.UUID) -> None:
+        # The row stays locked while this step runs, so a deploy or undeploy arriving at the
+        # same moment waits for it instead of being overwritten.
+        async with self._sessionmaker() as session:
+            deployment = await session.scalar(
+                select(Deployment)
+                .where(Deployment.id == deployment_id)
+                .with_for_update(of=Deployment)
+                .execution_options(populate_existing=True)
+            )
+            if deployment is None:
+                return
+            await self._step(deployment)
+            await session.commit()
+
+    async def _step(self, deployment: Deployment) -> None:
+        now = self._clock()
+        container = await self._driver.inspect(str(deployment.id))
+        state = State(deployment.state)
+
+        if deployment.desired_state == Desired.STOPPED.value:
+            if state is State.STOPPING:
+                await self._driver.remove(str(deployment.id))
+                move(deployment, State.STOPPED, now)
+            return
+
+        if state is State.PENDING:
+            await self._start(deployment, container, now)
+        elif state is State.RESTARTING:
+            if deployment.next_attempt_at is None or now >= deployment.next_attempt_at:
+                await self._start(deployment, container, now)
+        elif state in (State.LOADING, State.READY):
+            await self._watch_running(deployment, container, now)
+
+    async def _watch_running(
+        self, deployment: Deployment, container: ContainerStatus | None, now: datetime
+    ) -> None:
+        state = State(deployment.state)
+        if container is None:
+            # Removed from outside (for example by `./dev.sh down`): not a crash, start again.
+            move(deployment, State.PENDING, now)
+        elif not container.running:
+            await self._fail(
+                deployment, f"the container exited with code {container.exit_code}", now
+            )
+        elif state is State.LOADING:
+            if deployment.base_url and await self._probe(self._health_url(deployment)):
+                move(deployment, State.READY, now)
+            elif now - deployment.state_changed_at > LOADING_TIMEOUT:
+                await self._fail(
+                    deployment, "the model did not become ready within 10 minutes", now
+                )
+        elif deployment.consecutive_failures and now - deployment.state_changed_at >= STABLE_PERIOD:
+            deployment.consecutive_failures = 0
+
+    async def _start(
+        self, deployment: Deployment, leftover: ContainerStatus | None, now: datetime
+    ) -> None:
+        if leftover is not None:
+            await self._driver.remove(str(deployment.id))
+        adapter = self._adapters[Engine(deployment.engine)]
+        plan = self._plan(deployment)
+        try:
+            await self._driver.start(str(deployment.id), adapter.container_spec(plan))
+        except StartFailed as exc:
+            await self._fail(deployment, f"could not start the container: {exc}", now)
+            return
+        deployment.base_url = adapter.base_url(plan)
+        move(deployment, State.LOADING, now)
+
+    async def _fail(self, deployment: Deployment, reason: str, now: datetime) -> None:
+        """Record a crash: save the logs, then wait and restart, or give up (rules 40 to 42)."""
+        logs = await self._driver.logs(str(deployment.id), SAVED_LOG_LINES)
+        await self._driver.remove(str(deployment.id))
+        if logs:
+            deployment.saved_logs = logs
+        recent = [t for t in deployment.failure_times if now - t < FAILURE_WINDOW]
+        deployment.failure_times = [*recent, now]
+        deployment.restart_count += 1
+        deployment.consecutive_failures += 1
+        deployment.base_url = None
+
+        if len(deployment.failure_times) >= FAILURES_BEFORE_GIVING_UP:
+            deployment.reason = (
+                f"failed {FAILURES_BEFORE_GIVING_UP} times in 10 minutes; last: {reason}"
+            )
+            deployment.next_attempt_at = None
+            move(deployment, State.FAILED, now)
+            return
+        wait = RESTART_WAITS[min(deployment.consecutive_failures, len(RESTART_WAITS)) - 1]
+        deployment.reason = reason
+        deployment.next_attempt_at = now + wait
+        move(deployment, State.RESTARTING, now)
+
+    async def _remove_orphans(self, known_ids: set[str]) -> None:
+        """Containers whose deployment no longer exists (for example a deleted model)."""
+        for orphan in await self._driver.managed_deployment_ids() - known_ids:
+            with contextlib.suppress(Exception):
+                await self._driver.remove(orphan)
+
+    def _plan(self, deployment: Deployment) -> ServerPlan:
+        version = deployment.version
+        return ServerPlan(
+            deployment_id=str(deployment.id),
+            model_name=version.name,
+            version=version.version,
+            host_model_path=f"{self._host_models_dir.rstrip('/')}/{version.path}",
+            max_model_len=deployment.max_model_len,
+            gpu_share=deployment.gpu_share,
+        )
+
+    def _health_url(self, deployment: Deployment) -> str:
+        return self._adapters[Engine(deployment.engine)].health_url(self._plan(deployment))

@@ -1,0 +1,96 @@
+# offserve stack: gateway, control plane and PostgreSQL. Run through ./dev.sh (it passes
+# --env-file .env). Models are not listed here: the control plane starts them as their own
+# containers when you run `platform deploy`.
+name: offserve
+
+services:
+  postgres:
+    image: postgres:17.11-bookworm
+    environment:
+      POSTGRES_USER: offserve
+      POSTGRES_DB: offserve
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U offserve -d offserve"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    build: ../../controlplane
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve:${POSTGRES_PASSWORD}@postgres:5432/offserve
+      CONTROLPLANE_GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  controlplane:
+    build: ../../controlplane
+    environment:
+      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve:${POSTGRES_PASSWORD}@postgres:5432/offserve
+      CONTROLPLANE_ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      # Model containers are started by the host's Docker, so their mounts need host paths.
+      CONTROLPLANE_HOST_MODELS_DIR: ${MODELS_DIR:?set MODELS_DIR in .env}
+      # Compose names the default network <project>_default; model containers join it.
+      CONTROLPLANE_DOCKER_NETWORK: offserve_default
+    volumes:
+      # Read-only: the control plane can read and hash model files, never change them.
+      - ${MODELS_DIR}:/models:ro
+      # Full control of Docker, so it can start model containers. Development only:
+      # see docs/known-limits.md. k3s replaces this in Phase 6.
+      - /var/run/docker.sock:/var/run/docker.sock
+    # The socket belongs to a group, not to our non-root user. ./dev.sh finds its number.
+    group_add:
+      - "${DOCKER_GID:?run through ./dev.sh, or set DOCKER_GID to the docker socket's group}"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      # CONTROLPLANE_PORT (optional, in .env) changes the host port if 8080 is taken.
+      - "127.0.0.1:${CONTROLPLANE_PORT:-8080}:8080"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=3)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  gateway:
+    build: ../../gateway
+    environment:
+      GATEWAY_DATABASE_URL: postgresql://offserve_gateway:${GATEWAY_DB_PASSWORD}@postgres:5432/offserve
+      # Asked every 2 seconds which models are ready and where they run.
+      GATEWAY_CONTROLPLANE_URL: http://controlplane:8080
+    # Not on the control plane: if it is down, the gateway keeps its last list of models.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

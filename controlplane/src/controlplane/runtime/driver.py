@@ -1,0 +1,55 @@
+"""The one interface the control plane uses to run model servers.
+
+The deployment manager only talks to `RuntimeDriver`. Docker implements it now; a Kubernetes
+driver can implement the same methods later without the rest of the code changing.
+"""
+
+from dataclasses import dataclass, field
+from typing import Protocol
+
+
+@dataclass(frozen=True)
+class Mount:
+    source: str
+    target: str
+    read_only: bool = True
+
+
+@dataclass(frozen=True)
+class ContainerSpec:
+    """Everything needed to start one model server, independent of where it runs."""
+
+    name: str
+    image: str
+    command: tuple[str, ...]
+    environment: dict[str, str] = field(default_factory=dict)
+    mounts: tuple[Mount, ...] = ()
+    network_alias: str = ""
+    gpu: bool = False
+
+
+@dataclass(frozen=True)
+class ContainerStatus:
+    running: bool
+    exit_code: int | None
+
+
+class StartFailed(Exception):
+    """The container could not be started. The message says why, for the user."""
+
+
+class RuntimeDriver(Protocol):
+    async def start(self, deployment_id: str, spec: ContainerSpec) -> None:
+        """Start a container for the deployment. Raises StartFailed."""
+
+    async def remove(self, deployment_id: str) -> None:
+        """Stop and remove the deployment's container. Does nothing if there is none."""
+
+    async def inspect(self, deployment_id: str) -> ContainerStatus | None:
+        """The container's status, or None if the deployment has no container."""
+
+    async def logs(self, deployment_id: str, tail: int) -> str | None:
+        """The container's last `tail` log lines, or None if it has no container."""
+
+    async def managed_deployment_ids(self) -> set[str]:
+        """Deployment IDs of every container this platform started (found by label)."""

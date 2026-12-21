@@ -1,0 +1,43 @@
+"""Turning the features' own errors into HTTP answers, in one place.
+
+Services raise plain exceptions with a message for the user and know nothing about HTTP.
+This table decides each one's status code; the body is `{"detail": message}`, the same shape
+FastAPI uses for its own errors, so the CLI shows every error the same way.
+"""
+
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+
+from controlplane.features.deployments import errors as deployment_errors
+from controlplane.features.registry import errors as registry_errors
+from controlplane.features.registry.inspection import InspectionError
+
+STATUS_FOR_ERROR: dict[type[Exception], int] = {
+    # Rule 18: unknown names.
+    registry_errors.VersionNotRegistered: status.HTTP_404_NOT_FOUND,
+    deployment_errors.NotDeployed: status.HTTP_404_NOT_FOUND,
+    # Rule 12 and 13: conflicts with what is already stored.
+    registry_errors.VersionAlreadyRegistered: status.HTTP_409_CONFLICT,
+    registry_errors.LicenseMismatch: status.HTTP_409_CONFLICT,
+    registry_errors.VersionInUse: status.HTTP_409_CONFLICT,
+    deployment_errors.SettingConflict: status.HTTP_409_CONFLICT,
+    deployment_errors.StillStopping: status.HTTP_409_CONFLICT,
+    # Input that cannot be used.
+    registry_errors.LicenseRequired: status.HTTP_400_BAD_REQUEST,
+    InspectionError: status.HTTP_400_BAD_REQUEST,
+    # Rules 24 to 29: a valid request that cannot be done.
+    deployment_errors.ContextTooLong: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    deployment_errors.FilesMissing: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    deployment_errors.GpuShareNotForCpu: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    deployment_errors.GpuShareTooBig: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    deployment_errors.DoesNotFit: status.HTTP_422_UNPROCESSABLE_CONTENT,
+}
+
+
+def install_error_handlers(app: FastAPI) -> None:
+    async def handle(request: Request, exc: Exception) -> JSONResponse:
+        code = next(s for cls, s in STATUS_FOR_ERROR.items() if isinstance(exc, cls))
+        return JSONResponse({"detail": str(exc)}, status_code=code)
+
+    for error_class in STATUS_FOR_ERROR:
+        app.add_exception_handler(error_class, handle)

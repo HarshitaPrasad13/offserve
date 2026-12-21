@@ -1,0 +1,106 @@
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import Depends, FastAPI
+
+from controlplane.core.config import Settings
+from controlplane.core.db import create_engine, create_sessionmaker
+from controlplane.core.http_errors import install_error_handlers
+from controlplane.core.security import require_admin
+from controlplane.features.deployments.reconciler import Clock, Reconciler, utc_now
+from controlplane.features.deployments.router import internal_router
+from controlplane.features.deployments.router import router as deployments_router
+from controlplane.features.deployments.service import DeployLimits
+from controlplane.features.keys.router import router as keys_router
+from controlplane.features.registry.router import router as registry_router
+from controlplane.features.teams.router import router as teams_router
+from controlplane.runtime.driver import RuntimeDriver
+from controlplane.runtime.engines import build_adapters
+from controlplane.runtime.health import HealthProbe, http_health_probe
+
+
+def create_app(
+    settings: Settings | None = None,
+    driver: RuntimeDriver | None = None,
+    probe: HealthProbe | None = None,
+    clock: Clock = utc_now,
+) -> FastAPI:
+    """Build the app. Tests pass a fake `driver`, `probe` and `clock` instead of Docker, HTTP
+    and the real time."""
+    # Settings() raises if CONTROLPLANE_ADMIN_TOKEN is missing or too short, so the app refuses
+    # to start without a usable admin token.
+    settings = settings or Settings()
+    engine = create_engine(settings.database_url)
+    sessionmaker = create_sessionmaker(engine)
+    if driver is None:
+        driver = _docker_driver(settings)
+    probe_client = httpx.AsyncClient()
+    reconciler = Reconciler(
+        engine=engine,
+        sessionmaker=sessionmaker,
+        driver=driver,
+        adapters=build_adapters(settings.vllm_image, settings.llamacpp_image),
+        probe=probe or http_health_probe(probe_client),
+        host_models_dir=settings.host_models_dir,
+        clock=clock,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        loop_task = None
+        if settings.reconcile_interval_seconds > 0:
+            loop_task = asyncio.create_task(
+                reconciler.run_forever(settings.reconcile_interval_seconds)
+            )
+        try:
+            yield
+        finally:
+            if loop_task is not None:
+                loop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop_task
+            await probe_client.aclose()
+            await engine.dispose()
+
+    app = FastAPI(title="offserve control plane", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.engine = engine
+    app.state.sessionmaker = sessionmaker
+    app.state.driver = driver
+    app.state.reconciler = reconciler
+    app.state.clock = clock
+    app.state.deploy_limits = DeployLimits.from_gb(
+        gpu_memory_gb=settings.gpu_memory_gb,
+        cpu_memory_gb=settings.cpu_memory_gb,
+        gpu_share_limit=settings.gpu_share_limit,
+        default_gpu_share=settings.default_gpu_share,
+        default_max_model_len=settings.default_max_model_len,
+        gpu_overhead_gb=settings.gpu_overhead_gb,
+        cpu_overhead_gb=settings.cpu_overhead_gb,
+    )
+    install_error_handlers(app)
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    admin = [Depends(require_admin)]
+    for router in (teams_router, keys_router, registry_router, deployments_router):
+        app.include_router(router, prefix="/admin", dependencies=admin)
+    app.include_router(internal_router)
+    return app
+
+
+def _docker_driver(settings: Settings) -> RuntimeDriver:
+    if not settings.host_models_dir:
+        raise RuntimeError(
+            "CONTROLPLANE_HOST_MODELS_DIR is required: the models folder as the Docker host "
+            "sees it (MODELS_DIR in .env)"
+        )
+    # Imported here so tests that pass their own driver do not need Docker at all.
+    from controlplane.runtime.docker_driver import DockerDriver
+
+    return DockerDriver(settings.docker_network)
