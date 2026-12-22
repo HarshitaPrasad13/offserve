@@ -92,6 +92,7 @@ def show(ref: Ref) -> None:
         ("head size", found["head_dim"]),
         ("added", f"{short_time(found['created_at'])} by {found['added_by']}"),
         ("deployed", found["deployment"]["state"] if found["deployment"] else "no"),
+        ("eval score", _eval_score(found.get("eval_score"))),
     ):
         typer.echo(f"  {label + ':':<14}{value}")
     typer.echo("  files:")
@@ -133,3 +134,11 @@ def _print_summary(found: dict[str, Any]) -> None:
         ("sha256", found["sha256"]),
     ):
         typer.echo(f"  {label + ':':<14}{value}")
+
+
+def _eval_score(score: dict[str, Any] | None) -> str:
+    """The latest finished eval run, as `85.0 (general v1, 2026-12-22 19:50)`, or `-`."""
+    if not score:
+        return "-"
+    when = short_time(score["finished_at"])[:16]
+    return f"{score['score']:.1f} ({score['dataset']} v{score['dataset_version']}, {when})"

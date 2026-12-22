@@ -14,6 +14,10 @@ from controlplane.features.deployments.reconciler import Clock, Reconciler, utc_
 from controlplane.features.deployments.router import internal_router
 from controlplane.features.deployments.router import router as deployments_router
 from controlplane.features.deployments.service import DeployLimits
+from controlplane.features.evals import service as evals_service
+from controlplane.features.evals.asker import Asker, http_asker
+from controlplane.features.evals.router import router as evals_router
+from controlplane.features.evals.runner import EvalRunner
 from controlplane.features.keys.router import router as keys_router
 from controlplane.features.metrics.router import router as metrics_router
 from controlplane.features.metrics.service import Metrics
@@ -34,10 +38,11 @@ def create_app(
     driver: RuntimeDriver | None = None,
     probe: HealthProbe | None = None,
     busy_probe: BusyProbe | None = None,
+    eval_asker: Asker | None = None,
     clock: Clock = utc_now,
 ) -> FastAPI:
-    """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe` and `clock` instead of
-    Docker, HTTP and the real time."""
+    """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe`, `eval_asker` and
+    `clock` instead of Docker, HTTP and the real time."""
     # Settings() raises if CONTROLPLANE_ADMIN_TOKEN is missing or too short, so the app refuses
     # to start without a usable admin token.
     settings = settings or Settings()
@@ -60,8 +65,14 @@ def create_app(
         metrics=metrics,
     )
 
+    # Eval cases can take up to a minute each, so they get their own client.
+    eval_client = httpx.AsyncClient()
+    evals = EvalRunner(sessionmaker, eval_asker or http_asker(eval_client), clock)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        async with sessionmaker() as session:
+            await evals_service.fail_interrupted(session, clock())
         loop_task = None
         if settings.reconcile_interval_seconds > 0:
             loop_task = asyncio.create_task(
@@ -74,6 +85,8 @@ def create_app(
                 loop_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await loop_task
+            await evals.close()
+            await eval_client.aclose()
             await probe_client.aclose()
             await engine.dispose()
 
@@ -83,6 +96,7 @@ def create_app(
     app.state.sessionmaker = sessionmaker
     app.state.driver = driver
     app.state.reconciler = reconciler
+    app.state.evals = evals
     app.state.clock = clock
     app.state.metrics = metrics
     app.state.deploy_limits = DeployLimits.from_gb(
@@ -101,7 +115,7 @@ def create_app(
         return {"status": "ok"}
 
     admin = [Depends(require_admin)]
-    for router in (teams_router, keys_router, registry_router, deployments_router):
+    for router in (teams_router, keys_router, registry_router, deployments_router, evals_router):
         app.include_router(router, prefix="/admin", dependencies=admin)
     app.include_router(internal_router)
     app.include_router(metrics_router)

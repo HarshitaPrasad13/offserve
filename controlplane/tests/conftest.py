@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from controlplane.core.config import Settings
 from controlplane.main import create_app
+from fakes.model_server import FakeModelServer
 from fakes.runtime import FakeBusy, FakeClock, FakeDriver, FakeProbe
 from support import alembic
 
@@ -20,7 +21,18 @@ TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 GATEWAY_DB_PASSWORD = "gateway-test-password"
 ADMIN_TOKEN = "test-admin-token-" + "x" * 32
 HOST_MODELS_DIR = "/srv/models"
-ALL_TABLES = "deployments, model_files, model_versions, models, api_keys, teams"
+ALL_TABLES = ", ".join(
+    (
+        "eval_case_results",
+        "eval_runs",
+        "deployments",
+        "model_files",
+        "model_versions",
+        "models",
+        "api_keys",
+        "teams",
+    )
+)
 
 
 @pytest.fixture(scope="session")
@@ -60,6 +72,20 @@ def models_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
+def evals_dir(tmp_path: Path) -> Path:
+    """The golden datasets folder; tests write their own datasets into it."""
+    folder = tmp_path / "evals"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def model_server() -> FakeModelServer:
+    """What the eval runner's chats reach instead of a real model server."""
+    return FakeModelServer()
+
+
+@pytest.fixture
 def driver() -> FakeDriver:
     return FakeDriver()
 
@@ -81,11 +107,12 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def settings(database_url: str, models_dir: Path) -> Settings:
+def settings(database_url: str, models_dir: Path, evals_dir: Path) -> Settings:
     return Settings(
         database_url=database_url,
         admin_token=ADMIN_TOKEN,
         models_dir=str(models_dir),
+        evals_dir=str(evals_dir),
         host_models_dir=HOST_MODELS_DIR,
         reconcile_interval_seconds=0,
     )
@@ -98,13 +125,21 @@ def make_app(
     driver: FakeDriver,
     probe: FakeProbe,
     busy: FakeBusy,
+    model_server: FakeModelServer,
     clock: FakeClock,
 ) -> Callable[..., FastAPI]:
     """A new control plane on the same database and the same (fake) Docker, like a restart."""
 
     def make(**setting_overrides) -> FastAPI:
         app_settings = settings.model_copy(update=setting_overrides)
-        return create_app(app_settings, driver=driver, probe=probe, busy_probe=busy, clock=clock)
+        return create_app(
+            app_settings,
+            driver=driver,
+            probe=probe,
+            busy_probe=busy,
+            eval_asker=model_server,
+            clock=clock,
+        )
 
     return make
 

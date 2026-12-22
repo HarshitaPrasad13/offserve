@@ -20,6 +20,7 @@ class Settings(DatabaseSettings):
 
     # Model registry. models_dir is the models folder as this container sees it (read-only).
     models_dir: str = "/models"
+    evals_dir: str = "/evals"
 
     # Memory available to models, in GB (1 GB = 1024**3 bytes).
     gpu_memory_gb: float = Field(default=4.0, gt=0)

@@ -30,6 +30,8 @@ The vLLM image (`vllm/vllm-openai:v0.33.0`) was not downloaded: it needs an NVID
 | File | Size | SHA-256 |
 | --- | --- | --- |
 | `~/models/qwen3-0.6b-gguf/Qwen3-0.6B-Q8_0.gguf` (from Hugging Face `Qwen/Qwen3-0.6B-GGUF`) | 639,446,688 bytes (609.8 MB as the CLI shows it) | `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031` |
+| `~/models/qwen3-0.6b-gguf/Qwen3-0.6B-Q4_K_M.gguf` (from Hugging Face `unsloth/Qwen3-0.6B-GGUF`, downloaded 2026-12-22 for Phase 4: version 2, the "good" new version) | 396,705,472 bytes (378.3 MiB) | `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` (matches the hash Hugging Face shows) |
+| `~/models/qwen3-0.6b-gguf/Qwen3-0.6B-Q2_K.gguf` (from Hugging Face `unsloth/Qwen3-0.6B-GGUF`, downloaded 2026-12-22 for Phase 4: version 3, the "bad" new version) | 296,238,784 bytes (282.5 MiB) | `26d035ea15c4a2853e8d20ffc56a76f6164e17dbb6c9e532c5766700c404519d` (matches the hash Hugging Face shows) |
 
 ## Measured numbers
 
@@ -64,3 +66,20 @@ benchmark.
 | `failed` to `ready` with one `platform deploy --wait` | 7.3 s | i5-1155G7, llama.cpp CPU |
 | Undeploy of a model started before Phase 4 (no `--metrics`) | `draining` for 64.7 s, then `stopped` with the 60 s limit reason (60 s limit + up to one 5 s loop pass) | i5-1155G7, WSL2 |
 | Undeploy during a 500-token stream (Phase 4 step 1) | the stream finished whole (`[DONE]`) about 13 s after the undeploy; the container was stopped 1.7 s after the stream ended; a new chat 3.4 s after the undeploy got 404 | i5-1155G7, llama.cpp CPU |
+
+## Eval scores (Phase 4 step 2)
+
+Dataset `general` v1 (40 cases, `evals/general/v1.jsonl`), temperature 0, thinking off, 64
+tokens per answer, one case at a time, straight to the model server. Each case is worth 2.5
+points.
+
+| Version | File | Score | Run time | Hardware |
+| --- | --- | --- | --- | --- |
+| `qwen3-0.6b-gguf:1` (baseline) | Q8_0 | general v1: 55.0 (22/40), twice, with the same answer to every case | 16 s, then 9 s | i5-1155G7, llama.cpp CPU |
+| `qwen3-0.6b-gguf:2` | Q4_K_M | general v1: 47.5 (19/40); it misses `fact-05`, `fact-09` and `math-09`, which v1 gets right, and gets nothing right that v1 misses | 11 s | i5-1155G7, llama.cpp CPU |
+| `qwen3-0.6b-gguf:3` | Q2_K | general v1: 12.5 (5/40); 17 cases that v1 passes fail | 22 s | i5-1155G7, llama.cpp CPU |
+| Whole WSL2 in use with v1 and v2 both loaded | | about 2.9 GiB used (2,980 MiB), 4.7 GiB still available | | i5-1155G7, WSL2 |
+
+Gate margin for Phase 4 step 5: **10 points** below the baseline. With v1 at 55.0 the pass mark
+is 45.0, so v2 passes (47.5) and v3 fails (12.5). A 2-point margin would have failed v2 for
+losing a single case (2.5 points).

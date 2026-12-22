@@ -5,6 +5,8 @@ from controlplane.core.db import get_session
 from controlplane.core.security import ADMIN_ACTOR
 from controlplane.features.deployments import service as deployments
 from controlplane.features.deployments.states import State
+from controlplane.features.evals import service as evals
+from controlplane.features.evals.schemas import EvalScore
 from controlplane.features.registry import service
 from controlplane.features.registry.errors import VersionInUse
 from controlplane.features.registry.schemas import (
@@ -26,7 +28,9 @@ def _models_dir(request: Request) -> str:
 
 async def _detail(session: AsyncSession, found) -> ModelVersionDetail:
     return ModelVersionDetail.of_version(
-        found, await deployments.state_of_version(session, found.id)
+        found,
+        await deployments.state_of_version(session, found.id),
+        EvalScore.of(await evals.latest_finished_run(session, found.id)),
     )
 
 

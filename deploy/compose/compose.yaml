@@ -42,6 +42,8 @@ services:
     volumes:
       # Read-only: the control plane can read and hash model files, never change them.
       - ${MODELS_DIR}:/models:ro
+      # Read-only: the golden eval datasets (Phase 4). A used dataset version never changes.
+      - ../../evals:/evals:ro
       # Full control of Docker, so it can start model containers. Development only:
       # see docs/known-limits.md. k3s replaces this in Phase 6.
       - /var/run/docker.sock:/var/run/docker.sock

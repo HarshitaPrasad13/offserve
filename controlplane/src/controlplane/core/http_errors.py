@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from controlplane.features.deployments import errors as deployment_errors
+from controlplane.features.evals import errors as eval_errors
 from controlplane.features.registry import errors as registry_errors
 from controlplane.features.registry.inspection import InspectionError
 
@@ -32,6 +33,14 @@ STATUS_FOR_ERROR: dict[type[Exception], int] = {
     deployment_errors.GpuShareNotForCpu: status.HTTP_422_UNPROCESSABLE_CONTENT,
     deployment_errors.GpuShareTooBig: status.HTTP_422_UNPROCESSABLE_CONTENT,
     deployment_errors.DoesNotFit: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    # Phase 4 evals (eval rules 8, 9, 17 to 19, 24).
+    eval_errors.DatasetNotFound: status.HTTP_404_NOT_FOUND,
+    eval_errors.RunNotFound: status.HTTP_404_NOT_FOUND,
+    eval_errors.NoRuns: status.HTTP_404_NOT_FOUND,
+    eval_errors.DatasetChanged: status.HTTP_409_CONFLICT,
+    eval_errors.NotReady: status.HTTP_409_CONFLICT,
+    eval_errors.AlreadyRunning: status.HTTP_409_CONFLICT,
+    eval_errors.DatasetInvalid: status.HTTP_422_UNPROCESSABLE_CONTENT,
 }
 
 

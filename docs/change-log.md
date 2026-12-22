@@ -6,6 +6,127 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Evals: score a model version on a golden dataset (Phase 4, step 2)
+
+**Date and time:** 2026-12-22 20:38 IST
+
+### What the user wanted
+Before a new model version gets any real traffic, the platform must be able to tell whether it
+answers worse than the old one. The user wanted a "golden dataset": a fixed file of questions
+whose answers a program can check (short facts, sums, yes/no, JSON), and a command that sends
+those questions to one deployed version, scores the answers and stores the result. The score
+of the current version (v1) becomes the baseline that later steps compare new versions with.
+They also wanted the two extra model files that steps 2 to 5 need (a slightly worse Q4 version
+and a much worse Q2 version of the same model) downloaded once, checked against the hashes
+Hugging Face shows, and all three versions scored, so the pass mark for step 5 can be chosen
+from real numbers. The user reviewed the 40 questions before the first run, because a dataset
+may never change once it has been used.
+
+### Agreed rules
+1. `evals/general/v1.jsonl` holds about 40 cases, one JSON object per line, with `id`, `messages`, `check` and `expected`, and an optional `max_tokens`. There are about 10 each of short facts, sums, yes/no questions, and JSON or format answers. (standard: build-plan 4.1)
+2. `check` is one of `exact`, `contains`, `regex` or `json`. (standard: build-plan 4.1)
+3. `exact`: the answer equals `expected` after trimming spaces at both ends and one final period, ignoring case. (suggestion: small models add a period or a capital letter, which is not a wrong answer)
+4. `contains`: the answer contains `expected`, ignoring case. (suggestion)
+5. `regex`: Python `re.search` of `expected` in the answer. (suggestion)
+6. `json`: the answer, with any code fences around it removed, parses as a JSON object, and every field in `expected` has an equal value in it. (suggestion)
+7. Any `<think>…</think>` block is removed from an answer before it is checked. (suggestion: the score is about the answer, not the reasoning)
+8. A dataset version is frozen at its first stored run, because the run stores the file's SHA-256. If the file later differs, `platform eval run` is refused with 409: `dataset general v1 has changed since it was first used; make a new version instead`. (standard: build-plan 4.1; suggestion: enforced by hash)
+9. An invalid dataset file (bad JSON, unknown `check`, duplicate `id`, a missing field) is refused with 422, naming the line number. (suggestion)
+10. `platform eval run NAME:VERSION [--dataset general:1] [--wait]` starts a background run and returns at once. It prints `eval <run id> started on NAME:VERSION (dataset general v1, N cases)`. `--dataset` defaults to the newest version of `general`. (you; standard: build-plan 4.2 and 4.3)
+11. With `--wait`, it returns when the run ends and prints `NAME:VERSION scored 85.0 (34/40) on general v1 in 42 s`. A failed run prints the reason to stderr and exits with code 1. (suggestion: matches `deploy --wait`)
+12. Each case goes straight to that version's model server, not through the gateway: no API key, no rate limit, and nothing counted in the gateway's metrics. (standard: build-plan 4.2)
+13. Each case is sent with `temperature: 0`, thinking off (`chat_template_kwargs: {"enable_thinking": false}`) and `max_tokens` of 64, or the case's own value up to 256. (standard: build-plan 4.2; Qwen3's documented switch for thinking; suggestion: 64)
+14. Cases run one at a time, with a 60 s limit each. A case that times out or gets an HTTP error fails, and the error is stored with it. (suggestion: CPU laptop)
+15. The score is passed cases ÷ all cases × 100, shown with one decimal. (suggestion)
+16. Running the same version twice gives the same score. The live check proves this on v1. (standard: build-plan 4.1)
+17. A run is refused with 409 if the version is not `ready`: `NAME:VERSION is not ready (state: X); deploy it and wait until it is ready` (or `is not deployed`). (suggestion)
+18. A run is refused with 409 if one is already running on that version: `an eval of NAME:VERSION is already running (run <id>)`. (suggestion)
+19. An unknown version or dataset gives 404 with the existing "not registered" message, or `dataset 'x' version N does not exist`. (standard: HTTP)
+20. If the deployment stops being `ready` during a run, the run ends `failed` with the reason `NAME:VERSION stopped being ready during the eval (state: X)`, and no score is stored. (suggestion: a partial score would mislead)
+21. A run still `running` when the control plane starts is marked `failed` with `interrupted by a control plane restart`. (suggestion: simpler than resuming)
+22. Each run stores the model version, the dataset name, version and SHA-256, the state (`running`, `finished` or `failed`), score, passed/total, start and end times, the duration, the reason, and the request settings. (standard: build-plan 4.2)
+23. Each run also stores a result per case: id, check, pass or fail, the answer (first 500 characters) and any error. (standard: build-plan 4.2; suggestion: the 500 characters; these are answers to golden prompts, never user data)
+24. `platform eval show NAME:VERSION` shows the latest run: id, state, dataset, score, passed/total, started, duration and reason. A running run shows `N/M cases done`. A table follows with ID, CHECK, RESULT (`pass` or `FAIL`) and ANSWER (first 60 characters). With no runs, it exits 1 with `error: no eval runs for NAME:VERSION`. (you; standard: build-plan 4.3)
+25. `platform model show NAME:VERSION` gains the line `eval score: 85.0 (general v1, 2026-12-22 19:50)` from the latest finished run, or `eval score: -`. (standard: project-details B, where the registry stores the eval score)
+26. Deleting a model version deletes its eval runs. (suggestion)
+27. The eval endpoints need the admin token, like the other admin endpoints. (standard: the existing admin API)
+28. No new metrics, because a per-version label is not allowed by the label rules. (you)
+29. There are no new images. The stack still starts offline with `./dev.sh up --no-build` once rebuilt. (you)
+30. The `general` v1 baseline for `qwen3-0.6b-gguf:1` is stored during the live check. The v2 and v3 scores are recorded in `docs/inventory.md`. (standard: build-plan 4.3)
+31. `docs/known-limits.md` gets three lines: a restart fails runs in progress, cases run one at a time, and the dataset is read from the repo folder (not from the bundle until Phase 7). (suggestion)
+
+The user also confirmed that `qwen3-0.6b-gguf:2` is the Q4_K_M file (the good new version) and
+`:3` the Q2_K file (the bad one), and reviewed `evals/general/v1.jsonl` before the first run.
+While building, two details came up that the rules did not fix, and the user accepted both
+afterwards: every check (not only `exact`) trims spaces after the think block is removed, and
+`--dataset general` (without a version) means the newest version.
+
+### What changed
+**A golden dataset.** `evals/general/v1.jsonl` has 40 questions: 10 facts ("What is the
+capital of France? Answer with one word."), 10 sums, 10 yes/no questions and 10 JSON or format
+tasks. Each says how its answer is checked: exactly (ignoring capitals and one final full
+stop), by containing a word, by a pattern (a "regular expression"), or as JSON with the right
+fields. Once a dataset version has been used, it is frozen: if the file changes, a new run is
+refused with `dataset general v1 has changed since it was first used; make a new version
+instead`. A changed dataset goes in a new file, `v2.jsonl`.
+
+**Scoring a version.**
+
+```
+$ platform eval run qwen3-0.6b-gguf:1 --wait
+eval 9ad53118-… started on qwen3-0.6b-gguf:1 (dataset general v1, 40 cases)
+qwen3-0.6b-gguf:1 scored 55.0 (22/40) on general v1 in 16 s
+```
+
+Without `--wait` it returns at once and the run carries on in the background. The questions go
+straight to that version's own model server, not through the gateway, so the score belongs to
+exactly that version, needs no API key, and does not appear in the gateway's numbers. Each
+question is asked one at a time, with temperature 0 (the model always picks its most likely
+word, so answers repeat) and with Qwen3's "thinking" switched off. The version must be `ready`;
+otherwise the run is refused, for example
+`qwen3-0.6b-gguf:2 is not ready (state: stopped); deploy it and wait until it is ready`. If the
+model stops during a run, or the control plane restarts, the run is marked `failed` with the
+reason and gets no score.
+
+**Looking at the results.** `platform eval show qwen3-0.6b-gguf:1` shows the latest run (its
+score, dataset, start time and duration) and a table of every question: its check, `pass` or
+`FAIL`, and the start of the model's answer. `platform model show qwen3-0.6b-gguf:1` now has
+the line `eval score:   55.0 (general v1, 2026-12-22 15:06)`.
+
+**The scores.** v1 (Q8_0) scored 55.0 (22/40) twice in a row, with the same answer to every
+question. v2 (Q4_K_M) scored 47.5 (19/40): it misses 3 questions v1 gets right. v3 (Q2_K)
+scored 12.5 (5/40). One question is worth 2.5 points. Most of v1's misses are real mistakes of
+a very small model with thinking off (for example `Tokyo` for "In which country is Tokyo?"),
+and a few are right answers in the wrong form (`7 + 8 = 15` instead of `15`).
+Three math questions are marked wrong this way; a later version of the dataset should accept
+the right number anywhere in the answer. From these scores the user set the step 5 pass mark:
+at most 10 points below the baseline (45.0 for now), which v2 passes and v3 fails.
+
+**New files on disk** (not in git): `Qwen3-0.6B-Q4_K_M.gguf` and `Qwen3-0.6B-Q2_K.gguf` in
+`~/models/qwen3-0.6b-gguf/`, from `unsloth/Qwen3-0.6B-GGUF`. Their SHA-256 matched the hashes
+Hugging Face shows; sizes and hashes are in `docs/inventory.md`.
+
+### Files changed
+- `evals/general/v1.jsonl`: new. The 40-question golden dataset.
+- `controlplane/src/controlplane/features/evals/`: new. Reading and checking datasets (`dataset.py`), checking answers (`checks.py`), sending one question to a model server (`asker.py`), starting and reading runs (`service.py`), running the questions in the background (`runner.py`), the tables (`models.py`), the API (`router.py`, `schemas.py`) and its error messages (`errors.py`).
+- `controlplane/migrations/versions/0004_eval_runs.py`: new. The two tables for runs and per-question results, with at most one running eval per version.
+- `controlplane/src/controlplane/main.py`: adds the eval API and the background runner, and marks runs left running by a stopped control plane as failed at start-up.
+- `controlplane/src/controlplane/core/config.py`: the `CONTROLPLANE_EVALS_DIR` setting (default `/evals`).
+- `controlplane/src/controlplane/core/http_errors.py`: the status codes of the eval errors.
+- `controlplane/src/controlplane/features/registry/router.py`, `controlplane/src/controlplane/features/registry/schemas.py`: a model version's details include its latest eval score.
+- `cli/src/platform_cli/features/evals/`: new. `platform eval run` and `platform eval show`.
+- `cli/src/platform_cli/main.py`: adds the `eval` commands.
+- `cli/src/platform_cli/features/models/commands.py`: the `eval score` line in `platform model show`.
+- `deploy/compose/compose.yaml`: gives the control plane the `evals` folder, read-only, at `/evals`.
+- `controlplane/tests/features/evals/test_evals.py`, `controlplane/tests/features/evals/test_asker.py`, `cli/tests/features/evals/test_commands.py`: new. Tests for rules 1 to 15 and 17 to 28.
+- `controlplane/tests/fakes/model_server.py`: new. A stand-in model server that answers each question from a table.
+- `controlplane/tests/conftest.py`, `controlplane/tests/support.py`: the stand-in, a datasets folder per test, and helpers to write datasets and start runs.
+- `tests/e2e/rollouts-config.sh`: checks rules 29 to 31 (the read-only folder, no new images, the scores in the inventory, the known limits).
+- `docs/known-limits.md`: a restart fails runs in progress, one question at a time, datasets read from the repository folder, and the three math questions that fail right answers.
+- `docs/inventory.md`: the two new model files (source, size, hash), the three scores, memory with v1 and v2 loaded, and the 10-point gate margin for step 5.
+
+---
+
 ## Draining: undeploy lets running answers finish (Phase 4, step 1)
 
 **Date and time:** 2026-12-22 19:42 IST

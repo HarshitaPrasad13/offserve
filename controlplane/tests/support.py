@@ -79,3 +79,32 @@ async def routes(client: AsyncClient) -> list[dict]:
     response = await client.get("/internal/routes", headers={"Authorization": ""})
     assert response.status_code == 200, response.text
     return response.json()["data"]
+
+
+def write_dataset(evals_dir: Path, name: str, version: int, cases: list[dict]) -> Path:
+    """A golden dataset file, one JSON object per line, where the control plane looks."""
+    import json
+
+    folder = evals_dir / name
+    folder.mkdir(exist_ok=True)
+    path = folder / f"v{version}.jsonl"
+    path.write_text("".join(json.dumps(case) + "\n" for case in cases))
+    return path
+
+
+def case(case_id: str, question: str, check: str, expected, **extra) -> dict:
+    return {
+        "id": case_id,
+        "messages": [{"role": "user", "content": question}],
+        "check": check,
+        "expected": expected,
+        **extra,
+    }
+
+
+async def start_eval(client: AsyncClient, name: str, version: str, **body) -> Response:
+    return await client.post("/admin/evals", json={"name": name, "version": version, **body})
+
+
+async def latest_eval(client: AsyncClient, name: str, version: str) -> Response:
+    return await client.get(f"/admin/evals/{name}/{version}/latest")

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Checks Phase 4 (safe rollouts) files without starting anything.
 # Step 1 (draining) rule 17: the docs record the fixed limit, the new one, and the 503 change.
+# Step 2 (evals) rules 29 to 31: the golden datasets folder is mounted read-only, no new
+# images, the eval scores are recorded, and the new limits are written down.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -33,5 +35,59 @@ if grep -q 'model_failed' "$VERIFY" && grep -qi 'without `Retry-After`' "$VERIFY
 else
   fail "drain rule 17: the verification doc notes the new 503 for failed models"
 fi
+
+# The Compose file as Docker reads it, with dummy values for the required settings.
+CONFIG="$(
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+    GRAFANA_ADMIN_PASSWORD=dummy-for-checks docker compose -p offserve \
+    -f deploy/compose/compose.yaml --env-file /dev/null config --format json
+)"
+
+MOUNT="$(python3 -c '
+import json, os, sys
+cp = json.loads(sys.argv[1])["services"]["controlplane"]
+evals = os.path.realpath("evals")
+found = [v for v in cp.get("volumes", []) if v.get("target") == "/evals"]
+ok = len(found) == 1 and found[0].get("source") == evals and found[0].get("read_only") is True
+print("ok" if ok else json.dumps(found))
+' "$CONFIG")"
+if [[ "$MOUNT" == ok ]]; then
+  pass "eval rule 29: the control plane gets the evals folder read-only at /evals"
+else
+  fail "eval rule 29: the control plane gets the evals folder read-only at /evals ($MOUNT)"
+fi
+
+IMAGES="$(python3 -c '
+import json, sys
+services = json.loads(sys.argv[1])["services"]
+print(" ".join(sorted(s["image"] for s in services.values() if "image" in s and "build" not in s)))
+' "$CONFIG")"
+EXPECTED_IMAGES="grafana/grafana:13.4.0 postgres:17.11-bookworm prom/prometheus:v3.17.0"
+if [[ "$IMAGES" == "$EXPECTED_IMAGES" ]]; then
+  pass "eval rule 29: no new images"
+else
+  fail "eval rule 29: no new images (got: $IMAGES)"
+fi
+
+INVENTORY=docs/inventory.md
+missing=""
+for v in 1 2 3; do
+  grep -qE "qwen3-0\.6b-gguf:$v.*general v1.*[0-9]+\.[0-9] \([0-9]+/[0-9]+\)" "$INVENTORY" ||
+    missing="$missing :$v"
+done
+if [[ -z "$missing" ]]; then
+  pass "eval rule 30: the inventory records the general v1 scores of versions 1, 2 and 3"
+else
+  fail "eval rule 30: the inventory records the general v1 scores (missing$missing)"
+fi
+
+for pattern in "restart.*eval run|eval run.*restart" "one case at a time|one at a time" \
+  "dataset.*(repo|repository)"; do
+  if grep -iqE "^- \*\*.*($pattern)" "$LIMITS"; then
+    pass "eval rule 31: known limits mention: $pattern"
+  else
+    fail "eval rule 31: known limits mention: $pattern"
+  fi
+done
 
 exit "$FAILED"
