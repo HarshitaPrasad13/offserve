@@ -140,6 +140,13 @@ cmd_up() {
     sleep 5
   done
 
+  # Prometheus reads its config and alert rules only when it starts or is told to reload. A
+  # container that `up` did not recreate would keep the old ones, so tell it every time.
+  if ! compose kill -s SIGHUP prometheus >/dev/null 2>&1; then
+    echo "error: could not tell Prometheus to reload its config; check ./dev.sh logs prometheus" >&2
+    exit 1
+  fi
+
   cat <<EOF
 
 offserve is up.

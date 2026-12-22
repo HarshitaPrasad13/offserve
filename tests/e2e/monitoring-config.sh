@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks the monitoring setup in the Compose file and config files, without starting anything.
 # Phase 3 step 2 rules 1-3, 9-13 and 15; step 3 rules 1-13 and 15 (not 5's live part, not 14);
-# step 6 rules 10 and 12.
+# step 6 rules 10 and 12; step 7 rules 1-12, 14 and 15 (step 7 rule 1 replaces step 3 rule 7's
+# "one graph"; the step 7 mount of the whole folder replaces step 2 rule 3's single file).
 # Needs Docker and the prom/prometheus image. Never prints a password.
 set -euo pipefail
 
@@ -48,12 +49,14 @@ check "step 2 rule 2: port 9090 is published on 127.0.0.1 only" \
   '[["127.0.0.1", "9090", 9090]]' \
   "$(prom '[[p.get("host_ip"), p.get("published"), p.get("target")] for p in s.get("ports", [])]')"
 
-check "step 2 rule 3: the config file from the repo is mounted read-only" \
-  '[["/etc/prometheus/prometheus.yml", true]]' \
+# The whole folder is mounted (not single files), so a file replaced by git or an editor is
+# seen by Prometheus at its next reload.
+check "step 2 rule 3 and step 7 rule 7: the config folder from the repo is mounted read-only" \
+  '[["/etc/prometheus", true]]' \
   "$(prom '[[v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["type"] == "bind"]')"
 case "$(prom '[v["source"] for v in s.get("volumes", []) if v["type"] == "bind"]')" in
-  *deploy/compose/prometheus/prometheus.yml*) pass "step 2 rule 3: the mounted file is deploy/compose/prometheus/prometheus.yml" ;;
-  *) fail "step 2 rule 3: the mounted file is deploy/compose/prometheus/prometheus.yml" ;;
+  *'deploy/compose/prometheus"]') pass "step 2 rule 3: the mounted folder is deploy/compose/prometheus" ;;
+  *) fail "step 2 rule 3: the mounted folder is deploy/compose/prometheus" ;;
 esac
 if [[ -f deploy/compose/prometheus/prometheus.yml ]] &&
   docker run --rm -v "$PWD/deploy/compose/prometheus:/cfg:ro" --entrypoint promtool \
@@ -184,16 +187,70 @@ else
   fail "step 3 rule 6: data source file: Prometheus, http://prometheus:9090, default, not editable"
 fi
 
-check "step 3 rule 7: dashboard file: offserve, one graph of requests per second" \
-  '["offserve", [["timeseries", "Gateway requests per second", "sum(rate(gateway_requests_total[1m]))"]]]' \
+# Step 7 rules 1 to 5 (replacing step 3 rule 7's single graph): the dashboard's settings, then
+# every panel in order as [type, title, unit, queries].
+check "step 7 rule 1: dashboard offserve, read-only, refreshes every 30 s, last hour" \
+  '["offserve", "offserve", false, "30s", "now-1h"]' \
+  "$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(json.dumps([d.get("uid"), d.get("title"), d.get("editable"), d.get("refresh"), d.get("time", {}).get("from")]))' "$GRAFANA_DIR/dashboards/offserve.json" 2>/dev/null || echo "no file")"
+EXPECTED_PANELS="$TMP/panels.json"
+cat >"$EXPECTED_PANELS" <<'JSON'
+[
+  ["timeseries", "Requests per second by model", "reqps", ["sum by (model) (rate(gateway_requests_total[1m]))"]],
+  ["timeseries", "Requests per second by team", "reqps", ["sum by (team) (rate(gateway_requests_total[1m]))"]],
+  ["timeseries", "Errors per second by model", "reqps", ["sum by (model) (rate(gateway_server_errors_total[1m]))", "sum by (model) (rate(gateway_client_errors_total[1m]))"]],
+  ["timeseries", "Errors per second by team", "reqps", ["sum by (team) (rate(gateway_server_errors_total[1m]))", "sum by (team) (rate(gateway_client_errors_total[1m]))"]],
+  ["timeseries", "Server error rate by model", "percentunit", ["sum by (model) (rate(gateway_server_errors_total[1m])) / sum by (model) (rate(gateway_requests_total[1m]))"]],
+  ["timeseries", "p95 request duration by model", "s", ["histogram_quantile(0.95, sum by (le, model) (rate(gateway_request_duration_seconds_bucket[5m])))"]],
+  ["timeseries", "p95 request duration by team", "s", ["histogram_quantile(0.95, sum by (le, team) (rate(gateway_request_duration_seconds_bucket[5m])))"]],
+  ["timeseries", "p95 time to first token by model", "s", ["histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_to_first_token_seconds_bucket[5m])))"]],
+  ["timeseries", "Median writing speed by model", "suffix: tokens/s", ["histogram_quantile(0.5, sum by (le, model) (rate(gateway_tokens_per_second_bucket[5m])))"]],
+  ["timeseries", "Tokens written per second by model", "suffix: tokens/s", ["sum by (model) (rate(gateway_completion_tokens_total[1m]))"]],
+  ["timeseries", "Deployments by state", "short", ["sum by (state) (controlplane_deployments)"]],
+  ["timeseries", "Restarts by model (last 5 minutes)", "short", ["sum by (model) (increase(controlplane_restarts_total[5m]))"]],
+  ["timeseries", "Deployment loop errors per second", "short", ["rate(controlplane_reconcile_errors_total[1m])"]],
+  ["timeseries", "p95 deployment loop round time", "s", ["histogram_quantile(0.95, sum by (le) (rate(controlplane_reconcile_duration_seconds_bucket[5m])))"]],
+  ["table", "Firing alerts", "short", ["ALERTS{alertstate=\"firing\"}"]]
+]
+JSON
+check "step 7 rules 2 to 5: the 15 panels, their units and queries, in order" "same" \
   "$(python3 -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
 except OSError:
     print("no file"); sys.exit()
-panels = [[p.get("type"), p.get("title"), [t.get("expr") for t in p.get("targets", [])][0]] for p in d.get("panels", [])]
-print(json.dumps([d.get("title"), panels]))' "$GRAFANA_DIR/dashboards/offserve.json")"
+got = [[p.get("type"), p.get("title"), p.get("fieldConfig", {}).get("defaults", {}).get("unit"),
+        [t.get("expr") for t in p.get("targets", [])]] for p in d.get("panels", [])]
+want = json.load(open(sys.argv[2]))
+if got == want:
+    print("same")
+else:
+    for g, w in zip(got + [None] * len(want), want + [None] * len(got)):
+        if g != w:
+            print("first difference: got", json.dumps(g), "want", json.dumps(w)); break' \
+    "$GRAFANA_DIR/dashboards/offserve.json" "$EXPECTED_PANELS")"
+check "step 7 rule 2: the error rate panel draws a line at the 5% alert threshold" '["line", 0.05]' \
+  "$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+p = next((p for p in d.get("panels", []) if p.get("title") == "Server error rate by model"), {})
+f = p.get("fieldConfig", {}).get("defaults", {})
+steps = f.get("thresholds", {}).get("steps", [])
+print(json.dumps([f.get("custom", {}).get("thresholdsStyle", {}).get("mode"), steps[-1].get("value") if steps else None]))' "$GRAFANA_DIR/dashboards/offserve.json" 2>/dev/null || echo "no file")"
+check "step 7 rule 4: deployments by state are stacked" '"normal"' \
+  "$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+p = next((p for p in d.get("panels", []) if p.get("title") == "Deployments by state"), {})
+print(json.dumps(p.get("fieldConfig", {}).get("defaults", {}).get("custom", {}).get("stacking", {}).get("mode")))' "$GRAFANA_DIR/dashboards/offserve.json" 2>/dev/null || echo "no file")"
+check "step 7 rule 5: every panel uses the Prometheus data source" '["prometheus"]' \
+  "$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(json.dumps(sorted({t.get("datasource", {}).get("uid") for p in d.get("panels", []) for t in p.get("targets", [])})))' "$GRAFANA_DIR/dashboards/offserve.json" 2>/dev/null || echo "no file")"
 provider="$GRAFANA_DIR/provisioning/dashboards/offserve.yaml"
 if [[ -f "$provider" ]] && grep -q 'allowUiUpdates: false' "$provider"; then
   pass "step 3 rule 7: dashboard changes in the UI cannot be saved over the file"
@@ -248,6 +305,54 @@ if grep -q '"prometheus-client' controlplane/pyproject.toml; then
 else
   fail "step 6 rule 12: the control plane depends on prometheus-client"
 fi
+
+# ---- Step 7: alert rules ----
+PROM_DIR=deploy/compose/prometheus
+check "step 7 rule 7: prometheus.yml loads alerts.yml" "alerts.yml" \
+  "$(awk '/^rule_files:/ {f = 1; next} f && /^ *- / {print $2; exit} /^[a-z]/ {f = 0}' "$PROM_DIR/prometheus.yml")"
+check "step 7 rule 7: rules are checked every 15 s" "15s" \
+  "$(awk '/evaluation_interval:/ {print $2}' "$PROM_DIR/prometheus.yml")"
+if [[ -f "$PROM_DIR/alerts.yml" ]] &&
+  docker run --rm -v "$PWD/$PROM_DIR:/rules:ro" --entrypoint promtool \
+    "$PROM_IMAGE" check rules /rules/alerts.yml >/dev/null 2>&1; then
+  pass "step 7 rule 7: promtool accepts alerts.yml"
+else
+  fail "step 7 rule 7: promtool accepts alerts.yml"
+fi
+check "step 7 rules 8 and 9: exactly two alerts, each waiting 2 minutes" \
+  '[["GatewayHighErrorRate", "2m"], ["DeploymentNotReady", "2m"]]' \
+  "$(python3 -c '
+import json, re, sys
+try:
+    text = open(sys.argv[1]).read()
+except OSError:
+    print("no file"); sys.exit()
+print(json.dumps([list(m) for m in re.findall(r"- alert: (\S+)\n(?:.*\n)*?\s+for: (\S+)", text)]))' "$PROM_DIR/alerts.yml")"
+check "step 7 rule 10: alerts add no labels of their own" "0" \
+  "$(grep -cE '^ +labels:' "$PROM_DIR/alerts.yml" 2>/dev/null || true)"
+# Rule 12: the alert rules' own unit tests, offline, with the image already on this machine.
+if docker run --rm -v "$PWD/$PROM_DIR:/rules:ro" -v "$PWD/tests/e2e/prometheus:/tests:ro" \
+  --entrypoint promtool "$PROM_IMAGE" test rules /tests/alerts.test.yml >"$TMP/promtool.out" 2>&1; then
+  pass "step 7 rule 12: promtool test rules (alerts fire after 2 minutes, not before, and clear)"
+else
+  fail "step 7 rule 12: promtool test rules (alerts fire after 2 minutes, not before, and clear)"
+  grep -E '^ +name:' "$TMP/promtool.out" | sed 's/^ */      failed: /' || true
+fi
+# Rule 11: no Alertmanager anywhere.
+if grep -qE '^alerting:|alertmanager' "$PROM_DIR/prometheus.yml" ||
+  [[ "$(service alertmanager 's != {}')" == "true" ]]; then
+  fail "step 7 rule 11: no Alertmanager is configured"
+else
+  pass "step 7 rule 11: no Alertmanager is configured"
+fi
+# Rule 15: the known limits about the alerts.
+for phrase in "stays silent" "low traffic" "load slowly"; do
+  if grep -q "$phrase" docs/known-limits.md; then
+    pass "step 7 rule 15: docs/known-limits.md mentions \"$phrase\""
+  else
+    fail "step 7 rule 15: docs/known-limits.md mentions \"$phrase\""
+  fi
+done
 
 if ((FAILED)); then
   echo "Some checks failed."

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks the running monitoring stack. Needs ./dev.sh up.
 # Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12; step 4 rule 12; step 5 rule 12;
-# step 6 rules 1, 2, 4, 10, 11 and 14-17 (step 6 rule 10 replaces step 2 rules 4 and 8).
+# step 6 rules 1, 2, 4, 10, 11 and 14-17 (step 6 rule 10 replaces step 2 rules 4 and 8);
+# step 7 rules 1, 11, 13 and 16 (step 7 rule 1 replaces step 3 rule 7's single graph).
 # Step 5 needs one streamed chat since the gateway started: run tests/e2e/smoke.sh first.
 # It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
 # It reads the Grafana password from .env but never prints it. It makes one failed Grafana login
@@ -140,6 +141,24 @@ check "step 6 rules 14 and 17: the loop error counter is collected" "1" \
 check "step 6 rules 15 and 16: the loop duration histogram has 12 buckets" "12" \
   "$(query 'count(controlplane_reconcile_duration_seconds_bucket)')"
 
+# ---- Step 7: alert rules (rule 16: loaded after a plain ./dev.sh up, with no manual reload) ----
+check "step 7 rule 16: Prometheus's last config reload succeeded" "1" \
+  "$(curl -fs --max-time 5 "$PROM/metrics" | awk '$1 == "prometheus_config_last_reload_successful" {print $2 + 0}')"
+check "step 7 rules 13 and 16: both alert rules are loaded, with no errors" \
+  '[["GatewayHighErrorRate", "2m0s", "ok"], ["DeploymentNotReady", "2m0s", "ok"]]' \
+  "$(curl -fs --max-time 5 "$PROM/api/v1/rules?type=alert" | python3 -c '
+import json, sys
+groups = json.load(sys.stdin)["data"]["groups"]
+rules = [r for g in groups for r in g["rules"]]
+def duration(seconds):
+    return f"{int(seconds) // 60}m{int(seconds) % 60}s"
+print(json.dumps([[r["name"], duration(r["duration"]), r["health"]] for r in rules]))' 2>/dev/null || echo "unreadable")"
+check "step 7 rule 11: the alerts page answers" "200" \
+  "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$PROM/alerts" || true)"
+check "step 7 rule 11: firing alerts can be listed (the ALERTS series)" "success" \
+  "$(curl -fs --max-time 5 "$PROM/api/v1/query" --data-urlencode 'query=ALERTS{alertstate="firing"}' |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])' 2>/dev/null || echo "unreadable")"
+
 # ---- Step 3: Grafana ----
 if [[ -z "$(container grafana)" ]]; then
   fail "step 3: no grafana container; run ./dev.sh up first"
@@ -180,13 +199,22 @@ else
     "$(gcurl "$GRAFANA/api/datasources/uid/prometheus/health" | json 'd["status"]')"
 
   dashboard="$(gcurl "$GRAFANA/api/dashboards/uid/offserve")"
-  check "step 3 rule 7: dashboard offserve has one graph, Gateway requests per second" \
-    '["offserve", true, [["timeseries", "Gateway requests per second"]]]' \
-    "$(json '[d["dashboard"]["title"], d["meta"]["provisioned"], [[p["type"], p["title"]] for p in d["dashboard"]["panels"]]]' <<<"$dashboard")"
-  query_body='{"from":"now-5m","to":"now","queries":[{"refId":"A","datasource":{"uid":"prometheus"},"expr":"sum(rate(gateway_requests_total[1m]))","range":true,"intervalMs":15000,"maxDataPoints":100}]}'
-  check "step 3 rule 7: the graph's query returns data through Grafana" "true" \
-    "$(gcurl -H 'Content-Type: application/json' -d "$query_body" "$GRAFANA/api/ds/query" |
-      json 'len(d["results"]["A"]["frames"][0]["data"]["values"][0]) > 0')"
+  check "step 7 rule 1: dashboard offserve is provisioned, with 15 panels" \
+    '["offserve", true, 15]' \
+    "$(json '[d["dashboard"]["title"], d["meta"]["provisioned"], len(d["dashboard"]["panels"])]' <<<"$dashboard")"
+  # Rule 13: every panel's queries run through Grafana without an error ("No data" is fine).
+  query_errors="$(python3 -c '
+import json, sys
+d = json.load(sys.stdin)["dashboard"]
+queries = []
+for p in d["panels"]:
+    for t in p["targets"]:
+        queries.append({"refId": "P%s%s" % (p["id"], t["refId"]), "datasource": {"uid": "prometheus"},
+                        "expr": t["expr"], "range": True, "intervalMs": 15000, "maxDataPoints": 100})
+print(json.dumps({"from": "now-15m", "to": "now", "queries": queries}))' <<<"$dashboard" |
+    gcurl -H 'Content-Type: application/json' -d @- "$GRAFANA/api/ds/query" |
+    json '[k for k, r in d.get("results", {"all": {"error": "no results"}}).items() if r.get("error") or r.get("status", 200) != 200]')"
+  check "step 7 rule 13: every dashboard query runs through Grafana without an error" "[]" "$query_errors"
   save_body="$(json '{"dashboard": d["dashboard"], "overwrite": True}' <<<"$dashboard")"
   save_status="$(gcurl -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$save_body" "$GRAFANA/api/dashboards/db")"
   if [[ "$save_status" != "200" ]]; then

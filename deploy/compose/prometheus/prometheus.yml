@@ -4,6 +4,10 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+# Alert rules, shown on the alerts page (Phase 3 step 7). Found next to this file.
+rule_files:
+  - alerts.yml
+
 scrape_configs:
   # The gateway: every request users make goes through it.
   - job_name: gateway

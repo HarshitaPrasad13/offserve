@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Checks `./dev.sh up --no-build` (rules 1-8 of "Add dev.sh up --no-build").
+# Checks `./dev.sh up --no-build` (rules 1-8 of "Add dev.sh up --no-build"), and Phase 3 step 7
+# rule 16: both kinds of `up` make Prometheus reload its config and alert rules.
 # Runs a copy of dev.sh in a scratch folder. `docker` and `curl` are replaced by stand-ins that
 # only record their arguments, so nothing starts, nothing is downloaded, and the real .env is
 # never touched. Only `docker compose ... config` is passed to the real Docker (it reads the
@@ -68,6 +69,21 @@ devsh() {
 
 # The "compose ... up" call and the "run" call that dev.sh made, if any.
 up_call() { grep -E '^compose .* up( |$)' "$TMP/docker.log" || true; }
+# Line numbers in docker.log of the up call and of the reload signal sent to Prometheus.
+up_line() { grep -nE '^compose .* up( |$)' "$TMP/docker.log" | cut -d: -f1 | head -1 || true; }
+hup_line() { grep -nE '^compose .* kill -s SIGHUP prometheus$' "$TMP/docker.log" | cut -d: -f1 | head -1 || true; }
+# check_reload NAME: Prometheus got exactly one SIGHUP, after the stack was started.
+check_reload() {
+  local up hup count
+  up="$(up_line)"
+  hup="$(hup_line)"
+  count="$(grep -cE ' kill -s SIGHUP prometheus$' "$TMP/docker.log" || true)"
+  if [[ -n "$up" && -n "$hup" && "$hup" -gt "$up" && "$count" == 1 ]]; then
+    pass "step 7 rule 16: $1 makes Prometheus reload its config and alert rules"
+  else
+    fail "step 7 rule 16: $1 makes Prometheus reload its config and alert rules (up line ${up:-none}, SIGHUP line ${hup:-none}, $count signals)"
+  fi
+}
 run_call() { grep -E '^run ' "$TMP/docker.log" || true; }
 
 # ---- up --no-build, all images present ----
@@ -107,6 +123,8 @@ else
   fail "rule 2: same password step, wait and addresses as ./dev.sh up"
 fi
 
+check_reload "./dev.sh up --no-build"
+
 # ---- up --no-build, an image missing ----
 for missing in prom/prometheus:v3.17.0 offserve-gateway:latest postgres:17.11-bookworm; do
   fresh_env
@@ -114,6 +132,7 @@ for missing in prom/prometheus:v3.17.0 offserve-gateway:latest postgres:17.11-bo
   expected="error: image $missing is not on this machine; run ./dev.sh up once with internet first"
   if [[ "$CODE" == 1 && "$ERR" == *"$expected"* && -z "$(up_call)" && -z "$(run_call)" ]]; then
     pass "rule 3: missing $missing: error, exit 1, nothing started"
+    grep -q 'SIGHUP' "$TMP/docker.log" && fail "step 7 rule 16: no reload when nothing was started"
   else
     fail "rule 3: missing $missing: error, exit 1, nothing started (exit $CODE; stderr: $ERR)"
   fi
@@ -127,6 +146,7 @@ if [[ "$CODE" == 0 && "$(up_call)" == *" up -d --build"* && "$(up_call)" != *"--
 else
   fail "rule 4: plain ./dev.sh up still builds (exit $CODE; up call: $(up_call))"
 fi
+check_reload "plain ./dev.sh up"
 
 # ---- unknown option ----
 fresh_env

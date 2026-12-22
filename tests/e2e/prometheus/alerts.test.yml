@@ -1,0 +1,199 @@
+# Unit tests for deploy/compose/prometheus/alerts.yml (Phase 3 step 7 rules 8 to 12).
+# Run by tests/e2e/monitoring-config.sh with `promtool test rules` from the Prometheus image,
+# which mounts the rules folder at /rules. Each test's name says which rule it checks.
+# Scrapes are every 15 s, so "0+20x40" is a counter that grows by 20 every 15 s for 10 minutes.
+# promtool lists only firing alerts: an alert that is still pending shows as no alert.
+rule_files:
+  - /rules/alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  # ---- GatewayHighErrorRate ----
+  - name: "rule 8: 10% server errors fires after 2 minutes, not before"
+    interval: 15s
+    input_series:
+      - series: 'gateway_requests_total{team="alpha",model="m"}'
+        values: "0+20x40"
+      - series: 'gateway_server_errors_total{team="alpha",model="m"}'
+        values: "0+2x40"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: GatewayHighErrorRate
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: GatewayHighErrorRate
+        exp_alerts:
+          - exp_labels: { alertname: GatewayHighErrorRate, model: m }
+            exp_annotations:
+              summary: "Model m: 10% of requests got a server error (5xx) in the last minute, for 2 minutes"
+
+  - name: "rule 8: 4% server errors never fires"
+    interval: 15s
+    input_series:
+      - series: 'gateway_requests_total{team="alpha",model="m"}'
+        values: "0+50x40"
+      - series: 'gateway_server_errors_total{team="alpha",model="m"}'
+        values: "0+2x40"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GatewayHighErrorRate
+        exp_alerts: []
+
+  - name: "rule 8 (known limit): one failed request at low traffic never fires"
+    interval: 15s
+    input_series:
+      - series: 'gateway_requests_total{team="alpha",model="m"}'
+        values: "0+1x40"
+      # One server error at 1 minute, then none.
+      - series: 'gateway_server_errors_total{team="alpha",model="m"}'
+        values: "0x4 1x36"
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: GatewayHighErrorRate
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: GatewayHighErrorRate
+        exp_alerts: []
+
+  - name: "rule 10: one alert per model, teams added together; a healthy model does not alert"
+    interval: 15s
+    input_series:
+      - series: 'gateway_requests_total{team="alpha",model="m"}'
+        values: "0+10x40"
+      - series: 'gateway_requests_total{team="beta",model="m"}'
+        values: "0+10x40"
+      - series: 'gateway_server_errors_total{team="alpha",model="m"}'
+        values: "0+1x40"
+      - series: 'gateway_server_errors_total{team="beta",model="m"}'
+        values: "0+1x40"
+      - series: 'gateway_requests_total{team="alpha",model="healthy"}'
+        values: "0+20x40"
+      - series: 'gateway_server_errors_total{team="alpha",model="healthy"}'
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: GatewayHighErrorRate
+        exp_alerts:
+          - exp_labels: { alertname: GatewayHighErrorRate, model: m }
+            exp_annotations:
+              summary: "Model m: 10% of requests got a server error (5xx) in the last minute, for 2 minutes"
+
+  - name: "rule 11: the error-rate alert clears when the errors stop"
+    interval: 15s
+    input_series:
+      - series: 'gateway_requests_total{team="alpha",model="m"}'
+        values: "0+20x40"
+      # Errors for 4 minutes, then none.
+      - series: 'gateway_server_errors_total{team="alpha",model="m"}'
+        values: "0+2x16 32x24"
+    alert_rule_test:
+      - eval_time: 3m30s
+        alertname: GatewayHighErrorRate
+        exp_alerts:
+          - exp_labels: { alertname: GatewayHighErrorRate, model: m }
+            exp_annotations:
+              summary: "Model m: 10% of requests got a server error (5xx) in the last minute, for 2 minutes"
+      - eval_time: 6m
+        alertname: GatewayHighErrorRate
+        exp_alerts: []
+
+  # ---- DeploymentNotReady ----
+  - name: "rule 9: restarting for 2 minutes fires, not before"
+    interval: 15s
+    input_series:
+      - series: 'controlplane_deployments{model="m",state="restarting"}'
+        values: "1x20"
+      - series: 'controlplane_deployments{model="m",state="ready"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 1m45s
+        alertname: DeploymentNotReady
+        exp_alerts: []
+      - eval_time: 2m15s
+        alertname: DeploymentNotReady
+        exp_alerts:
+          - exp_labels: { alertname: DeploymentNotReady, model: m }
+            exp_annotations:
+              summary: "Model m has 1 deployment(s) not ready (pending, loading, restarting or failed) for 2 minutes"
+
+  - name: "rule 9: pending, loading and failed fire too"
+    interval: 15s
+    input_series:
+      - series: 'controlplane_deployments{model="p",state="pending"}'
+        values: "1x20"
+      - series: 'controlplane_deployments{model="l",state="loading"}'
+        values: "1x20"
+      - series: 'controlplane_deployments{model="f",state="failed"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 2m15s
+        alertname: DeploymentNotReady
+        exp_alerts:
+          - exp_labels: { alertname: DeploymentNotReady, model: f }
+            exp_annotations:
+              summary: "Model f has 1 deployment(s) not ready (pending, loading, restarting or failed) for 2 minutes"
+          - exp_labels: { alertname: DeploymentNotReady, model: l }
+            exp_annotations:
+              summary: "Model l has 1 deployment(s) not ready (pending, loading, restarting or failed) for 2 minutes"
+          - exp_labels: { alertname: DeploymentNotReady, model: p }
+            exp_annotations:
+              summary: "Model p has 1 deployment(s) not ready (pending, loading, restarting or failed) for 2 minutes"
+
+  - name: "rule 9: ready, stopping and stopped never fire"
+    interval: 15s
+    input_series:
+      - series: 'controlplane_deployments{model="r",state="ready"}'
+        values: "1x40"
+      - series: 'controlplane_deployments{model="s",state="stopping"}'
+        values: "1x40"
+      - series: 'controlplane_deployments{model="t",state="stopped"}'
+        values: "1x40"
+      - series: 'controlplane_deployments{model="r",state="restarting"}'
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DeploymentNotReady
+        exp_alerts: []
+
+  - name: "rule 9: one version ready and one restarting still fires (a deployment not ready)"
+    interval: 15s
+    input_series:
+      - series: 'controlplane_deployments{model="m",state="ready"}'
+        values: "1x20"
+      - series: 'controlplane_deployments{model="m",state="restarting"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 2m15s
+        alertname: DeploymentNotReady
+        exp_alerts:
+          - exp_labels: { alertname: DeploymentNotReady, model: m }
+            exp_annotations:
+              summary: "Model m has 1 deployment(s) not ready (pending, loading, restarting or failed) for 2 minutes"
+
+  - name: "rule 9: a deployment ready again within 2 minutes does not fire"
+    interval: 15s
+    input_series:
+      # Restarting for 1 minute, ready for 15 s, restarting again: the 2 minutes start over.
+      - series: 'controlplane_deployments{model="m",state="restarting"}'
+        values: "1x3 0 1x20"
+    alert_rule_test:
+      - eval_time: 2m15s
+        alertname: DeploymentNotReady
+        exp_alerts: []
+
+  - name: "rule 11: the not-ready alert clears when the deployment is ready"
+    interval: 15s
+    input_series:
+      - series: 'controlplane_deployments{model="m",state="restarting"}'
+        values: "1x12 0x20"
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: DeploymentNotReady
+        exp_alerts:
+          - exp_labels: { alertname: DeploymentNotReady, model: m }
+            exp_annotations:
+              summary: "Model m has 1 deployment(s) not ready (pending, loading, restarting or failed) for 2 minutes"
+      - eval_time: 4m
+        alertname: DeploymentNotReady
+        exp_alerts: []

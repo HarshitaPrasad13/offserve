@@ -6,6 +6,105 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Full dashboard and two alerts (Phase 3, step 7)
+
+**Date and time:** 2026-12-22 19:07 IST
+
+### What the user wanted
+Steps 4 to 6 added many numbers, but the Grafana dashboard (a page of graphs) still showed only
+one graph, and nothing warned anyone when things went wrong. The user wanted the one dashboard
+to show the numbers from those steps: p95 request time, errors and requests by model and by
+team, plus the stream and control plane numbers. They also wanted two alerts on Prometheus's
+alerts page: a high error rate for 2 minutes, and a deployment that is not ready. There was to
+be no Alertmanager (the separate program that sends alerts by email or chat), no new images,
+and the stack had to keep starting offline. They also wanted `./dev.sh up` to make Prometheus
+reload its settings by itself, so that changes are never left waiting for a manual reload.
+
+### Agreed rules
+1. The existing `offserve` dashboard (uid `offserve`) stays the one provisioned dashboard and gets more panels. This replaces step 3 rule 7's "one graph", and that rule's checks change to match. It still cannot be saved over from the UI, refreshes every 30 s and shows the last hour. (you)
+2. The panels, in order, each by model or team as named: requests per second by model; requests per second by team; errors per second by model; errors per second by team (each error panel shows server errors (5xx) and client errors (4xx) as separate lines); server error rate (%) by model, with a line at the 5% alert threshold; p95 request duration by model; p95 request duration by team. (you: step 4 metrics)
+3. The panels continue: p95 time to first token by model; median writing speed (tokens/s) by model; tokens written per second by model (from `gateway_completion_tokens_total`). (suggestion: shows the step 5 metrics)
+4. The panels continue: deployments by state (stacked); restarts by model (over 5 minutes); deployment loop errors per second and p95 loop round time; firing alerts (a table from Prometheus's built-in `ALERTS` series). (suggestion: shows step 6 and step 7 without Alertmanager)
+5. Rates use a 1-minute window and percentiles use 5 minutes. Units are requests/s, %, seconds and tokens/s. A panel with no data says "No data" and does not fail. (suggestion: matches the 15 s scrape)
+6. The build plan's panels for requests in progress, KV cache and GPU memory are left out, because nothing measures them yet (build plan steps 3.3 and 3.4 are not in this phase's list). (suggestion)
+7. Alert rules live in `deploy/compose/prometheus/alerts.yml`, mounted read-only and loaded by `prometheus.yml` through `rule_files`. They are checked every 15 s, the existing evaluation interval. (standard: Prometheus alerting rules)
+8. Alert `GatewayHighErrorRate`: for some model, server errors divided by requests (rate over 1 minute) is above 5% continuously for 2 minutes. The formula is `sum by (model) (rate(gateway_server_errors_total[1m])) / sum by (model) (rate(gateway_requests_total[1m])) > 0.05`. (you: 2 minutes; the 5% comes from build plan step 3.7)
+9. Alert `DeploymentNotReady`: some model has a deployment in `pending`, `loading`, `restarting` or `failed` continuously for 2 minutes. `stopping` and `stopped` are left out, because nobody asked those to run. (you; the 2 minutes comes from build plan step 3.7's "model down")
+10. Both alerts carry only the `model` label plus `alertname`, with a one-line summary that names the model. They carry no team, deployment ID, reason or secret. (you: labels limited)
+11. Alerts appear only on Prometheus's alerts page (`http://127.0.0.1:9090/alerts`), first as pending, then firing after 2 minutes, and are resolved when the condition stops. There is no Alertmanager and nothing is sent anywhere. (you)
+12. `promtool test rules` (Prometheus's own rule test tool, run from the image already on the machine, offline) proves that each alert fires after 2 minutes, does not fire before that or below its threshold, and clears afterwards. (standard: Prometheus rule unit tests)
+13. The live check confirms that Prometheus loaded both rules with no errors, and that every dashboard query runs through Grafana without errors. It logs in to Grafana once, as before. (suggestion)
+14. There are no new images or containers, and the stack still starts offline with `./dev.sh up --no-build`. The Prometheus container is recreated once because its mounts change. (you)
+15. `docs/known-limits.md` gets a line: if the gateway or the control plane itself is down, its alert has no data and stays silent (nothing alerts on `up == 0` yet). (suggestion: an honest gap)
+16. `./dev.sh up` and `./dev.sh up --no-build` make Prometheus reload its config and rule files (with the same HUP signal used by hand in step 6), so it never has to be reloaded by hand, and the live check confirms that the rules are loaded after a plain `up`. (you)
+
+The user also asked for two more known-limits notes: the error-rate alert has no minimum
+traffic, which is fine because one failed request cannot keep the 1-minute rate above 5% for 2
+minutes; and the 2 minutes of `DeploymentNotReady` should be raised in `alerts.yml` for large
+GPU models that load slowly.
+
+While building, two details came up that the rules did not cover. The user confirmed both:
+Prometheus gets its whole settings folder instead of the single file, and `./dev.sh up` stops
+with an error if it cannot tell Prometheus to reload.
+
+### What changed
+**The dashboard.** Open `http://127.0.0.1:3000`, log in, and open the `offserve` dashboard.
+Instead of one graph it now has 15 panels, two per row:
+
+- requests per second, by model and by team;
+- errors per second, by model and by team, with server errors (5xx) and refused requests
+  (4xx) as separate lines;
+- the server error rate per model, with a red line at 5%, where the alert starts;
+- p95 request time by model and by team, and p95 time to first token by model ("p95" means 95%
+  of requests were faster than this);
+- the typical (median) writing speed and the total tokens written per second, by model;
+- deployments in each state, restarts per model, and the deployment loop's errors and round
+  time;
+- a table of the alerts firing right now.
+
+A panel without data yet (for example, no streamed chats) shows "No data". GPU memory, KV
+cache and requests in progress are not shown yet, because nothing measures them.
+
+**The alerts.** Prometheus now checks two alerts every 15 seconds. You can see them at
+`http://127.0.0.1:9090/alerts`:
+
+- `GatewayHighErrorRate`: more than 5% of a model's requests failed on the platform's side,
+  for 2 minutes in a row.
+- `DeploymentNotReady`: a model has a deployment that should be running but is pending,
+  loading, restarting or failed, for 2 minutes in a row.
+
+An alert first shows as "pending", turns "firing" after 2 minutes, and disappears when things
+are fine again. Nothing is sent anywhere. Each alert says which model it is about, for example
+`Model qwen3-0.6b-gguf has 1 deployment(s) not ready (pending, loading, restarting or failed)
+for 2 minutes`.
+
+The alerts have their own automatic tests. They feed made-up numbers to Prometheus's test
+tool and check, for example, that 10% errors fires after 2 minutes but not before, that 4%
+never fires, and that a single failed request on a quiet system never fires.
+
+**No more manual reload.** Prometheus reads its settings only when it starts or is told to
+reload. `./dev.sh up` and `./dev.sh up --no-build` now tell it to reload every time, so a
+changed config or alert file is picked up without the extra `docker kill -s HUP` command needed
+in step 6. If that fails, `up` stops with
+`error: could not tell Prometheus to reload its config; check ./dev.sh logs prometheus`.
+Prometheus now gets its whole settings folder instead of the single file, because a file that
+git or an editor replaces would otherwise stay at its old version inside the container.
+
+### Files changed
+- `deploy/compose/prometheus/alerts.yml`: new. The two alert rules.
+- `deploy/compose/prometheus/prometheus.yml`: loads `alerts.yml`.
+- `deploy/compose/compose.yaml`: gives Prometheus the whole `prometheus` folder (config and alert rules), read-only, instead of one file.
+- `deploy/compose/grafana/dashboards/offserve.json`: the 15 panels.
+- `dev.sh`: after the stack is up, tells Prometheus to reload its config and alert rules.
+- `tests/e2e/prometheus/alerts.test.yml`: new. The alert rules' own tests (rules 8 to 12), run with Prometheus's `promtool`.
+- `tests/e2e/monitoring-config.sh`: checks the dashboard's panels, the folder mount, the alert rules (and runs their tests), that there is no Alertmanager, and the known-limits notes. The step 2 and step 3 checks that expected one file and one graph now expect the folder and the 15 panels.
+- `tests/e2e/dev-up-no-build.sh`: checks that both kinds of `up` send Prometheus the reload signal after starting the stack (rule 16).
+- `tests/e2e/monitoring.sh`: checks on the running stack that the last reload succeeded, that both rules are loaded without errors, that the alerts page answers, and that every dashboard query runs through Grafana without an error.
+- `.github/workflows/ci.yaml`: clearer names for the two CI steps that run these checks.
+- `docs/known-limits.md`: alerts stay silent when their own source is down, the error-rate alert at low traffic, raising the 2 minutes for slow GPU models, and alerts that are only shown, never sent.
+
+---
+
 ## Control plane numbers: deployment states, restarts and the deployment loop (Phase 3, step 6)
 
 **Date and time:** 2026-12-22 18:54 IST

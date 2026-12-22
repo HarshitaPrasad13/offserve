@@ -102,7 +102,9 @@ services:
       - --storage.tsdb.retention.time=7d
       - --storage.tsdb.retention.size=1GB
     volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # The whole folder (config and alert rules), so a file replaced by git or an editor is
+      # seen at the next reload; a single-file mount would keep the old copy.
+      - ./prometheus:/etc/prometheus:ro
       - promdata:/prometheus
     ports:
       # This machine only: Prometheus has no login.
