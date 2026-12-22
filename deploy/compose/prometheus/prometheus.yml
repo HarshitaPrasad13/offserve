@@ -1,0 +1,11 @@
+# Prometheus config for the offserve stack. Prometheus reads each target's /metrics page every
+# 15 seconds over the Docker network. The control plane is added in Phase 3 step 6.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # The gateway: every request users make goes through it.
+  - job_name: gateway
+    static_configs:
+      - targets: ["gateway:8000"]

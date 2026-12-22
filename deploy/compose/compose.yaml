@@ -1,4 +1,4 @@
-# offserve stack: gateway, control plane and PostgreSQL. Run through ./dev.sh (it passes
+# offserve stack: gateway, control plane, PostgreSQL and Prometheus. Run through ./dev.sh (it passes
 # --env-file .env). Models are not listed here: the control plane starts them as their own
 # containers when you run `platform deploy`.
 name: offserve
@@ -92,5 +92,31 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  prometheus:
+    # Collects the numbers on each service's /metrics page every 15 s (config in ./prometheus).
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Keep the laptop's disk small: drop data after 7 days, or sooner past 1 GB.
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      # This machine only: Prometheus has no login.
+      - "127.0.0.1:9090:9090"
+    # With this few numbers it needs about 50-100 MiB.
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  promdata:

@@ -6,6 +6,135 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Prometheus added to the stack, collecting the gateway's numbers (Phase 3, step 2)
+
+**Date and time:** 2026-12-22 13:46 IST
+
+### What the user wanted
+Step 1 gave the gateway a `/metrics` page with a count of requests. A page like that only shows
+the number at this moment. The user wanted Prometheus (a program that reads such pages every
+few seconds and keeps the history, so it can be graphed later) running as part of the stack.
+It should read the gateway's page, use little memory and disk on the laptop, be reachable only
+from the laptop itself, and work with Wi-Fi off once its image (a ready-made software package
+that Docker runs) has been downloaded. The image version had to be fixed (pinned) and recorded
+in the inventory.
+
+### Agreed rules
+1. `./dev.sh up` also starts a `prometheus` service from the pinned image `prom/prometheus:v3.17.0`; `./dev.sh down` stops it. (you)
+2. Prometheus is reachable at `http://127.0.0.1:9090` from this machine only, not from other machines. (you)
+3. Its config lives in the repo at `deploy/compose/prometheus/prometheus.yml`, mounted read-only. (standard: build plan step 3.3, config kept as files)
+4. It scrapes `http://gateway:8000/metrics` over the Docker network every 15 s, job name `gateway`. (you; 15 s is a suggestion: common default, light on CPU)
+5. With the gateway running, Status → Targets shows `gateway` as UP; the query `up{job="gateway"}` returns 1. (standard: Prometheus `up` metric)
+6. The query `gateway_requests_total` returns the same value as the gateway's `/metrics`, within one scrape (15 s). (you)
+7. If the gateway is stopped, the target shows DOWN and `up{job="gateway"}` is 0; Prometheus keeps running and picks the gateway up again when it returns. (standard: Prometheus `up` metric)
+8. Only the gateway is scraped for now; the control plane comes in step 6. (you)
+9. Collected data is kept in a Docker volume `promdata`, so it survives `./dev.sh down` / `./dev.sh up`. (suggestion: graphs keep their history across restarts)
+10. Data older than 7 days is deleted, and storage is capped at 1 GB. (suggestion: keeps disk use small on a laptop)
+11. The container's memory is capped at 256 MiB. (you: keep memory small; the number is a suggestion: Prometheus needs about 50–100 MiB with this few series)
+12. Prometheus has a Docker health check on `/-/ready`; `./dev.sh up` waits for it too and prints its URL. (suggestion: same pattern as gateway and control plane)
+13. It restarts by itself unless stopped, like the other services. (suggestion: consistent with the stack)
+14. It works with Wi-Fi off: no setting makes it contact the internet. (you)
+15. `docs/inventory.md` lists `prom/prometheus:v3.17.0` with its download size and size on disk, plus its measured memory. (you)
+
+### What changed
+`./dev.sh up` now starts Prometheus along with the rest of the stack, waits until it is ready,
+and prints its address:
+
+```
+offserve is up.
+  Gateway (OpenAI API): http://localhost:8000/v1
+  Control plane:        http://127.0.0.1:8080
+  Prometheus:           http://127.0.0.1:9090 (this machine only)
+```
+
+Every 15 seconds Prometheus reads the gateway's `/metrics` page and stores the numbers. Open
+`http://127.0.0.1:9090` in a browser on the laptop and type a query, for example
+`gateway_requests_total` (the request count) or `up{job="gateway"}` (1 if Prometheus can reach
+the gateway, 0 if not). Status → Targets shows whether the gateway is UP or DOWN. If the gateway
+stops, Prometheus keeps running and sees it again within one read once it is back.
+
+The stored numbers are kept in a Docker volume (a storage area Docker keeps outside the
+container), so they survive `./dev.sh down` and `./dev.sh up`. Numbers older than 7 days are
+deleted, or sooner if they would take more than 1 GB. Prometheus may use at most 256 MiB of
+memory; it used about 35 MiB on this laptop. It can only be opened from the laptop itself.
+
+Two new check scripts test this. `tests/e2e/monitoring-config.sh` checks the setup files without
+starting anything (it also runs in CI, the automatic checks on GitHub).
+`tests/e2e/monitoring.sh` checks the running stack. It stops the gateway for about half a
+minute to see Prometheus notice, then starts it again.
+
+### Files changed
+- `deploy/compose/compose.yaml`: adds the `prometheus` service (pinned image, port on `127.0.0.1` only, read-only config, data volume, 7 days / 1 GB limits, 256 MiB memory cap, health check).
+- `deploy/compose/prometheus/prometheus.yml`: new. Tells Prometheus to read the gateway's `/metrics` every 15 seconds.
+- `dev.sh`: `up` also waits for Prometheus to be ready and prints its address.
+- `tests/e2e/monitoring-config.sh`: new. Checks rules 1–3, 9–13 and 15 from the setup files.
+- `tests/e2e/monitoring.sh`: new. Checks rules 2, 4–8 and 12 on the running stack.
+- `.github/workflows/ci.yaml`: runs the setup-file checks on every push.
+- `docs/inventory.md`: lists the Prometheus image (401 MB on disk, 113 MB download) and its measured memory.
+
+---
+
+## Gateway metrics page with a total-requests counter (Phase 3, step 1)
+
+**Date and time:** 2026-12-22 13:38 IST
+
+### What the user wanted
+Phase 3 is about monitoring: seeing the speed, errors and health of the platform on a dashboard,
+on a laptop without a GPU and with no internet once everything is downloaded. Monitoring is
+split into seven small steps. This first step gives the gateway (the front door every request
+goes through) a page that Prometheus (a program that collects numbers from other programs
+every few seconds) can read, with one number on it: how many requests the gateway has handled.
+The user also wanted to stop the gateway log from filling with one line every 2 seconds, and to
+write down the limits this brings: the page is open to anyone who can reach the gateway, and
+it only works with one gateway worker (one copy of the gateway program).
+
+### Agreed rules
+1. `GET /metrics` on the gateway returns 200 in Prometheus text format (`Content-Type: text/plain; version=0.0.4…`). (standard: Prometheus exposition format)
+2. It contains the counter `gateway_requests_total`: the number of finished requests since the gateway started. (you; name follows Prometheus naming rules, standard)
+3. Every request counts once, whatever its path or status (200, 401, 404, 429, 5xx); a streamed chat counts once, when it ends. (suggestion: "total" should include failures)
+4. Requests to `/metrics` and `/healthz` are not counted. (suggestion: Prometheus scrapes every 15 s and Docker checks health every 10 s, which would hide real traffic)
+5. The counter has no labels yet; `team` and `model` come in step 4. (you)
+6. The counter starts at 0 when the gateway restarts. (standard: Prometheus counter behaviour)
+7. `/metrics` needs no API key, like `/healthz`. (standard: Prometheus scrape convention)
+8. `/metrics` output never contains prompts, answers, API keys, key prefixes, request IDs or paths. (you)
+9. Requests to `/metrics` write no access-log line. (suggestion: otherwise scrapes would add 240 lines an hour)
+10. The gateway log stops showing httpx's per-call `HTTP Request:` lines (the one every 2 s for the model list, and the extra one per chat); httpx warnings and errors still appear. (you)
+11. `docs/known-limits.md` marks the log flooding as fixed. (you)
+12. The metrics registry assumes a single gateway worker, as today; this is noted in `docs/known-limits.md`. (you)
+
+### What changed
+The gateway has a new page, `/metrics`. It needs no API key and shows one counter: the number
+of requests the gateway has finished since it last started. Failed requests count too: wrong
+key, unknown model, rate-limited, or a model error. A streamed answer counts once, when it ends.
+Visits to `/metrics` itself and to the health check `/healthz` are not counted, and visits to
+`/metrics` write no log line.
+
+```
+$ curl -s localhost:8000/metrics | grep gateway_requests_total
+# HELP gateway_requests_total Requests the gateway finished, whatever their status.
+# TYPE gateway_requests_total counter
+gateway_requests_total 3.0
+```
+
+The gateway log is now much quieter. The line every 2 seconds for the model list (about 1,800
+an hour) and the extra line for each chat are gone. Each request still gets its one JSON line.
+
+The known-limits page now says the log flooding is fixed. It also has two new limits: `/metrics`
+is open to anyone who can reach port 8000 (to be restricted in Phase 5), and the counts are kept
+in the memory of one gateway worker, so they start again at 0 when the gateway restarts.
+
+### Files changed
+- `gateway/src/gateway/features/metrics/`: new. Keeps the counter, counts each finished request, and serves the `/metrics` page.
+- `gateway/src/gateway/main.py`: switches on the counting and the `/metrics` page when the gateway starts.
+- `gateway/src/gateway/core/request_context.py`: writes no access-log line for `/metrics`.
+- `gateway/src/gateway/core/logging.py`: keeps only warnings and errors from httpx, so the routine call lines stop.
+- `gateway/pyproject.toml`, `gateway/uv.lock`: add the `prometheus-client` package (0.27.0), which formats the counter the way Prometheus expects.
+- `gateway/tests/features/metrics/test_metrics.py`: new. One or more tests for each of rules 1 to 10.
+- `.github/workflows/ci.yaml`: two checks for rules 11 and 12 (the known-limits text, and one gateway worker).
+- `docs/known-limits.md`: marks the log flooding as fixed, and adds the open `/metrics` page and the one-worker limit.
+
+---
+
 ## Record of checking Phase 1 and Phase 2 on a laptop without a GPU
 
 **Date and time:** 2026-12-22 13:27 IST

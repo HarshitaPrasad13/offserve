@@ -59,6 +59,8 @@ jobs:
           grep -qx 'Usage: ./dev.sh <command>' <<<"$out"
       - name: "Rule 3: tests/e2e/smoke.sh is executable"
         run: test -x tests/e2e/smoke.sh
+      - name: "Monitoring step 2: Compose and Prometheus config (rules 1-3, 9-13, 15)"
+        run: tests/e2e/monitoring-config.sh
       - name: "Metrics rule 11: known limits mark the gateway log flooding as fixed"
         run: grep -q 'Fixed in Phase 3' docs/known-limits.md
       - name: "Metrics rule 12: the gateway runs one worker, and known limits say metrics need it"
