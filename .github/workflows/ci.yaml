@@ -63,6 +63,8 @@ jobs:
         run: tests/e2e/dev-up-no-build.sh
       - name: "Monitoring config, dashboard and alert rule tests (Phase 3 steps 2, 3, 6 and 7)"
         run: tests/e2e/monitoring-config.sh
+      - name: "Safe rollouts config and docs (Phase 4 step 1 drain rule 17)"
+        run: tests/e2e/rollouts-config.sh
       - name: "Metrics rule 11: known limits mark the gateway log flooding as fixed"
         run: grep -q 'Fixed in Phase 3' docs/known-limits.md
       - name: "Metrics rule 12: the gateway runs one worker, and known limits say metrics need it"

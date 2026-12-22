@@ -100,3 +100,18 @@ class FakeClock:
 
     def advance(self, **delta: float) -> None:
         self.now += timedelta(**delta)
+
+
+@dataclass
+class FakeBusy:
+    """How many requests the model servers say they are working on (running plus queued).
+
+    `count` is the answer of every server: a number, or None for a server that does not say
+    (no answer, or no metrics page). `asked` records each question as (url, metric names)."""
+
+    count: int | None = 0
+    asked: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
+
+    async def __call__(self, url: str, metric_names: tuple[str, ...]) -> int | None:
+        self.asked.append((url, metric_names))
+        return self.count

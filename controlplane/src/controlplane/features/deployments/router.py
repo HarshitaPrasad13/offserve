@@ -75,7 +75,9 @@ async def undeploy(
 ) -> UndeployResult:
     outcome = await service.undeploy(session, name, version, _now(request))
     return UndeployResult(
-        already_stopped=outcome.already_stopped, deployment=DeploymentItem.of(outcome.deployment)
+        already_stopped=outcome.already_stopped,
+        deployment=DeploymentItem.of(outcome.deployment),
+        drain_timeout_seconds=request.app.state.settings.drain_timeout_seconds,
     )
 
 

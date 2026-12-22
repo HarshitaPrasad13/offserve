@@ -156,6 +156,16 @@ tests:
         alertname: DeploymentNotReady
         exp_alerts: []
 
+  - name: "Phase 4 drain rule 14: draining never fires"
+    interval: 15s
+    input_series:
+      - series: 'controlplane_deployments{model="d",state="draining"}'
+        values: "1x40"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DeploymentNotReady
+        exp_alerts: []
+
   - name: "rule 9: one version ready and one restarting still fires (a deployment not ready)"
     interval: 15s
     input_series:

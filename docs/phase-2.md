@@ -85,6 +85,7 @@ All are environment variables of the control plane service (prefix `CONTROLPLANE
 | `GPU_SHARE_LIMIT` | 0.9 | Most of the GPU all GPU models may take together |
 | `DEFAULT_MAX_MODEL_LEN` | 2048 | `--max-model-len` when it is not given |
 | `GPU_OVERHEAD_GB` / `CPU_OVERHEAD_GB` | 0.5 | Extra memory each model server needs |
+| `DRAIN_TIMEOUT_SECONDS` | 60 | Phase 4: longest wait for running answers before an undeployed model is stopped anyway (0 = stop at once) |
 | `VLLM_IMAGE` | `vllm/vllm-openai:v0.33.0` | Image for GPU models |
 | `LLAMACPP_IMAGE` | `ghcr.io/ggml-org/llama.cpp:server-b11977` | Image for CPU models |
 

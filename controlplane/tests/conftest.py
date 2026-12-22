@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from controlplane.core.config import Settings
 from controlplane.main import create_app
-from fakes.runtime import FakeClock, FakeDriver, FakeProbe
+from fakes.runtime import FakeBusy, FakeClock, FakeDriver, FakeProbe
 from support import alembic
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
@@ -70,6 +70,12 @@ def probe() -> FakeProbe:
 
 
 @pytest.fixture
+def busy() -> FakeBusy:
+    """Model servers report 0 requests in progress unless a test says otherwise."""
+    return FakeBusy()
+
+
+@pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()
 
@@ -87,13 +93,18 @@ def settings(database_url: str, models_dir: Path) -> Settings:
 
 @pytest.fixture
 def make_app(
-    engine: AsyncEngine, settings: Settings, driver: FakeDriver, probe: FakeProbe, clock: FakeClock
+    engine: AsyncEngine,
+    settings: Settings,
+    driver: FakeDriver,
+    probe: FakeProbe,
+    busy: FakeBusy,
+    clock: FakeClock,
 ) -> Callable[..., FastAPI]:
     """A new control plane on the same database and the same (fake) Docker, like a restart."""
 
     def make(**setting_overrides) -> FastAPI:
         app_settings = settings.model_copy(update=setting_overrides)
-        return create_app(app_settings, driver=driver, probe=probe, clock=clock)
+        return create_app(app_settings, driver=driver, probe=probe, busy_probe=busy, clock=clock)
 
     return make
 

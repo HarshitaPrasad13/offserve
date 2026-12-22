@@ -22,6 +22,7 @@ STATUS_FOR_ERROR: dict[type[Exception], int] = {
     registry_errors.VersionInUse: status.HTTP_409_CONFLICT,
     deployment_errors.SettingConflict: status.HTTP_409_CONFLICT,
     deployment_errors.StillStopping: status.HTTP_409_CONFLICT,
+    deployment_errors.StillDraining: status.HTTP_409_CONFLICT,
     # Input that cannot be used.
     registry_errors.LicenseRequired: status.HTTP_400_BAD_REQUEST,
     InspectionError: status.HTTP_400_BAD_REQUEST,

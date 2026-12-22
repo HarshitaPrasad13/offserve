@@ -43,6 +43,13 @@ class EngineAdapter(Protocol):
 
     def health_url(self, plan: ServerPlan) -> str: ...
 
+    def busy_url(self, plan: ServerPlan) -> str:
+        """The server's metrics page, which says how many requests it is working on."""
+        ...
+
+    # The metrics on that page whose sum is the requests running plus the requests queued.
+    busy_metrics: tuple[str, ...]
+
 
 def container_name(model_name: str, version: str) -> str:
     """Readable in `docker ps` (rule 62)."""
@@ -65,10 +72,14 @@ class _HttpServerAdapter:
     def health_url(self, plan: ServerPlan) -> str:
         return self.base_url(plan) + self.health_path
 
+    def busy_url(self, plan: ServerPlan) -> str:
+        return self.base_url(plan) + "/metrics"
+
 
 class VllmAdapter(_HttpServerAdapter):
     engine = Engine.VLLM
     port = 8000
+    busy_metrics = ("vllm:num_requests_running", "vllm:num_requests_waiting")
     model_dir = "/model"
 
     def __init__(self, image: str) -> None:
@@ -101,6 +112,7 @@ class VllmAdapter(_HttpServerAdapter):
 class LlamaCppAdapter(_HttpServerAdapter):
     engine = Engine.LLAMACPP
     port = 8080
+    busy_metrics = ("llamacpp:requests_processing", "llamacpp:requests_deferred")
     model_dir = "/model"
 
     def __init__(self, image: str) -> None:
@@ -124,6 +136,8 @@ class LlamaCppAdapter(_HttpServerAdapter):
                 str(self.port),
                 # Use the chat template stored in the .gguf file.
                 "--jinja",
+                # GET /metrics: how many requests it is running and queueing, for draining.
+                "--metrics",
             ),
             environment=OFFLINE_ENVIRONMENT,
             mounts=(Mount(source=plan.host_model_path, target=model_file),),

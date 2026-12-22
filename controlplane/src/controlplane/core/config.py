@@ -41,3 +41,6 @@ class Settings(DatabaseSettings):
 
     # Deployment manager. 0 turns the background loop off (tests drive it by hand).
     reconcile_interval_seconds: float = Field(default=5.0, ge=0)
+    # Longest wait for running requests to finish before an undeployed model is stopped
+    # anyway. 0 stops it at once.
+    drain_timeout_seconds: float = Field(default=60.0, ge=0, allow_inf_nan=False)

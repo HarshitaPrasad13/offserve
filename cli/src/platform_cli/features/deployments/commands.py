@@ -106,13 +106,19 @@ def undeploy(
     ref: Ref,
     wait: Annotated[bool, typer.Option("--wait", help="Return only when it has stopped.")] = False,
 ) -> None:
-    """Stop a deployed model. Answers still in progress are cut off."""
+    """Stop a deployed model. A model that is serving first gets no new requests and lets the
+    answers in progress finish (draining), for at most the control plane's drain time limit."""
     name, version = parse_ref(ref)
     result = call("POST", _deployment_path(name, version) + "/undeploy")
     if result["already_stopped"]:
         typer.echo(f"{ref} is already stopped")
         return
-    typer.echo(f"stopping {ref}", err=wait)
+    if result["deployment"]["state"] == "draining":
+        limit = f"{result['drain_timeout_seconds']:g}"
+        message = f"draining {ref}; running answers may finish first (at most {limit} s)"
+    else:
+        message = f"stopping {ref}"
+    typer.echo(message, err=wait)
     if wait:
         waiting.wait_for_state(
             _fetcher(name, version), {"stopped"}, float("inf"), on_change=lambda _: None

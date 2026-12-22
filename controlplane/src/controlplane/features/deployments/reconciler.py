@@ -23,7 +23,7 @@ from controlplane.features.deployments.states import Desired, State, move
 from controlplane.features.metrics.service import Metrics
 from controlplane.runtime.driver import ContainerStatus, RuntimeDriver, StartFailed
 from controlplane.runtime.engines import EngineAdapter, ServerPlan
-from controlplane.runtime.health import HealthProbe
+from controlplane.runtime.health import BusyProbe, HealthProbe
 
 log = logging.getLogger("controlplane.reconciler")
 
@@ -37,6 +37,9 @@ STABLE_PERIOD = timedelta(minutes=10)
 # A model still not answering after this long counts as a failed start (rule 38).
 LOADING_TIMEOUT = timedelta(minutes=10)
 SAVED_LOG_LINES = 50
+# A draining model is never stopped sooner than this, so the gateway (which reads the route
+# list every 2 seconds) has surely stopped sending it new requests (drain rule 4).
+DRAIN_MINIMUM_SECONDS = 5.0
 
 Clock = Callable[[], datetime]
 
@@ -55,6 +58,8 @@ class Reconciler:
         adapters: dict[Engine, EngineAdapter],
         probe: HealthProbe,
         host_models_dir: str,
+        busy_probe: BusyProbe | None = None,
+        drain_timeout_seconds: float = 60.0,
         clock: Clock = utc_now,
         metrics: Metrics | None = None,
     ) -> None:
@@ -63,6 +68,8 @@ class Reconciler:
         self._driver = driver
         self._adapters = adapters
         self._probe = probe
+        self._busy_probe = busy_probe
+        self._drain_timeout = drain_timeout_seconds
         self._host_models_dir = host_models_dir
         self._clock = clock
         self._metrics = metrics or Metrics()
@@ -139,7 +146,9 @@ class Reconciler:
         state = State(deployment.state)
 
         if deployment.desired_state == Desired.STOPPED.value:
-            if state is State.STOPPING:
+            if state is State.DRAINING:
+                await self._drain(deployment, container, now)
+            elif state is State.STOPPING:
                 await self._driver.remove(str(deployment.id))
                 move(deployment, State.STOPPED, now)
             return
@@ -151,6 +160,45 @@ class Reconciler:
                 await self._start(deployment, container, now)
         elif state in (State.LOADING, State.READY):
             await self._watch_running(deployment, container, now)
+
+    async def _drain(
+        self, deployment: Deployment, container: ContainerStatus | None, now: datetime
+    ) -> None:
+        """Stop a draining deployment once its model server has no requests left, or when the
+        time limit runs out (drain rules 4 to 8). Time counts from when draining began, which is
+        stored, so a control plane restart does not reset it."""
+        if container is not None and container.running and self._drain_timeout > 0:
+            waited = (now - deployment.state_changed_at).total_seconds()
+            if waited < min(DRAIN_MINIMUM_SECONDS, self._drain_timeout):
+                return
+            busy = await self._requests_in_progress(deployment)
+            if busy != 0:
+                if waited < self._drain_timeout:
+                    return
+                limit = f"stopped after the {self._drain_timeout:g} s drain limit"
+                deployment.reason = (
+                    f"{limit} with {busy} request(s) still running"
+                    if busy is not None
+                    else f"{limit}; the model server did not say whether requests were still "
+                    "running"
+                )
+                log.warning(
+                    "drain time limit reached",
+                    extra={"deployment_id": str(deployment.id), "requests": busy},
+                )
+        # Drained, out of time, or the container is gone or exited (not a crash: it was
+        # asked to stop).
+        move(deployment, State.STOPPING, now)
+        await self._driver.remove(str(deployment.id))
+        move(deployment, State.STOPPED, now)
+
+    async def _requests_in_progress(self, deployment: Deployment) -> int | None:
+        if self._busy_probe is None:
+            return None
+        adapter = self._adapters[Engine(deployment.engine)]
+        return await self._busy_probe(
+            adapter.busy_url(self._plan(deployment)), adapter.busy_metrics
+        )
 
     async def _watch_running(
         self, deployment: Deployment, container: ContainerStatus | None, now: datetime

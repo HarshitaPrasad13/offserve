@@ -288,6 +288,10 @@ Notes on Part 5:
   `model 'qwen3-0.6b-gguf' is not ready yet (state: failed)` and `Retry-After: 5`. This follows
   agreed rule 53 (deployed but no ready copy). But it tells apps to retry in 5 seconds for a
   model that will not come back by itself.
+  **Changed in Phase 4 step 1:** a model whose every copy is `failed` now gets 503
+  `model_failed` with `model 'qwen3-0.6b-gguf' has failed and will not come back by itself; an
+  admin must deploy it again`, without `Retry-After`. A model with a copy still pending,
+  loading or restarting keeps the 503 `model_not_ready` with `Retry-After: 5`.
 
 ## Clean-up after testing
 

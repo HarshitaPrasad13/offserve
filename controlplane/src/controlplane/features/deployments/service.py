@@ -157,7 +157,11 @@ async def undeploy(
     if state is State.FAILED:
         # A failed deployment has no container left to stop.
         move(deployment, State.STOPPED, now)
-    elif state is not State.STOPPING:
+    elif state is State.READY:
+        # It may be answering: let its running requests finish first (drain rule 1).
+        move(deployment, State.DRAINING, now)
+    elif state not in (State.DRAINING, State.STOPPING):
+        # Not serving yet, so nothing to wait for (drain rule 9).
         move(deployment, State.STOPPING, now)
     await session.commit()
     return UndeployOutcome(deployment, already_stopped=False)
@@ -214,8 +218,10 @@ async def routes(session: AsyncSession) -> list[ModelRoute]:
             for d in deployments
             if d.state == State.READY.value and d.base_url
         ]
-        # With nothing ready, the gateway's error names the state of the first copy.
-        state = State.READY.value if ready else deployments[0].state
+        # With nothing ready, the gateway's error names the state of a copy still coming up;
+        # "failed" only when every copy has failed (drain rules 15 and 16).
+        coming_up = [d.state for d in deployments if d.state != State.FAILED.value]
+        state = State.READY.value if ready else (coming_up or [State.FAILED.value])[0]
         result.append(ModelRoute(model=name, state=state, ready=ready))
     return result
 
@@ -224,6 +230,8 @@ def _check_same_settings(existing: Deployment, request: DeployRequest, ref: str)
     """Deploying again is fine; asking for different settings is refused (rules 33 and 34)."""
     if State(existing.state) is State.STOPPING:
         raise errors.StillStopping(ref)
+    if State(existing.state) is State.DRAINING:
+        raise errors.StillDraining(ref)
     if request.max_model_len is not None and request.max_model_len != existing.max_model_len:
         raise errors.SettingConflict(ref, "--max-model-len", str(existing.max_model_len))
     if request.gpu_share is not None and request.gpu_share != existing.gpu_share:

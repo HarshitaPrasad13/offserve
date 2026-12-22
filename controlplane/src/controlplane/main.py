@@ -21,17 +21,23 @@ from controlplane.features.registry.router import router as registry_router
 from controlplane.features.teams.router import router as teams_router
 from controlplane.runtime.driver import RuntimeDriver
 from controlplane.runtime.engines import build_adapters
-from controlplane.runtime.health import HealthProbe, http_health_probe
+from controlplane.runtime.health import (
+    BusyProbe,
+    HealthProbe,
+    http_busy_probe,
+    http_health_probe,
+)
 
 
 def create_app(
     settings: Settings | None = None,
     driver: RuntimeDriver | None = None,
     probe: HealthProbe | None = None,
+    busy_probe: BusyProbe | None = None,
     clock: Clock = utc_now,
 ) -> FastAPI:
-    """Build the app. Tests pass a fake `driver`, `probe` and `clock` instead of Docker, HTTP
-    and the real time."""
+    """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe` and `clock` instead of
+    Docker, HTTP and the real time."""
     # Settings() raises if CONTROLPLANE_ADMIN_TOKEN is missing or too short, so the app refuses
     # to start without a usable admin token.
     settings = settings or Settings()
@@ -48,6 +54,8 @@ def create_app(
         adapters=build_adapters(settings.vllm_image, settings.llamacpp_image),
         probe=probe or http_health_probe(probe_client),
         host_models_dir=settings.host_models_dir,
+        busy_probe=busy_probe or http_busy_probe(probe_client),
+        drain_timeout_seconds=settings.drain_timeout_seconds,
         clock=clock,
         metrics=metrics,
     )

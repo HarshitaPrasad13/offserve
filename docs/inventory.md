@@ -62,3 +62,5 @@ benchmark.
 | Crash to `ready` again (1st crash) | about 20 to 21 s | i5-1155G7, llama.cpp CPU |
 | 3 crashes to `failed` | 65 s from the first kill | i5-1155G7, WSL2 |
 | `failed` to `ready` with one `platform deploy --wait` | 7.3 s | i5-1155G7, llama.cpp CPU |
+| Undeploy of a model started before Phase 4 (no `--metrics`) | `draining` for 64.7 s, then `stopped` with the 60 s limit reason (60 s limit + up to one 5 s loop pass) | i5-1155G7, WSL2 |
+| Undeploy during a 500-token stream (Phase 4 step 1) | the stream finished whole (`[DONE]`) about 13 s after the undeploy; the container was stopped 1.7 s after the stream ended; a new chat 3.4 s after the undeploy got 404 | i5-1155G7, llama.cpp CPU |

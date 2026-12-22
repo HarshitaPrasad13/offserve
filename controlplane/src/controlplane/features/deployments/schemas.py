@@ -65,6 +65,8 @@ class DeployResult(BaseModel):
 class UndeployResult(BaseModel):
     already_stopped: bool
     deployment: DeploymentItem
+    # The longest a draining deployment waits for its running requests (drain rule 13).
+    drain_timeout_seconds: float
 
 
 class DeploymentList(BaseModel):

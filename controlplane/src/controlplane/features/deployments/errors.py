@@ -42,6 +42,11 @@ class GpuShareTooBig(DeploymentError):
         )
 
 
+class StillDraining(DeploymentError):
+    def __init__(self, ref: str) -> None:
+        super().__init__(f"{ref} is still draining; try again when it has stopped")
+
+
 class StillStopping(DeploymentError):
     def __init__(self, ref: str) -> None:
         super().__init__(f"{ref} is still stopping; try again in a few seconds")

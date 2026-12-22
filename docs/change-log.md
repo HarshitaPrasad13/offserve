@@ -6,6 +6,125 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Draining: undeploy lets running answers finish (Phase 4, step 1)
+
+**Date and time:** 2026-12-22 19:42 IST
+
+### What the user wanted
+Phase 4 is about changing a model version in production without dropping answers. Until now,
+`platform undeploy` stopped the model's container at once, so anyone still receiving an answer
+got a broken one (a known limit since Phase 2). The user wanted "draining": a model being
+stopped gets no new requests, the requests it is already working on are allowed to finish
+(with a time limit), and only then is it stopped. This must apply to every stop the control
+plane makes, including the switch from an old version to a new one that rollouts will do in
+step 4. They also wanted a model that has failed for good to answer 503 without `Retry-After`
+(a header that tells apps to try again after some seconds), because it will not come back by
+itself.
+
+### Agreed rules
+1. `platform undeploy NAME:VERSION` on a `ready` deployment moves it to a new state, `draining`, which `platform status` shows. (standard: build-plan 4.8)
+2. Within 2 s (the gateway's route refresh), the gateway sends no new requests to a draining copy. A new chat for that model gets 404 `model_not_found`, the same as an undeployed model today, or goes to another ready version of the same name. (you)
+3. Requests already running on it finish normally: a 200 with the full answer, and streams end with `[DONE]`. (you)
+4. The container is stopped once the model server reports 0 requests running or queued, and no sooner than 5 s after draining began. Then it goes `stopping` → `stopped` as today. (you; the 5 s is a suggestion: it is longer than the gateway's 2 s refresh, so no late request slips in)
+5. The model server itself reports how busy it is. llama.cpp is started with `--metrics` and the control plane reads its processing and queued counts. vLLM reports running and waiting counts on its own `/metrics`. (suggestion: only the model server sees queued requests; the vLLM part cannot be tested on this laptop)
+6. The time limit is 60 s by default, set with `CONTROLPLANE_DRAIN_TIMEOUT_SECONDS` (0 means stop at once). When the limit runs out, the container is stopped anyway, and `platform status NAME:VERSION` shows the reason `stopped after the 60 s drain limit with N request(s) still running`. (you: the limit; standard: 60 s from build-plan 4.8; suggestion: the reason text)
+7. If the model server cannot report how busy it is (no answer, or a container started before this change without `--metrics`), the control plane keeps waiting until the time limit. (suggestion: errs on the side of keeping answers)
+8. If the container exits while draining, the deployment goes straight to `stopped`. This does not count as a crash or restart. (suggestion)
+9. Undeploying a `pending`, `loading` or `restarting` deployment skips draining and stops it at once. A `failed` one goes to `stopped` as today. Undeploying again while it is draining changes nothing and is not an error. (suggestion: these have no answers to protect)
+10. `platform deploy` of the same version while it is draining is refused with 409: `NAME:VERSION is still draining; try again when it has stopped`. (suggestion: same as today's "still stopping")
+11. Draining continues after a control-plane restart. The time limit counts from when draining began, which is stored in the database. (standard: build-plan 4.4, which asks that rollouts survive restarts)
+12. A draining deployment still counts in the memory fit check. (suggestion: its container still holds memory)
+13. `platform undeploy` prints `draining NAME:VERSION; running answers may finish first (at most 60 s)`. With `--wait`, it returns when the deployment is `stopped` and prints `NAME:VERSION is stopped`. The help text no longer says answers are cut off. (suggestion)
+14. `controlplane_deployments{model,state}` gets an 8th state, `draining`. Labels are unchanged and there are no new metrics. `DeploymentNotReady` does not fire for `draining`. (you: label rules)
+15. If every running deployment of a model name is `failed`, the gateway answers 503 `model_failed` with `model 'X' has failed and will not come back by itself; an admin must deploy it again`, and no `Retry-After`. (you; suggestion: the code and message)
+16. If any deployment of that name is `pending`, `loading` or `restarting`, the gateway keeps today's 503 `model_not_ready` with `Retry-After: 5`. (suggestion: one failed copy should not hide a copy that is still coming up)
+17. In `docs/known-limits.md`, the "undeploy cuts off answers" limit is marked fixed. A new line says `./dev.sh down` still stops model containers at once. The verification doc gets a note on the new 503 for failed models. (you)
+
+The user also confirmed that "replace" means any stop the control plane makes, including the
+version swap in step 4, and that the Phase 4 steps keep the user's order (draining first) with
+the full scope of the build plan. While building, one detail came up that the rules did not
+fix, and the wording was chosen without asking: when the model server never says how busy it
+is (rule 7), the reason reads `stopped after the 60 s drain limit; the model server did not
+say whether requests were still running`.
+
+### What changed
+**Undeploy waits for running answers.** Before:
+
+```
+$ platform undeploy qwen3-0.6b-gguf:1
+stopping qwen3-0.6b-gguf:1          # the container was stopped at once
+```
+
+Now, for a model that is serving:
+
+```
+$ platform undeploy qwen3-0.6b-gguf:1
+draining qwen3-0.6b-gguf:1; running answers may finish first (at most 60 s)
+```
+
+`platform status` shows the new state `draining`. During draining, new chats for that model
+get 404 (as for any model that is not deployed), or go to another ready version of the same
+name. Answers already being written carry on to the end. The control plane asks the model
+server every 5 seconds how many requests it is still working on, both those being answered and
+those waiting in its queue. It reads this from the model server's own numbers page
+(`/metrics`), which llama.cpp now always switches on. When the count is 0, and at least 5
+seconds have passed, the container is stopped and the state becomes `stopped`.
+
+There is a time limit: 60 seconds by default, changed with the control plane setting
+`CONTROLPLANE_DRAIN_TIMEOUT_SECONDS` (0 stops at once). When it runs out, the model is stopped
+anyway, and `platform status qwen3-0.6b-gguf:1` says why, for example
+`stopped after the 60 s drain limit with 2 request(s) still running`. A model container started
+before this change has no numbers page, so its first undeploy always waits the full 60 seconds.
+
+A model that is not serving yet (pending, loading or restarting) is still stopped at once.
+Deploying a version again while it is draining is refused with
+`qwen3-0.6b-gguf:1 is still draining; try again when it has stopped`. Draining continues
+correctly if the control plane restarts in the middle, because the time it began is stored in
+the database. `./dev.sh down` still stops every model at once.
+
+**A failed model says so.** Before, a model that had crashed 3 times and given up answered
+`503 model 'qwen3-0.6b-gguf' is not ready yet (state: failed)` with `Retry-After: 5`, telling
+apps to try again in 5 seconds for something that would never come back. Now it answers 503
+with code `model_failed`, the message `model 'qwen3-0.6b-gguf' has failed and will not come
+back by itself; an admin must deploy it again`, and no `Retry-After`. If another version of the
+same name is still starting, the old "not ready yet" answer with `Retry-After: 5` stays.
+
+**Numbers.** The control plane's deployment count per state now has an 8th state, `draining`.
+The "deployment not ready" alert does not fire for it.
+
+**Checked on the laptop:** undeploying the old container took 64.7 s with the "did not say"
+reason. After deploying again, an undeploy 4 s into a 500-token streamed answer let the answer
+finish whole (`[DONE]`), a new chat 3 s later got 404, and the container stopped 1.7 s after the
+stream ended. After 3 crashes, a chat got the new 503 `model_failed` without `Retry-After`; a
+model still loading got `model_not_ready` with `Retry-After: 5`.
+
+### Files changed
+- `controlplane/src/controlplane/features/deployments/states.py`: the new `draining` state and the moves allowed into and out of it; draining still holds memory.
+- `controlplane/src/controlplane/features/deployments/service.py`: undeploy moves a ready model to `draining`; a deploy while draining is refused; the route list reports `failed` only when every copy has failed.
+- `controlplane/src/controlplane/features/deployments/reconciler.py`: the deployment loop drains: it asks the model server how busy it is, and stops the container when it is idle or out of time, recording the reason.
+- `controlplane/src/controlplane/features/deployments/errors.py`, `controlplane/src/controlplane/core/http_errors.py`: the 409 "still draining" error.
+- `controlplane/src/controlplane/features/deployments/schemas.py`, `controlplane/src/controlplane/features/deployments/router.py`: the undeploy answer includes the drain time limit, for the CLI's message.
+- `controlplane/src/controlplane/runtime/health.py`: reads how many requests a model server is working on from its metrics page.
+- `controlplane/src/controlplane/runtime/engines.py`: llama.cpp is started with `--metrics`; each engine says which of its numbers count running and queued requests.
+- `controlplane/src/controlplane/core/config.py`: the `CONTROLPLANE_DRAIN_TIMEOUT_SECONDS` setting.
+- `controlplane/src/controlplane/main.py`: connects the busy check and the time limit to the deployment loop.
+- `controlplane/src/controlplane/features/metrics/service.py`: comment updated to 8 states.
+- `controlplane/migrations/versions/0003_draining_state.py`: new. Lets the database store the `draining` state (a downgrade turns draining rows into `stopping`).
+- `gateway/src/gateway/features/routing/dependencies.py`: the 503 `model_failed` answer without `Retry-After`.
+- `cli/src/platform_cli/features/deployments/commands.py`: the undeploy message and help text.
+- `controlplane/tests/features/deployments/test_draining.py`, `controlplane/tests/runtime/test_busy_probe.py`, `gateway/tests/features/routing/test_draining.py`: new. Tests for rules 1 to 16.
+- `controlplane/tests/fakes/runtime.py`, `controlplane/tests/conftest.py`: a stand-in for the model server's busy count, used by the tests.
+- `controlplane/tests/features/deployments/test_status_logs_undeploy.py`, `controlplane/tests/features/metrics/test_metrics.py`, `gateway/tests/features/routing/test_routing.py`, `cli/tests/features/deployments/test_commands.py`: older tests changed to the new behaviour (undeploy drains first, 8 states, a failed model's new 503), plus the CLI tests for rule 13.
+- `tests/e2e/prometheus/alerts.test.yml`: a test that `draining` never fires the not-ready alert.
+- `tests/e2e/rollouts-config.sh`: new. Checks the Phase 4 docs (rule 17).
+- `.github/workflows/ci.yaml`: runs `tests/e2e/rollouts-config.sh`.
+- `docs/known-limits.md`: the "undeploy cuts off answers" limit marked fixed; new limits for `./dev.sh down`, old containers without `--metrics`, and the 5-second check.
+- `docs/phase-1-and-2-verification.md`: note on the new 503 for failed models.
+- `docs/phase-2.md`: the new setting in the settings table.
+- `docs/inventory.md`: the measured drain times.
+
+---
+
 ## Full dashboard and two alerts (Phase 3, step 7)
 
 **Date and time:** 2026-12-22 19:07 IST

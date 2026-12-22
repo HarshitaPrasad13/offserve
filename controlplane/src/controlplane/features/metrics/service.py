@@ -28,7 +28,7 @@ Counts = dict[str, dict[str, int]]  # model -> state -> number of deployments
 
 
 class _DeploymentCounts(Collector):
-    """Publishes the counts last read from the database, with all 7 states for each model."""
+    """Publishes the counts last read from the database, with all 8 states for each model."""
 
     def __init__(self) -> None:
         self.counts: Counts = {}

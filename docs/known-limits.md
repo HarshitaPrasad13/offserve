@@ -1,8 +1,11 @@
-# Known limits (Phase 2 and Phase 3)
+# Known limits (Phase 2 to Phase 4)
 
 - **Docker only.** The stack runs with Docker Compose on one machine; there is no k3s setup yet (Phase 6).
 - **The control plane has full control of Docker.** It starts model containers through the Docker socket (`/var/run/docker.sock`), which can do anything Docker can. This is a development shortcut; the Kubernetes driver replaces it in Phase 6.
-- **Undeploying cuts off answers in progress.** The model container is stopped at once. Waiting for running answers to finish (draining) comes with safe rollouts in Phase 4.
+- **Fixed in Phase 4: undeploying cut off answers in progress.** `platform undeploy` used to stop the model container at once. Now a model that is serving first goes to `draining`: the gateway stops sending it new requests within about 2 seconds, and the control plane stops the container only when the model server says it has no requests left (at least 5 s after draining began), or after 60 s at most (`CONTROLPLANE_DRAIN_TIMEOUT_SECONDS`). If time runs out, `platform status` says how many requests were still running.
+- **`./dev.sh down` stops models at once.** It removes the model containers without draining, so answers in progress are cut off. Draining applies to `platform undeploy` (and, from Phase 4 step 4, to the version swap of a rollout), not to shutting down the whole stack.
+- **A model started before Phase 4 is waited on for the whole drain time limit.** Draining asks llama.cpp's `/metrics` page how busy it is, which only exists for containers started with `--metrics` (every container started from Phase 4 on). A model container started earlier gives no answer, so its undeploy waits the full 60 s. Deploying it again (after an undeploy) fixes this.
+- **Draining is checked every 5 seconds.** The deployment loop looks at draining models on each pass, so a model with no requests left still stops 5 to 10 s after `platform undeploy`.
 - **The route list has no password.** The gateway reads `/internal/routes` from the control plane without a token. It holds only model names and internal addresses, and the control plane's port is published only on `127.0.0.1`. Phase 5 adds proper access control.
 - **One temporary admin token.** Anyone with `ADMIN_TOKEN` can manage every key and model. Every registered model is recorded as added by `admin`. Roles and named users come in Phase 5.
 - **The fit check uses settings, not the real GPU.** GPU memory is a setting (4 GB by default). It does not read the GPU itself, and it does not know about programs outside offserve that use GPU memory.

@@ -22,7 +22,17 @@ DEPLOYMENTS = "controlplane_deployments"
 RESTARTS = "controlplane_restarts_total"
 ERRORS = "controlplane_reconcile_errors_total"
 DURATION = "controlplane_reconcile_duration_seconds"
-STATES = ("pending", "loading", "ready", "restarting", "failed", "stopping", "stopped")
+# Phase 4 drain rule 14 added "draining" as an 8th state.
+STATES = (
+    "pending",
+    "loading",
+    "ready",
+    "restarting",
+    "failed",
+    "draining",
+    "stopping",
+    "stopped",
+)
 GPU, CPU = "qwen3-0.6b", "qwen3-0.6b-gguf"
 ADMIN_TOKEN = "test-admin-token-" + "x" * 32  # as in conftest.py
 HOST_MODELS_DIR = "/srv/models"
@@ -95,7 +105,7 @@ async def test_step6_rule1_metrics_without_admin_token(open_client: AsyncClient)
 
 
 async def test_step6_rule2_states_follow_the_deployment(
-    client: AsyncClient, models_dir: Path, reconcile
+    client: AsyncClient, models_dir: Path, clock: FakeClock, reconcile
 ) -> None:
     await register_gpu_model(client, models_dir)
     await deploy(client, GPU, "1")
@@ -105,7 +115,8 @@ async def test_step6_rule2_states_follow_the_deployment(
     await reconcile()
     assert states_of(await scrape(client), GPU) == only("ready")
     await undeploy(client, GPU, "1")
-    assert states_of(await scrape(client), GPU) == only("stopping")
+    assert states_of(await scrape(client), GPU) == only("draining")
+    clock.advance(seconds=5)
     await reconcile()
     assert states_of(await scrape(client), GPU) == only("stopped")
 
@@ -130,7 +141,7 @@ async def test_step6_rule3_matches_platform_status_without_a_loop_pass(
     await ready_model(client, models_dir, reconcile)
     await undeploy(client, GPU, "1")  # changes the database only; no loop pass yet
     status = (await deployment(client, GPU, "1"))["state"]
-    assert status == "stopping"
+    assert status == "draining"
     assert states_of(await scrape(client), GPU) == only(status)
 
 
@@ -146,10 +157,11 @@ async def test_step6_rule3_another_control_plane_sees_the_same_numbers(
         await other.state.engine.dispose()
 
 
-# ---- rule 4: all 7 states for a model with a deployment, nothing for one without ----
+# ---- rule 4: all 8 states (7, plus draining from Phase 4) for a model with a deployment,
+# nothing for one without ----
 
 
-async def test_step6_rule4_all_seven_states_with_zeros(
+async def test_step6_rule4_all_states_with_zeros(
     client: AsyncClient, models_dir: Path, reconcile
 ) -> None:
     await ready_model(client, models_dir, reconcile)
