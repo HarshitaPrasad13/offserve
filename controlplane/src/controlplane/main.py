@@ -22,6 +22,8 @@ from controlplane.features.keys.router import router as keys_router
 from controlplane.features.metrics.router import router as metrics_router
 from controlplane.features.metrics.service import Metrics
 from controlplane.features.registry.router import router as registry_router
+from controlplane.features.rollouts.controller import RolloutController
+from controlplane.features.rollouts.router import router as rollouts_router
 from controlplane.features.teams.router import router as teams_router
 from controlplane.features.traffic.router import router as traffic_router
 from controlplane.runtime.driver import RuntimeDriver
@@ -64,6 +66,7 @@ def create_app(
         drain_timeout_seconds=settings.drain_timeout_seconds,
         clock=clock,
         metrics=metrics,
+        after_pass=RolloutController(sessionmaker, clock).tick,
     )
 
     # Eval cases can take up to a minute each, so they get their own client.
@@ -123,6 +126,7 @@ def create_app(
         deployments_router,
         evals_router,
         traffic_router,
+        rollouts_router,
     ):
         app.include_router(router, prefix="/admin", dependencies=admin)
     app.include_router(internal_router)

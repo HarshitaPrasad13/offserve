@@ -11,7 +11,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, text
@@ -62,6 +62,7 @@ class Reconciler:
         drain_timeout_seconds: float = 60.0,
         clock: Clock = utc_now,
         metrics: Metrics | None = None,
+        after_pass: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._engine = engine
         self._sessionmaker = sessionmaker
@@ -73,6 +74,8 @@ class Reconciler:
         self._host_models_dir = host_models_dir
         self._clock = clock
         self._metrics = metrics or Metrics()
+        # Runs after every pass over the deployments, under the same lock (the rollouts).
+        self._after_pass = after_pass
 
     async def run_forever(self, interval_seconds: float) -> None:
         while True:
@@ -107,6 +110,8 @@ class Reconciler:
                 return False
             try:
                 await self._reconcile_all()
+                if self._after_pass is not None:
+                    await self._after_pass()
             finally:
                 await lock_conn.execute(
                     text("SELECT pg_advisory_unlock(:id)"), {"id": RECONCILER_LOCK_ID}

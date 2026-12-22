@@ -6,6 +6,119 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Canary rollouts and rollback (Phase 4, step 4)
+
+**Date and time:** 2026-12-22 23:35 IST
+
+### What the user wanted
+Changing a model to a new version should be safe. The new version should first get a small
+share of the real chats, then more, and finally all of them, with the old version stopped
+only after its running answers have finished. Going back to the old version should be one
+command, at any time, even after the change is complete. The user wanted this built on the
+traffic split (step 3) and draining (step 1), stored so that it survives a control plane
+restart, with no new metrics or images. The eval gate and automatic rollback come in step 5.
+
+### Agreed rules
+1. `platform rollout NAME:NEW [--canary 10] [--then 50] [--step-time 10m]` starts a rollout and prints `rollout of NAME from version 1 to version 2 started: 10%, then 50%, then 100%, 10m per step`. (you; standard: build-plan 4.9)
+2. The old version is the one other version of NAME that is `ready`. With none: 409 `NAME has no ready version to roll out from; deploy one first`. With more than one: 409 `NAME has more than one ready version (1, 3); undeploy all but one first`. (suggestion: never three loaded; a clear "from")
+3. `--canary` is 1 to 99, and `--then` must be above `--canary` and below 100. `--step-time` is 10s to 24h. Anything else gets a usage error, and the API answers 422. (suggestion)
+4. Only one rollout per model name at a time. A second one gets 409 `a rollout of NAME is already in progress (state: X)`. (suggestion)
+5. NEW must be registered (404 otherwise) and must not be the old version (422). If NEW is not deployed, the rollout deploys it with the usual memory fit check. A deploy that doesn't fit is refused with the existing 422, and no rollout is stored. (suggestion)
+6. States: `pending` (NEW starting) → `canary` (at the `--canary` %, then the `--then` %) → `finishing` (NEW at 100%, old draining) → `complete`. Rolling back goes from `pending` or `canary` → `rolling_back` (old at 100%, NEW draining) → `rolled_back`. Step 5 adds `evaluating` and `failed_eval`. (standard: build-plan 4.4, adapted)
+7. When NEW becomes `ready`, the traffic split becomes NEW `--canary`% / old the rest. After each `--step-time` it moves to `--then`%, then to 100%. (you; standard: build-plan 4.6, without the checks, which are step 5)
+8. At 100%, the old version is undeployed with step 1 draining: answers in progress finish, and it stops after at most 60 s. When it is `stopped`, the split is cleared and the rollout becomes `complete`. (you)
+9. If NEW turns `failed` while `pending`, the rollout rolls back with the reason `NAME:2 failed to start: <deploy reason>`. (suggestion: nothing to wait for)
+10. `platform rollback NAME` during `pending` or `canary` sets old to 100% at once and undeploys NEW with draining. It prints `rolling back NAME to version 1`. When NEW is `stopped`, the split is cleared and the state is `rolled_back` with the reason `rolled back by hand`. (you)
+11. `platform rollback NAME` when NAME has no rollout at all: 409 `NAME has no rollout to roll back`. (suggestion; changed by the user to match the rollback after completion)
+12. `platform rollout status [NAME]` shows the latest rollout per name: MODEL, FROM, TO, STATE, TRAFFIC (NEW's %), NEXT STEP (time left in the current step, or `-`), REASON. (standard: build-plan 4.7)
+13. While a rollout is in progress, `traffic set/clear` on that name, and undeploying either of its two versions, get 409 `a rollout of NAME is in progress; use platform rollback NAME`. (suggestion: one owner for the split)
+14. A rollout is stored in the database and continues after a control-plane restart. A step's time counts from when the step began, which is stored. (standard: build-plan 4.4)
+15. Steps change on the deployment loop's pass (every 5 s), so a step can start up to 5 s late, and the gateway follows within 2 s more. (suggestion)
+16. `platform rollout ... --wait` prints each state or percent change as it happens and returns when the rollout ends. It exits 0 for `complete` and 1 for `rolled_back`, with the reason. (suggestion: one-line demo)
+17. The rollout endpoints need the admin token. No new metrics, no new images. (standard: existing admin API; you)
+18. Known limits gain a line: on this laptop both versions run on the CPU at once, so each one is slower during a rollout. (suggestion)
+
+The user also decided:
+- **Rollback after completion** (you): after a rollout is `complete`, `platform rollback NAME` brings the previous version back. It deploys it (with the fit check), waits until it is ready, moves 100% to it, then drains the new one. This works only for the latest complete rollout of that name, and only if the previous version is still registered. The state becomes `rolled_back` with the reason `rolled back by hand after completion`.
+- **`--then`** takes one value, as in build-plan 4.9.
+- **Edge case 1** (suggestion, approved): rollback during `finishing` gets 409 `the rollout of NAME is finishing; roll back when it is complete`.
+- **Edge case 2** (suggestion, approved): rollback when the latest rollout is already `rolling_back` or `rolled_back` changes nothing and exits 0, with `NAME is already rolling back` or `NAME's latest rollout is already rolled back`.
+- **Edge case 3** (suggestion, approved): if, during a rollback after completion, the previous version fails to start, the new version keeps 100%, and the rollout returns to `complete` with the reason `rollback failed: NAME:1 failed to start: <reason>`. The failed copy is stopped.
+
+While building, one wording came up that the rules did not fix: the 422 of rule 5 says
+`NAME:1 is already the version serving NAME`. The user accepted it afterwards.
+
+### What changed
+**Rolling out a new version.** With version 1 serving:
+
+```
+$ platform rollout qwen3-0.6b-gguf:2 --step-time 30s --wait
+rollout of qwen3-0.6b-gguf from version 1 to version 2 started: 10%, then 50%, then 100%, 30s per step
+  pending
+  canary 10%
+  canary 50%
+  finishing 100%
+  complete
+rollout of qwen3-0.6b-gguf to version 2 is complete
+```
+
+The platform starts version 2 (after the usual memory check), waits until it is ready, and then
+uses the traffic split from step 3: 10% of the chats to version 2 (the "canary", a small first
+group that tries the new version), then 50%, then 100%. Each share lasts the step time (10
+minutes by default). At 100%, version 1 is "drained" as in step 1: it gets no new chats, its
+running answers finish, and then it is stopped. The rollout is then `complete` and the split is
+removed. Without `--wait`, the command returns at once and the rollout carries on in the
+background. A control plane restart in the middle continues it from the same step.
+
+**Watching it.** `platform rollout status` shows the latest rollout of each model: from and to
+which version, its state, the new version's share, the time left before the next step, and the
+reason it ended. While a rollout runs, `platform traffic set/clear` for that model and
+`platform undeploy` of its two versions are refused with
+`a rollout of qwen3-0.6b-gguf is in progress; use platform rollback qwen3-0.6b-gguf`.
+
+**Going back.** `platform rollback qwen3-0.6b-gguf` prints
+`rolling back qwen3-0.6b-gguf to version 1`.
+- **During the rollout:** all chats go to version 1 at once, and version 2 drains and stops.
+- **After a complete rollout:** version 1 is started again first. Version 2 keeps every chat
+  until version 1 is ready, then version 2 drains. If version 1 cannot start, version 2 keeps
+  serving and the rollout says `rollback failed: ...`.
+- **Again:** running rollback a second time changes nothing.
+- **When finishing:** while version 1 is already draining at the end of a rollout, a rollback
+  is refused until the rollout is complete.
+- **New version won't start:** the rollout rolls back by itself, with the reason.
+
+**Checked on the laptop** (30 s steps, a chat sent every second during each check, with a
+temporary key):
+1. `:1` → `:2` with `--wait`: `complete` after 84 s. `:2` was ready, `:1` was stopped and there
+   was no split. All 68 chats got 200.
+2. `platform rollback` after completion: `:1` was ready again after about 11 s, `:2` drained,
+   and the rollout was `rolled_back` 16 s after the command, with the reason
+   `rolled back by hand after completion`. All 14 chats got 200. A second rollback said
+   `qwen3-0.6b-gguf's latest rollout is already rolled back`.
+3. `:1` → `:2` again, then a rollback by hand during the 10% canary: `traffic clear` and
+   `undeploy qwen3-0.6b-gguf:2` were refused with 409 during the canary. The rollout was
+   `rolled_back` (`rolled back by hand`) 9 s after the rollback. All 20 chats got 200.
+
+At the end only `:1` was ready and there was no split. `:3` was never loaded. The key was
+revoked and its file deleted.
+
+### Files changed
+- `controlplane/migrations/versions/0006_rollouts.py`: new. The table of rollouts, with at most one in progress per model name.
+- `controlplane/src/controlplane/features/rollouts/`: new. Starting and rolling back rollouts and their checks (`service.py`), the steps taken on each loop pass (`controller.py`), the table and its states (`models.py`), the API (`router.py`, `schemas.py`) and the error messages (`errors.py`).
+- `controlplane/src/controlplane/features/deployments/reconciler.py`: after each pass over the deployments, the loop now also moves the rollouts on.
+- `controlplane/src/controlplane/features/deployments/router.py`: undeploying a version that a running rollout uses is refused.
+- `controlplane/src/controlplane/features/traffic/service.py`: changing the split by hand is refused during a rollout, and the rollout can write and remove the split itself.
+- `controlplane/src/controlplane/core/http_errors.py`: the status codes of the rollout errors.
+- `controlplane/src/controlplane/main.py`: adds the rollout API and connects the rollout steps to the loop.
+- `cli/src/platform_cli/features/rollouts/`: new. `platform rollout`, `platform rollout status` and `platform rollback`.
+- `cli/src/platform_cli/main.py`: adds the rollout commands.
+- `controlplane/tests/features/rollouts/test_rollouts.py`, `cli/tests/features/rollouts/test_commands.py`: new. Tests for rules 1 to 17, the rollback after completion and the three edge cases.
+- `controlplane/tests/conftest.py`: empties the new table between tests.
+- `tests/e2e/rollouts-config.sh`: checks rules 17 and 18.
+- `docs/known-limits.md`: two new lines: both versions share the CPU during a rollout on this laptop, and steps can start a few seconds late.
+
+---
+
 ## Traffic split: share a model's chats between two versions (Phase 4, step 3)
 
 **Date and time:** 2026-12-22 23:17 IST

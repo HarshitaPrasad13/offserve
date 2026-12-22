@@ -5,6 +5,8 @@
 # images, the eval scores are recorded, and the new limits are written down.
 # Step 3 (traffic split) rules 19 and 20: still no new images, and the known limits say the
 # split is random per chat.
+# Step 4 (canary and rollback) rules 17 and 18: still no new images, and the known limits say
+# both versions share the CPU during a rollout on this laptop.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -66,9 +68,9 @@ print(" ".join(sorted(s["image"] for s in services.values() if "image" in s and 
 ' "$CONFIG")"
 EXPECTED_IMAGES="grafana/grafana:13.4.0 postgres:17.11-bookworm prom/prometheus:v3.17.0"
 if [[ "$IMAGES" == "$EXPECTED_IMAGES" ]]; then
-  pass "eval rule 29, split rule 19: no new images"
+  pass "eval rule 29, split rule 19, rollout rule 17: no new images"
 else
-  fail "eval rule 29, split rule 19: no new images (got: $IMAGES)"
+  fail "eval rule 29, split rule 19, rollout rule 17: no new images (got: $IMAGES)"
 fi
 
 INVENTORY=docs/inventory.md
@@ -96,6 +98,12 @@ if grep -iqE '^- \*\*.*split.*random' "$LIMITS"; then
   pass "split rule 20: known limits say the traffic split is random per chat"
 else
   fail "split rule 20: known limits say the traffic split is random per chat"
+fi
+
+if grep -iqE '^- \*\*.*rollout.*(CPU|slower)' "$LIMITS"; then
+  pass "rollout rule 18: known limits say both versions share the CPU during a rollout"
+else
+  fail "rollout rule 18: known limits say both versions share the CPU during a rollout"
 fi
 
 exit "$FAILED"

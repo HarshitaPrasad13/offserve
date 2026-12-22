@@ -23,6 +23,7 @@ ADMIN_TOKEN = "test-admin-token-" + "x" * 32
 HOST_MODELS_DIR = "/srv/models"
 ALL_TABLES = ", ".join(
     (
+        "rollouts",
         "traffic_splits",
         "eval_case_results",
         "eval_runs",

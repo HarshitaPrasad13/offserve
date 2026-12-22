@@ -17,6 +17,7 @@ from controlplane.features.deployments.schemas import (
     RouteList,
     UndeployResult,
 )
+from controlplane.features.traffic.service import refuse_during_rollout
 
 router = APIRouter(prefix="/deployments", tags=["deployments"])
 # Read by the gateway on the internal network; it holds only model names and addresses.
@@ -77,6 +78,8 @@ async def show_deployment(
 async def undeploy(
     name: str, version: str, request: Request, session: AsyncSession = Depends(get_session)
 ) -> UndeployResult:
+    # A rollout's two versions are stopped by the rollout itself (rollout rule 13).
+    await refuse_during_rollout(session, name, version)
     outcome = await service.undeploy(session, name, version, _now(request))
     return UndeployResult(
         already_stopped=outcome.already_stopped,
