@@ -8,9 +8,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from controlplane.core.engines import Engine, FakeEngineOff
+from controlplane.core.names import model_ref
 from controlplane.features.deployments import service as deployments
 from controlplane.features.deployments.models import Deployment
 from controlplane.features.deployments.states import State
+from controlplane.features.evals import dataset as datasets
+from controlplane.features.evals.models import EvalRun
 from controlplane.features.registry import service as registry
 from controlplane.features.registry.errors import VersionNotRegistered
 from controlplane.features.registry.models import Model, ModelVersion
@@ -24,6 +28,16 @@ class RolloutPlan:
     canary: int
     then: int
     step_seconds: int
+    # The golden dataset, like "general:1"; None means the newest "general" (step 5 rule 2).
+    dataset: str | None = None
+    min_requests: int = 20
+    speed_check: bool = True
+
+
+@dataclass(frozen=True)
+class GateSettings:
+    evals_dir: str
+    margin: float
 
 
 @dataclass(frozen=True)
@@ -41,9 +55,13 @@ async def start(
     version: str,
     plan: RolloutPlan,
     now: datetime,
+    gate: GateSettings,
 ) -> Rollout:
-    """Check the request, deploy the new version and store the rollout (rules 1 to 5)."""
+    """Check the request, deploy the new version and store the rollout (step 4 rules 1 to 5;
+    step 5 rules 2 to 5 and 24)."""
     new = await registry.get_version(session, name, version)
+    if new.format == Engine.FAKE.value and not limits.allow_fake_engine:
+        raise FakeEngineOff()
     active = await _active(session, new.model_id)
     if active is not None:
         raise errors.AlreadyInProgress(name, active.state)
@@ -57,6 +75,10 @@ async def start(
     if len(others) > 1:
         raise errors.MoreThanOneReady(name, [v.version for v in others])
     [old] = others
+    dataset = datasets.load(gate.evals_dir, plan.dataset)
+    old_run = await _latest_finished_score(session, old.id, dataset.name, dataset.version)
+    if old_run is None:
+        raise errors.NoBaseline(model_ref(name, old.version), dataset.name, dataset.version)
 
     # The usual deploy, with its memory fit check; if it is refused, nothing is stored.
     await deployments.deploy(
@@ -74,6 +96,12 @@ async def start(
         state=RolloutState.PENDING.value,
         traffic_percent=0,
         started_at=now,
+        dataset=dataset.name,
+        dataset_version=dataset.version,
+        old_score=old_run.score,
+        pass_mark=round(old_run.score - gate.margin, 1),
+        min_requests=plan.min_requests,
+        speed_check=plan.speed_check,
     )
     session.add(rollout)
     await session.commit()
@@ -185,6 +213,23 @@ async def _get(session: AsyncSession, rollout_id, *, for_update: bool = False) -
     if for_update:
         query = query.with_for_update(of=Rollout)
     return (await session.scalars(query)).one()
+
+
+async def _latest_finished_score(
+    session: AsyncSession, version_id, dataset: str, dataset_version: int
+) -> EvalRun | None:
+    """The old version's newest finished score on this dataset version (step 5 rule 3)."""
+    return await session.scalar(
+        select(EvalRun)
+        .where(
+            EvalRun.model_version_id == version_id,
+            EvalRun.dataset == dataset,
+            EvalRun.dataset_version == dataset_version,
+            EvalRun.state == "finished",
+        )
+        .order_by(EvalRun.started_at.desc())
+        .limit(1)
+    )
 
 
 async def _ready_versions(session: AsyncSession, model_id) -> list[ModelVersion]:

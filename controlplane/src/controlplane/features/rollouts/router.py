@@ -29,8 +29,19 @@ async def start_rollout(
         request.app.state.deploy_limits,
         body.name,
         body.version,
-        service.RolloutPlan(body.canary, body.then, body.step_seconds),
+        service.RolloutPlan(
+            canary=body.canary,
+            then=body.then,
+            step_seconds=body.step_seconds,
+            dataset=body.dataset,
+            min_requests=body.min_requests,
+            speed_check=body.speed_check,
+        ),
         _now(request),
+        service.GateSettings(
+            evals_dir=request.app.state.settings.evals_dir,
+            margin=request.app.state.settings.eval_gate_margin,
+        ),
     )
     return RolloutItem.of(rollout)
 

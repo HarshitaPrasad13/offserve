@@ -7,7 +7,13 @@ from datetime import datetime
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from controlplane.core.engines import Device, Engine, device_for_engine, engine_for_format
+from controlplane.core.engines import (
+    Device,
+    Engine,
+    FakeEngineOff,
+    device_for_engine,
+    engine_for_format,
+)
 from controlplane.core.names import model_ref
 from controlplane.features.deployments import errors
 from controlplane.features.deployments.fit_check import (
@@ -20,6 +26,7 @@ from controlplane.features.deployments.models import Deployment
 from controlplane.features.deployments.states import HOLDS_MEMORY, Desired, State, move
 from controlplane.features.registry import service as registry
 from controlplane.features.registry.models import Model, ModelVersion
+from controlplane.features.rollouts.models import Rollout, RolloutState
 from controlplane.features.traffic.models import TrafficSplit
 from controlplane.runtime.driver import RuntimeDriver
 
@@ -36,6 +43,8 @@ class DeployLimits:
     default_max_model_len: int
     gpu_overhead_bytes: int
     cpu_overhead_bytes: int
+    # Phase 4 step 5 rule 24: fake versions may be deployed only with this switch on.
+    allow_fake_engine: bool = False
 
     @classmethod
     def from_gb(
@@ -48,6 +57,7 @@ class DeployLimits:
         default_max_model_len: int,
         gpu_overhead_gb: float,
         cpu_overhead_gb: float,
+        allow_fake_engine: bool = False,
     ) -> "DeployLimits":
         return cls(
             gpu_bytes=gb_to_bytes(gpu_memory_gb),
@@ -57,6 +67,7 @@ class DeployLimits:
             default_max_model_len=default_max_model_len,
             gpu_overhead_bytes=gb_to_bytes(gpu_overhead_gb),
             cpu_overhead_bytes=gb_to_bytes(cpu_overhead_gb),
+            allow_fake_engine=allow_fake_engine,
         )
 
 
@@ -100,6 +111,9 @@ class ModelRoute:
     ready: list[ReadyCopy]
     # Percent of the chats per version, or None when the name has no traffic split.
     split: dict[str, int] | None = None
+    # The version that is the canary of a rollout, for the gateway's rollout numbers (step 5
+    # rule 10), or None.
+    canary: str | None = None
 
 
 async def deploy(
@@ -113,6 +127,8 @@ async def deploy(
     version = await registry.get_version(session, request.name, request.version)
     ref = model_ref(request.name, request.version)
     engine = engine_for_format(version.format)
+    if engine is Engine.FAKE and not limits.allow_fake_engine:
+        raise FakeEngineOff()
     device = device_for_engine(engine)
     if request.gpu_share is not None and device is not Device.GPU:
         raise errors.GpuShareNotForCpu(ref)
@@ -210,6 +226,7 @@ async def read_logs(
 async def routes(session: AsyncSession) -> list[ModelRoute]:
     """Every model name that is deployed, with the addresses of its ready copies (rule 50)."""
     splits = await traffic_splits(session)
+    canaries = await _canaries(session)
     by_model: dict[str, list[Deployment]] = {}
     for deployment in await list_deployments(session):
         if deployment.desired_state == Desired.RUNNING.value:
@@ -226,8 +243,26 @@ async def routes(session: AsyncSession) -> list[ModelRoute]:
         # "failed" only when every copy has failed (drain rules 15 and 16).
         coming_up = [d.state for d in deployments if d.state != State.FAILED.value]
         state = State.READY.value if ready else (coming_up or [State.FAILED.value])[0]
-        result.append(ModelRoute(model=name, state=state, ready=ready, split=splits.get(name)))
+        result.append(
+            ModelRoute(
+                model=name,
+                state=state,
+                ready=ready,
+                split=splits.get(name),
+                canary=canaries.get(name),
+            )
+        )
     return result
+
+
+async def _canaries(session: AsyncSession) -> dict[str, str]:
+    """Model name -> the new version of a rollout at `canary` or `finishing`."""
+    found = await session.scalars(
+        select(Rollout)
+        .where(Rollout.state.in_([RolloutState.CANARY.value, RolloutState.FINISHING.value]))
+        .execution_options(populate_existing=True)
+    )
+    return {rollout.name: rollout.new_version for rollout in found}
 
 
 async def traffic_splits(session: AsyncSession) -> dict[str, dict[str, int]]:
@@ -306,7 +341,7 @@ async def _check_cpu_fit(
     ref: str,
     max_model_len: int,
 ) -> None:
-    need = memory_need(shape_of(version), max_model_len, limits.cpu_overhead_bytes)
+    need = memory_need(shape_of(version), max_model_len, _cpu_overhead(version, limits))
     others = [
         (_ref_of(d), _cpu_need(d, limits).total_bytes)
         for d in await _deployments_holding_memory(session, Device.CPU, version.id)
@@ -317,8 +352,16 @@ async def _check_cpu_fit(
 
 def _cpu_need(deployment: Deployment, limits: DeployLimits) -> MemoryNeed:
     return memory_need(
-        shape_of(deployment.version), deployment.max_model_len, limits.cpu_overhead_bytes
+        shape_of(deployment.version),
+        deployment.max_model_len,
+        _cpu_overhead(deployment.version, limits),
     )
+
+
+def _cpu_overhead(version: ModelVersion, limits: DeployLimits) -> int:
+    """A fake model server is a small Python program: its stored 0.1 GB is all it needs, with
+    no engine overhead on top (step 5 rule 28)."""
+    return 0 if version.format == Engine.FAKE.value else limits.cpu_overhead_bytes
 
 
 def _ref_of(deployment: Deployment) -> str:

@@ -5,7 +5,7 @@ two engines and two drivers need two adapters and two drivers, not four combinat
 """
 
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 from controlplane.core.engines import Engine
@@ -146,5 +146,38 @@ class LlamaCppAdapter(_HttpServerAdapter):
         )
 
 
-def build_adapters(vllm_image: str, llamacpp_image: str) -> dict[Engine, EngineAdapter]:
-    return {Engine.VLLM: VllmAdapter(vllm_image), Engine.LLAMACPP: LlamaCppAdapter(llamacpp_image)}
+class FakeAdapter(_HttpServerAdapter):
+    """The fake engine (Phase 4 step 5, rule 23): a small standard-library server run by the
+    plain Python image, with the `*.fake.json` file mounted read-only."""
+
+    engine = Engine.FAKE
+    port = 8080
+    busy_metrics = ("fake:requests_processing",)
+    model_dir = "/model"
+    # Passed with `python -c`, so the image needs nothing of ours.
+    server_source = (Path(__file__).parent / "fake_engine_server.py").read_text()
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+
+    def container_spec(self, plan: ServerPlan) -> ContainerSpec:
+        model_file = f"{self.model_dir}/{PurePosixPath(plan.host_model_path).name}"
+        return ContainerSpec(
+            name=container_name(plan.model_name, plan.version),
+            image=self.image,
+            command=("python", "-c", self.server_source, model_file, str(self.port)),
+            environment=OFFLINE_ENVIRONMENT,
+            mounts=(Mount(source=plan.host_model_path, target=model_file),),
+            network_alias=network_alias(plan.deployment_id),
+            gpu=False,
+        )
+
+
+def build_adapters(
+    vllm_image: str, llamacpp_image: str, fake_image: str = "python:3.12.16-slim-bookworm"
+) -> dict[Engine, EngineAdapter]:
+    return {
+        Engine.VLLM: VllmAdapter(vllm_image),
+        Engine.LLAMACPP: LlamaCppAdapter(llamacpp_image),
+        Engine.FAKE: FakeAdapter(fake_image),
+    }

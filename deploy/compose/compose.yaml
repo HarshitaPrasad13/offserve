@@ -39,6 +39,10 @@ services:
       CONTROLPLANE_HOST_MODELS_DIR: ${MODELS_DIR:?set MODELS_DIR in .env}
       # Compose names the default network <project>_default; model containers join it.
       CONTROLPLANE_DOCKER_NETWORK: offserve_default
+      # Rollouts read the gateway's canary numbers from its /metrics page (Phase 4 step 5).
+      CONTROLPLANE_GATEWAY_URL: http://gateway:8000
+      # The fake test engine for rollouts. Off unless .env sets it to true.
+      CONTROLPLANE_ALLOW_FAKE_ENGINE: ${CONTROLPLANE_ALLOW_FAKE_ENGINE:-false}
     volumes:
       # Read-only: the control plane can read and hash model files, never change them.
       - ${MODELS_DIR}:/models:ro

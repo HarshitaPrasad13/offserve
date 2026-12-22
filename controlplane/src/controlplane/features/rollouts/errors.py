@@ -28,6 +28,15 @@ class AlreadyServing(RolloutError):
         super().__init__(f"{name}:{version} is already the version serving {name}")
 
 
+class NoBaseline(RolloutError):
+    """The old version has no score to compare with (step 5 rule 5)."""
+
+    def __init__(self, ref: str, dataset: str, version: int) -> None:
+        super().__init__(
+            f"{ref} has no eval score on {dataset} v{version}; run platform eval run {ref} first"
+        )
+
+
 class NothingToRollBack(RolloutError):
     def __init__(self, name: str) -> None:
         super().__init__(f"{name} has no rollout to roll back")

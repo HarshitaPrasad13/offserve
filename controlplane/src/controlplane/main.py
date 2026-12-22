@@ -22,7 +22,8 @@ from controlplane.features.keys.router import router as keys_router
 from controlplane.features.metrics.router import router as metrics_router
 from controlplane.features.metrics.service import Metrics
 from controlplane.features.registry.router import router as registry_router
-from controlplane.features.rollouts.controller import RolloutController
+from controlplane.features.rollouts.controller import GateRuntime, RolloutController
+from controlplane.features.rollouts.gateway_metrics import GatewayMetrics, http_gateway_metrics
 from controlplane.features.rollouts.router import router as rollouts_router
 from controlplane.features.teams.router import router as teams_router
 from controlplane.features.traffic.router import router as traffic_router
@@ -43,9 +44,10 @@ def create_app(
     busy_probe: BusyProbe | None = None,
     eval_asker: Asker | None = None,
     clock: Clock = utc_now,
+    gateway_metrics: GatewayMetrics | None = None,
 ) -> FastAPI:
-    """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe`, `eval_asker` and
-    `clock` instead of Docker, HTTP and the real time."""
+    """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe`, `eval_asker`,
+    `clock` and `gateway_metrics` instead of Docker, HTTP and the real time."""
     # Settings() raises if CONTROLPLANE_ADMIN_TOKEN is missing or too short, so the app refuses
     # to start without a usable admin token.
     settings = settings or Settings()
@@ -55,23 +57,31 @@ def create_app(
         driver = _docker_driver(settings)
     probe_client = httpx.AsyncClient()
     metrics = Metrics()
+    # Eval cases can take up to a minute each, so they get their own client.
+    eval_client = httpx.AsyncClient()
+    evals = EvalRunner(sessionmaker, eval_asker or http_asker(eval_client), clock)
+    rollouts = RolloutController(
+        sessionmaker,
+        clock,
+        GateRuntime(settings.evals_dir, evals, settings.allow_fake_engine),
+        gateway_metrics or http_gateway_metrics(probe_client, settings.gateway_url),
+    )
     reconciler = Reconciler(
         engine=engine,
         sessionmaker=sessionmaker,
         driver=driver,
-        adapters=build_adapters(settings.vllm_image, settings.llamacpp_image),
+        adapters=build_adapters(
+            settings.vllm_image, settings.llamacpp_image, settings.fake_engine_image
+        ),
         probe=probe or http_health_probe(probe_client),
         host_models_dir=settings.host_models_dir,
         busy_probe=busy_probe or http_busy_probe(probe_client),
         drain_timeout_seconds=settings.drain_timeout_seconds,
         clock=clock,
         metrics=metrics,
-        after_pass=RolloutController(sessionmaker, clock).tick,
+        after_pass=rollouts.tick,
+        allow_fake_engine=settings.allow_fake_engine,
     )
-
-    # Eval cases can take up to a minute each, so they get their own client.
-    eval_client = httpx.AsyncClient()
-    evals = EvalRunner(sessionmaker, eval_asker or http_asker(eval_client), clock)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -111,6 +121,7 @@ def create_app(
         default_max_model_len=settings.default_max_model_len,
         gpu_overhead_gb=settings.gpu_overhead_gb,
         cpu_overhead_gb=settings.cpu_overhead_gb,
+        allow_fake_engine=settings.allow_fake_engine,
     )
     install_error_handlers(app)
 

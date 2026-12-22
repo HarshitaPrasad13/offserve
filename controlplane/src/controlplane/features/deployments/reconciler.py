@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from controlplane.core.engines import Engine
+from controlplane.core.engines import Engine, FakeEngineOff
 from controlplane.features.deployments.models import Deployment
 from controlplane.features.deployments.states import Desired, State, move
 from controlplane.features.metrics.service import Metrics
@@ -63,6 +63,7 @@ class Reconciler:
         clock: Clock = utc_now,
         metrics: Metrics | None = None,
         after_pass: Callable[[], Awaitable[None]] | None = None,
+        allow_fake_engine: bool = False,
     ) -> None:
         self._engine = engine
         self._sessionmaker = sessionmaker
@@ -76,6 +77,7 @@ class Reconciler:
         self._metrics = metrics or Metrics()
         # Runs after every pass over the deployments, under the same lock (the rollouts).
         self._after_pass = after_pass
+        self._allow_fake_engine = allow_fake_engine
 
     async def run_forever(self, interval_seconds: float) -> None:
         while True:
@@ -231,6 +233,12 @@ class Reconciler:
     ) -> None:
         if leftover is not None:
             await self._driver.remove(str(deployment.id))
+        if Engine(deployment.engine) is Engine.FAKE and not self._allow_fake_engine:
+            # Never start a fake container with the switch off (step 5 rule 24).
+            deployment.reason = str(FakeEngineOff())
+            deployment.next_attempt_at = None
+            move(deployment, State.FAILED, now)
+            return
         adapter = self._adapters[Engine(deployment.engine)]
         plan = self._plan(deployment)
         try:

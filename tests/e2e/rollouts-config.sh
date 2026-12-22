@@ -7,6 +7,8 @@
 # split is random per chat.
 # Step 4 (canary and rollback) rules 17 and 18: still no new images, and the known limits say
 # both versions share the CPU during a rollout on this laptop.
+# Step 5 (eval gate and auto-rollback) rules 21, 24 and 30, and the user's answers to Q2 and
+# Q3: no new images, the fake engine switch is off by default, and the new limits are written.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -68,9 +70,9 @@ print(" ".join(sorted(s["image"] for s in services.values() if "image" in s and 
 ' "$CONFIG")"
 EXPECTED_IMAGES="grafana/grafana:13.4.0 postgres:17.11-bookworm prom/prometheus:v3.17.0"
 if [[ "$IMAGES" == "$EXPECTED_IMAGES" ]]; then
-  pass "eval rule 29, split rule 19, rollout rule 17: no new images"
+  pass "eval rule 29, split rule 19, rollout rule 17, gate rule 21: no new images"
 else
-  fail "eval rule 29, split rule 19, rollout rule 17: no new images (got: $IMAGES)"
+  fail "eval rule 29, split rule 19, rollout rule 17, gate rule 21: no new images (got: $IMAGES)"
 fi
 
 INVENTORY=docs/inventory.md
@@ -105,5 +107,31 @@ if grep -iqE '^- \*\*.*rollout.*(CPU|slower)' "$LIMITS"; then
 else
   fail "rollout rule 18: known limits say both versions share the CPU during a rollout"
 fi
+
+if grep -qxE 'CONTROLPLANE_ALLOW_FAKE_ENGINE=false' .env.example; then
+  pass "gate rule 24: .env.example sets CONTROLPLANE_ALLOW_FAKE_ENGINE=false"
+else
+  fail "gate rule 24: .env.example sets CONTROLPLANE_ALLOW_FAKE_ENGINE=false"
+fi
+
+FAKE_SWITCH="$(python3 -c '
+import json, sys
+env = json.loads(sys.argv[1])["services"]["controlplane"].get("environment", {})
+print(env.get("CONTROLPLANE_ALLOW_FAKE_ENGINE"))
+' "$CONFIG")"
+if [[ "$FAKE_SWITCH" == false ]]; then
+  pass "gate rule 24: the control plane gets CONTROLPLANE_ALLOW_FAKE_ENGINE=false by default"
+else
+  fail "gate rule 24: the control plane gets CONTROLPLANE_ALLOW_FAKE_ENGINE=false by default ($FAKE_SWITCH)"
+fi
+
+for pattern in "min-requests|canary chats" "speed check.*rough|rough.*speed" \
+  "baseline.*drift|drift.*baseline" "canary numbers|gateway_rollout" "fake engine"; do
+  if grep -iqE "^- \*\*.*($pattern)|^- .*($pattern)" "$LIMITS"; then
+    pass "gate rules 21 and 30, Q2, Q3: known limits mention: $pattern"
+  else
+    fail "gate rules 21 and 30, Q2, Q3: known limits mention: $pattern"
+  fi
+done
 
 exit "$FAILED"

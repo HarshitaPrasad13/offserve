@@ -1,5 +1,6 @@
-"""Prometheus metrics for the gateway. Labels are only team and model: never prompts, answers,
-keys, paths, status codes or request IDs.
+"""Prometheus metrics for the gateway. Labels are only team and model (and, for the rollout
+numbers, model and state): never prompts, answers, keys, versions, paths, status codes or
+request IDs.
 
 Each gateway app has its own registry, kept in this one process. That is why the gateway runs
 exactly one worker: a second worker would keep its own, separate counts.
@@ -20,12 +21,19 @@ CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 NOT_COUNTED = frozenset({"/metrics", "/healthz"})
 
 LABELS = ("team", "model")
+# Phase 4 step 5: rollout numbers per side. `state` is "stable" or "canary", never a version.
+ROLLOUT_LABELS = ("model", "state")
 # No valid API key, or no model in the request.
 NONE = "none"
 # A model name the gateway does not know: user-typed text never becomes a label.
 OTHER = "other"
 # Seconds. Chats on the CPU laptop took from 0.3 s to 39 s (docs/inventory.md).
 DURATION_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120)
+# Seconds. Rollout durations only: finer steps below 1 s, so the control plane's p95
+# estimate for short chats does not jump by 2x between buckets.
+ROLLOUT_DURATION_BUCKETS = (
+    0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 10, 30, 60, 120
+)  # fmt: skip
 # Seconds. A whole short chat took 0.3 s on the CPU laptop; long prompts take seconds.
 TTFT_BUCKETS = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30)
 # Tokens per second. The CPU laptop writes 26 to 49; a GPU writes hundreds.
@@ -81,6 +89,26 @@ class Metrics:
             registry=self.registry,
         )
 
+        self.rollout_requests = Counter(
+            "gateway_rollout_requests",
+            "During a rollout's canary: chats finished, per side (stable or canary).",
+            ROLLOUT_LABELS,
+            registry=self.registry,
+        )
+        self.rollout_server_errors = Counter(
+            "gateway_rollout_server_errors",
+            "During a rollout's canary: chats answered with a 5xx (or broken streams), per side.",
+            ROLLOUT_LABELS,
+            registry=self.registry,
+        )
+        self.rollout_duration = Histogram(
+            "gateway_rollout_request_duration_seconds",
+            "During a rollout's canary: time from a chat's arrival to its end, per side.",
+            ROLLOUT_LABELS,
+            buckets=ROLLOUT_DURATION_BUCKETS,
+            registry=self.registry,
+        )
+
     def render(self) -> bytes:
         return generate_latest(self.registry)
 
@@ -91,6 +119,15 @@ class Metrics:
             self.server_errors.labels(team, model).inc()
         elif status >= 400:
             self.client_errors.labels(team, model).inc()
+
+    def record_rollout(
+        self, model: str, side: str, seconds: float, status: int, broke: bool
+    ) -> None:
+        """One chat answered by the stable or the canary side of a rollout."""
+        self.rollout_requests.labels(model, side).inc()
+        self.rollout_duration.labels(model, side).observe(seconds)
+        if status >= 500 or broke:
+            self.rollout_server_errors.labels(model, side).inc()
 
     def record_tokens(self, team: str, model: str, ctx: RequestContext, status: int) -> None:
         """Time to first token, writing speed and completion tokens of one chat."""
@@ -136,14 +173,12 @@ class MetricsMiddleware:
             status = 500 if crashed or ctx.status is None else ctx.status
             team, model = ctx.team or NONE, self._model_label(ctx.model)
             self.metrics.record_tokens(team, model, ctx, status)
-            self.metrics.record(
-                team=team,
-                model=model,
-                seconds=time.monotonic() - started,
-                status=status,
-                # A stream that failed after its 200 header: the gateway sent an error event.
-                broke=status < 400 and ctx.error_code is not None,
-            )
+            seconds = time.monotonic() - started
+            # A stream that failed after its 200 header: the gateway sent an error event.
+            broke = status < 400 and ctx.error_code is not None
+            self.metrics.record(team=team, model=model, seconds=seconds, status=status, broke=broke)
+            if ctx.rollout_side is not None and model not in (NONE, OTHER):
+                self.metrics.record_rollout(model, ctx.rollout_side, seconds, status, broke)
 
     def _model_label(self, model: str | None) -> str:
         if model is None:

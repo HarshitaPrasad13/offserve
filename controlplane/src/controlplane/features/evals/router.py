@@ -26,6 +26,7 @@ async def start_eval(
         body.version,
         body.dataset,
         _now(request),
+        allow_fake_engine=request.app.state.settings.allow_fake_engine,
     )
     request.app.state.evals.start(started.run.id, started.dataset.cases)
     return EvalRunItem.of(started.run)

@@ -39,6 +39,16 @@ class Settings(DatabaseSettings):
     docker_network: str = "offserve_default"
     vllm_image: str = "vllm/vllm-openai:v0.33.0"
     llamacpp_image: str = "ghcr.io/ggml-org/llama.cpp:server-b11977"
+    # The fake engine (Phase 4 step 5): a tiny test server for rollouts, never a real model.
+    # Off by default: registering, deploying, rolling out to or evaluating a fake version is
+    # refused, and the loop never starts a fake container.
+    allow_fake_engine: bool = False
+    fake_engine_image: str = "python:3.12.16-slim-bookworm"
+
+    # Rollouts (Phase 4 step 5). The eval gate's margin below the old version's score, and
+    # where the gateway's /metrics page is (the canary checks read it directly).
+    eval_gate_margin: float = Field(default=10.0, ge=0, le=100)
+    gateway_url: str = "http://gateway:8000"
 
     # Deployment manager. 0 turns the background loop off (tests drive it by hand).
     reconcile_interval_seconds: float = Field(default=5.0, ge=0)

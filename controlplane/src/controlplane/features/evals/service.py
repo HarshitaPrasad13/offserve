@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from controlplane.core.engines import Engine, FakeEngineOff
 from controlplane.core.names import model_ref
 from controlplane.features.deployments.models import Deployment
 from controlplane.features.deployments.states import State
@@ -42,8 +43,11 @@ async def start_run(
     version: str,
     dataset_spec: str | None,
     now: datetime,
+    allow_fake_engine: bool = False,
 ) -> StartedRun:
     found = await registry.get_version(session, name, version)
+    if found.format == Engine.FAKE.value and not allow_fake_engine:
+        raise FakeEngineOff()
     ref = model_ref(name, version)
     dataset = datasets.load(evals_dir, dataset_spec)
     await _check_not_changed(session, dataset)

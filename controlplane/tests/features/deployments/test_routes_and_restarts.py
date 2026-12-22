@@ -64,7 +64,7 @@ async def test_rule_53_failed_models_stay_in_the_routes_with_their_state(
         clock.advance(seconds=61)
 
     assert await routes(client) == [
-        {"model": "qwen3-0.6b", "state": "failed", "ready": [], "split": None}
+        {"model": "qwen3-0.6b", "state": "failed", "ready": [], "split": None, "canary": None}
     ]
 
 

@@ -37,6 +37,8 @@ class RequestContext:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     error_code: str | None = None
+    # During a rollout: "stable" or "canary", the side that answered (Phase 4 step 5).
+    rollout_side: str | None = None
 
     def set_usage(self, usage: object) -> None:
         if isinstance(usage, dict):

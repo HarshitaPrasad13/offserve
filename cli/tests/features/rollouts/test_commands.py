@@ -31,6 +31,15 @@ def _item(state: str = "pending", traffic: int = 0, **extra) -> dict:
         "reason": None,
         "started_at": datetime.now(UTC).isoformat(),
         "finished_at": None,
+        "dataset": "general",
+        "dataset_version": 1,
+        "eval_run_id": None,
+        "eval_score": None,
+        "old_score": 55.0,
+        "pass_mark": 45.0,
+        "min_requests": 20,
+        "speed_check": True,
+        "canary_chats_needed": None,
         **extra,
     }
 
@@ -60,6 +69,8 @@ def test_rollout_rule1_start_sends_the_plan_and_prints_it(cp):
         "canary": 10,
         "then": 50,
         "step_seconds": 600,
+        "min_requests": 20,
+        "speed_check": True,
     }
 
 
@@ -175,13 +186,14 @@ def test_rollout_rule12_status_prints_a_table(cp):
         "TO",
         "STATE",
         "TRAFFIC",
+        "SPEED",
         "NEXT",
         "STEP",
         "REASON",
     ]
-    assert lines[1].split()[:6] == [NAME, "1", "2", "canary", "10%", "5m"]
+    assert lines[1].split()[:7] == [NAME, "1", "2", "canary", "10%", "on", "5m"]
     assert lines[1].split()[-1] == "-"
-    assert lines[2].split()[:6] == ["other", "1", "2", "rolled_back", "0%", "-"]
+    assert lines[2].split()[:7] == ["other", "1", "2", "rolled_back", "0%", "on", "-"]
     assert lines[2].endswith("rolled back by hand")
 
 
@@ -234,3 +246,77 @@ def test_rollout_rule16_wait_exits_1_with_the_reason_when_rolled_back(cp, no_sle
 
     assert result.exit_code == 1
     assert f"error: rollout of {NAME} was rolled back: rolled back by hand" in result.stderr
+
+
+# ---- step 5 rules 2, 12 and 14: the gate and check options are sent ----
+
+
+def test_gate_rules2_12_14_dataset_min_requests_and_no_speed_check_are_sent(cp):
+    cp.responses[("POST", ROLLOUTS)] = httpx.Response(201, json=_item())
+
+    result = runner.invoke(
+        app,
+        [
+            "rollout",
+            f"{NAME}:2",
+            "--dataset",
+            "general:1",
+            "--min-requests",
+            "5",
+            "--no-speed-check",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = json.loads(cp.seen[-1].content)
+    assert (sent["dataset"], sent["min_requests"], sent["speed_check"]) == ("general:1", 5, False)
+
+
+def test_gate_rule12_min_requests_below_1_is_a_usage_error(cp):
+    result = runner.invoke(app, ["rollout", f"{NAME}:2", "--min-requests", "0"])
+
+    assert result.exit_code == 2
+    assert cp.seen == []
+
+
+# ---- step 5 rule 14: the speed check setting is shown ----
+
+
+def test_gate_rule14_status_shows_the_speed_check_setting(cp):
+    item = _item("canary", 10, speed_check=False)
+    cp.responses[("GET", ROLLOUTS)] = httpx.Response(200, json={"data": [item]})
+
+    result = runner.invoke(app, ["rollout", "status"])
+
+    assert result.stdout.splitlines()[1].split()[5] == "off"
+
+
+# ---- step 5 rule 17: waiting for canary chats ----
+
+
+def test_gate_rule17_status_shows_the_canary_chats_still_needed(cp):
+    past = datetime.now(UTC) - timedelta(seconds=5)
+    item = _item("canary", 10, next_step_at=past.isoformat(), canary_chats_needed=15)
+    cp.responses[("GET", ROLLOUTS)] = httpx.Response(200, json={"data": [item]})
+
+    result = runner.invoke(app, ["rollout", "status"])
+
+    assert "waiting for 15 more canary chats" in result.stdout.splitlines()[1]
+
+
+# ---- step 5 rule 19: --wait shows evaluating, and a failed gate exits 1 ----
+
+
+def test_gate_rule19_wait_shows_evaluating_and_exits_1_on_failed_eval(cp, no_sleep):
+    reason = (
+        f"{NAME}:3 scored 12.5 on general v1, below the pass mark 45.0 "
+        f"({NAME}:1 scored 55.0, margin 10)"
+    )
+    cp.responses[("POST", ROLLOUTS)] = httpx.Response(201, json=_item())
+    _sequence(cp, _item("pending"), _item("evaluating"), _item("failed_eval", reason=reason))
+
+    result = runner.invoke(app, ["rollout", f"{NAME}:3", "--wait"])
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines()[1:3] == ["  pending", "  evaluating"]
+    assert f"error: rollout of {NAME} failed the eval gate: {reason}" in result.stderr

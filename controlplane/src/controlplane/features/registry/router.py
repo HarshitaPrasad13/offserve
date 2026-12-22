@@ -48,6 +48,7 @@ async def register_model(
             license=body.license,
             description=body.description,
             added_by=ADMIN_ACTOR,
+            allow_fake_engine=request.app.state.settings.allow_fake_engine,
         ),
     )
     return await _detail(session, found)

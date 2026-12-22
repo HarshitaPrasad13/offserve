@@ -4,15 +4,21 @@ edge cases of rollback (during finishing; already rolling back or rolled back; a
 rollback after completion), and `after_completion` is the approved answer to question 1.
 
 Steps happen on the deployment loop's pass (`reconcile`), with a fake clock, so the tests
-never wait for real time."""
+never wait for real time.
+
+Since step 5, a rollout passes the eval gate before its canary, and a step needs enough canary
+chats: here version 1 has a baseline score, every version passes the gate, and the fake gateway
+reports enough healthy chats on every pass (`world`)."""
 
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+import rollout_helpers
 from fakes.runtime import FakeClock, FakeDriver
 from support import deploy, register_cpu_model, routes, state_of, undeploy
 
@@ -21,6 +27,23 @@ ADMIN_TOKEN = "test-admin-token-" + "x" * 32  # as in conftest.py
 STEP = 600  # the default step time: 10 minutes
 # The deployment's own reason after 3 failed starts with the fake Docker's error "boom".
 FAILED_START = "failed 3 times in 10 minutes; last: could not start the container: boom"
+
+
+class _World:
+    app: FastAPI
+    evals_dir: Path
+    model_server: object
+
+
+W = _World()
+
+
+@pytest.fixture(autouse=True)
+def world(app, evals_dir, model_server, gateway_metrics):
+    W.app, W.evals_dir, W.model_server = app, evals_dir, model_server
+    gateway_metrics.auto_chats = True
+    rollout_helpers.write_golden(evals_dir)
+    model_server.default = "yes"
 
 
 async def _start(client: AsyncClient, version: str = "2", **options):
@@ -60,14 +83,11 @@ async def _setup(client: AsyncClient, models_dir: Path, reconcile) -> None:
     """Versions 1 and 2 registered; version 1 ready and serving."""
     await _registered(client, models_dir, "1", "2")
     await _ready(client, reconcile, "1")
+    await rollout_helpers.baseline(client, W.app)
 
 
 async def _to_canary(client: AsyncClient, reconcile, **options) -> None:
-    response = await _start(client, **options)
-    assert response.status_code == 201, response.text
-    await reconcile()  # version 2 loading
-    await reconcile()  # version 2 ready: the canary starts
-    assert (await _rollout(client))["state"] == "canary"
+    await rollout_helpers.to_canary(client, W.app, reconcile, **options)
 
 
 async def _to_complete(client: AsyncClient, reconcile, clock: FakeClock) -> None:
@@ -259,6 +279,8 @@ async def test_rollout_rule6_7_canary_steps_follow_the_step_time(
     await reconcile()
     loading = await _rollout(client)
     split_while_loading = _split(await routes(client))
+    await reconcile()
+    await rollout_helpers.eval_idle(W.app)
     await reconcile()
     canary = await _rollout(client)
     split_canary = _split(await routes(client))
@@ -539,7 +561,7 @@ async def test_rollout_rule12_status_lists_the_latest_rollout_per_name_with_the_
     assert item["model"] == NAME
     assert item["state"] == "canary"
     assert item["next_step_at"] is not None
-    assert item["reason"] is None
+    assert item["reason"] == "eval passed: 100.0 ≥ 90.0"  # step 5 rule 7
 
 
 async def test_rollout_rule12_status_shows_only_the_latest_rollout_of_a_name(

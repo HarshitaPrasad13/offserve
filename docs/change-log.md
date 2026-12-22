@@ -6,6 +6,125 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Eval gate and automatic rollback (Phase 4, step 5)
+
+**Date and time:** 2026-12-23 00:35 IST
+
+### What the user wanted
+A new model version should be checked for quality before any user talks to it, and a rollout
+should undo itself when the new version misbehaves during its trial period (the "canary": a
+small share of real chats sent to the new version first). The demo: version 2 (Q4_K_M, score
+47.5) passes the check and is rolled out; version 3 (Q2_K, score 12.5) is refused; a version
+that fails during the canary is rolled back on its own. To show the error check live without
+downloading anything, a small "fake engine" (a stand-in model server that fails on purpose) can
+be registered as a test version, but only when a setting turns it on. During the live check the
+speed check wrongly rolled back the good version 2, so the user also asked for that check to be
+made less jumpy.
+
+### Agreed rules
+1. A rollout gets a new state between `pending` and `canary`: `evaluating`. When NEW is `ready`, the rollout starts a step 2 eval run on it. NEW gets no traffic until the run passes. (you; standard: build-plan 4.6)
+2. The dataset is `--dataset NAME:VERSION`, by default the newest `general`. (suggestion: same default as `platform eval run`)
+3. Pass mark = the old version's latest finished score on that same dataset version, minus the margin. NEW passes when its score is at or above the pass mark. (you: margin; you: compare with the old version actually serving)
+4. The margin is 10 points by default, set with `CONTROLPLANE_EVAL_GATE_MARGIN`. (you)
+5. If the old version has no finished score on that dataset, the rollout is refused at the start with 409 `NAME:1 has no eval score on general v1; run platform eval run NAME:1 first`. (suggestion: never guess a baseline)
+6. A score below the pass mark ends the rollout in `failed_eval` with the reason `NAME:3 scored 12.5 on general v1, below the pass mark 45.0 (NAME:1 scored 55.0, margin 10)`. NEW is undeployed and the split is never set. (you; standard: build-plan 4.6)
+7. A passing score goes on to `canary`. The step 2 eval run id, NEW's score and the pass mark are stored, and the reason line shows `eval passed: 47.5 ≥ 45.0`. (suggestion)
+8. If the eval run itself fails, the rollout ends in `failed_eval` with `the eval of NAME:3 failed: <reason>`. The only exception is a control plane restart: then the rollout starts a new eval run. (suggestion: a restart should not fail a rollout)
+9. The gateway gets three new metrics with the labels `model` and `state` (`stable` or `canary`), counted only while a rollout is at `canary` or `finishing`: `gateway_rollout_requests_total`, `gateway_rollout_server_errors_total` (5xx answers), and `gateway_rollout_request_duration_seconds` (histogram). (you: labels; standard: build-plan 4.5)
+10. The control plane tells the gateway which version is the canary in `/internal/routes`. Neither version appears as a metric label. (you)
+11. The control plane reads these counts from the gateway's `/metrics` directly, not from Prometheus. It compares the counts since the current step began, and stores the step's starting counts in the database. (suggestion: exact counts per step, survives restarts, works when Prometheus is down)
+12. A check runs on every loop pass once the canary side has at least `--min-requests` chats in the current step. The default is 20, which is about 200 chats in total at 10%. (standard: build-plan 4.6 minimum count; suggestion: 20 on the canary side)
+13. Error check: the canary's 5xx rate above the stable side's rate plus 5 percentage points means an automatic rollback. (suggestion: one unlucky error in 20 doesn't trigger it)
+14. Speed check: an automatic rollback happens only when the canary's p95 chat duration is above 1.5 × the stable side's p95 AND at least 0.25 s slower. p95 is estimated inside its histogram bucket the way Prometheus's `histogram_quantile` does. `gateway_rollout_request_duration_seconds` gets finer buckets (0.15, 0.2, 0.3, 0.4, 0.75 s); the step 4 histogram's buckets stay as they were. The reason reads `auto rollback: canary p95 X s vs stable p95 Y s, limit 1.5x and +0.25 s`. The check is on by default, `--no-speed-check` turns it off, and the setting is stored and shown in `rollout status`. (standard: build-plan 4.6 and 4.9; you: the 0.25 s minimum, the in-bucket estimate, the finer buckets and the reason wording)
+15. A canary deployment that is `restarting` or `failed` during `canary` means an immediate automatic rollback, with the reason `auto rollback: NAME:2 is restarting during the canary`. (you)
+16. An automatic rollback does what the hand rollback does (old version at 100% at once, NEW draining, then `rolled_back`), with a reason that starts `auto rollback:` and gives the numbers, for example `auto rollback: canary error rate 15.0% (3/20) vs stable 0.0% (0/180), limit +5 points`. (you; standard: build-plan 4.7)
+17. A step advances only after the step time and once the canary has at least `--min-requests` chats in it. Until then it waits, and `rollout status` shows `waiting for N more canary chats` in NEXT STEP. (standard: build-plan 4.6)
+18. If the gateway's `/metrics` can't be read, the rollout neither advances nor rolls back on numbers; the dead-canary check of rule 15 still works. If the gateway's counts dropped (it restarted), the step's starting counts are reset. (suggestion)
+19. `platform rollout --wait` also prints `  evaluating`, and exits 1 for `failed_eval` with its reason. (suggestion)
+20. The labels stay `model` and `state` only. Nothing else is added to the gateway's existing metrics. (you)
+21. No new images. Known limits get a line each for: the min-requests wait on a quiet system, a speed check that compares two CPU versions on the same cores, the gateway metrics being read only by the control plane, the baseline that can drift down by up to 10 points per release (a fixed reference score is a future option), a speed check that is rough with few canary chats, and up to about 2 s of failed chats when a canary dies (a gateway retry on another copy is a future option). (you; suggestion)
+22. Demo: `:1` → `:2` passes the gate (47.5 ≥ 45.0) and reaches `complete`. Then a rollback to `:1`. Then `:1` → `:3`, refused by the gate (12.5 < 45.0); `:3` loads next to `:1` only, never with `:2`. Then the fake `:4` as the faulty canary (error check, rule 13), and `:1` → `:2` with `docker kill` on the canary (rule 15). (you)
+23. A third engine, `fake`, runs `python:3.12.16-slim-bookworm` (already on disk) with a small built-in HTTP server: `/health`, `/metrics`, `/v1/chat/completions`. (standard: build-plan 2.14 and 4.10 case 3)
+24. A model file ending in `.fake.json` registers as format `fake`. Registration is refused with 422 unless the control plane setting `CONTROLPLANE_ALLOW_FAKE_ENGINE=true`; the default is false. The refusal says `fake engines are turned off (CONTROLPLANE_ALLOW_FAKE_ENGINE)`. When the setting is false, deploying, rolling out to or evaluating an already registered fake version is refused with the same 422, and the reconciler never starts a fake container. The setting is in `.env.example` as `CONTROLPLANE_ALLOW_FAKE_ENGINE=false` with a one-line comment. (suggestion: a test double must never slip into a real install; you: the addition and `.env.example`)
+25. The file holds `error_percent` (0–100) and `answers` (question text → answer). The fake answers a chat by looking up the last user message, and answers `I don't know` when the question isn't in the table. (suggestion)
+26. Every chat whose running count is a multiple of 100 ÷ `error_percent` gets 500 `{"error": {"message": "fake engine: injected failure"}}`. At 20%, that is every 5th chat. This is deterministic, so the demo repeats. (standard: build-plan 4.10 "20% of requests"; suggestion: every Nth)
+27. A script, `evals/make_fake_model.py DATASET OUT --error-percent 20`, writes the file from a golden dataset. It never edits the dataset. (suggestion)
+28. The fit check counts a fake deployment as 0.1 GB of CPU memory. It is still a "version" for the "never three loaded" rule, so it runs next to `:1` only. (suggestion)
+29. For the demo, it is registered as `qwen3-0.6b-gguf:4` (`--license apache-2.0`) and undeployed afterwards. It stays registered (but cannot run while the setting is off), so the demo can be repeated. (suggestion; you: keep it registered)
+30. Known limits get a line: the fake engine exists only for testing rollouts, is off by default, and passes the gate only because its answers come from the golden dataset itself. (suggestion)
+
+### What changed
+A rollout now has a quality gate. Before the new version gets any chats, the platform scores it
+on the golden dataset (the fixed set of test questions from step 2) and compares that with the
+score of the version currently serving. If the new version scores more than 10 points lower, the
+rollout stops with the state `failed_eval` and the new version is stopped:
+
+```
+$ platform rollout qwen3-0.6b-gguf:3 --wait
+  pending
+  evaluating
+  failed_eval
+error: rollout of qwen3-0.6b-gguf failed the eval gate: qwen3-0.6b-gguf:3 scored 12.5 on general v1, below the pass mark 45.0 (qwen3-0.6b-gguf:1 scored 55.0, margin 10)
+```
+
+If it passes, the canary starts as before, but now the platform watches it. The gateway (the
+front door that all chats go through) counts chats, server errors and chat times separately for
+the "stable" (old) and "canary" (new) side. The control plane reads those counts and rolls back
+on its own when the canary has clearly more errors, is clearly slower, or its container has
+crashed. The reason always starts with `auto rollback:` and gives the numbers. New options:
+`--dataset`, `--min-requests` (canary chats needed per step, default 20) and
+`--no-speed-check`. `platform rollout status` has a SPEED column, and NEXT STEP can say
+`waiting for N more canary chats`.
+
+The speed check only fires when the canary's p95 (the time 95% of chats finish within) is
+both more than 1.5 times the old version's and at least 0.25 s slower, and the p95 is now
+estimated more precisely. Before this fix, one slow chat out of 14 made the good version 2 look
+twice as slow and rolled it back.
+
+For testing, a "fake engine" can be registered: a tiny Python server, run from an image that is
+already on the machine, that answers from a table and fails every 5th chat on purpose. It only
+works when `CONTROLPLANE_ALLOW_FAKE_ENGINE=true` is set in `.env`; otherwise registering,
+deploying, evaluating or rolling it out is refused with 422.
+
+Live check (on this laptop, 30 s steps, `--min-requests 5`, about one chat per second running
+in the background):
+- `:1` → `:2`: gate passed (47.5 ≥ 45.0), went 10% → 50% → 100%, `complete` in about 2 minutes;
+  all chats got 200 apart from the first 12, sent before the gateway had loaded the brand-new
+  test key (401).
+- Rollback by hand: `rolled_back`, "rolled back by hand after completion", `:1` back in 21 s;
+  44 of 44 chats got 200.
+- `:1` → `:3`: `failed_eval` with the reason shown above.
+- `:1` → fake `:4`: gate passed (65.0 ≥ 45.0), then `rolled_back` with "auto rollback: canary
+  error rate 16.7% (1/6) vs stable 0.0% (0/46), limit +5 points"; 100 chats got 200, 1 got 502.
+- `:1` → `:2`, then `docker kill` on the canary: `rolled_back` 11 s later with "auto rollback:
+  qwen3-0.6b-gguf:2 is restarting during the canary"; 72 chats got 200, 1 got 503.
+- With the setting back to false, registering a fake file and deploying, evaluating or rolling
+  out `:4` were all refused with 422.
+
+### Files changed
+- `controlplane/migrations/versions/0007_rollout_gate.py`: new. Adds the `evaluating` and `failed_eval` states and the columns for the dataset, scores, pass mark, options and step counts.
+- `controlplane/src/controlplane/features/rollouts/controller.py`: runs the eval gate, reads the gateway's counts each step, and makes the error, speed and dead-canary checks.
+- `controlplane/src/controlplane/features/rollouts/gateway_metrics.py`: new. Reads the gateway's rollout counts and estimates p95 inside its bucket.
+- `controlplane/src/controlplane/features/rollouts/service.py`, `models.py`, `schemas.py`, `router.py`, `errors.py`: the new options, the baseline score and pass mark, and the 409 when the old version has no score.
+- `controlplane/src/controlplane/runtime/fake_engine_server.py`: new. The fake engine's small server.
+- `controlplane/src/controlplane/runtime/engines.py`, `controlplane/src/controlplane/core/engines.py`: the `fake` engine and its on/off refusal.
+- `controlplane/src/controlplane/features/registry/inspection/fake.py`, `inspection/__init__.py`, `inspection/facts.py`, `registry/service.py`, `registry/router.py`: recognise and check `.fake.json` files; refuse them when the setting is off.
+- `controlplane/src/controlplane/features/deployments/service.py`, `schemas.py`, `reconciler.py`: refuse to deploy or start a fake version when the setting is off; count a fake as 0.1 GB; tell the gateway which version is the canary.
+- `controlplane/src/controlplane/features/evals/service.py`, `router.py`: refuse to evaluate a fake version when the setting is off.
+- `controlplane/src/controlplane/core/config.py`, `core/http_errors.py`, `main.py`: the new settings (margin, fake switch, gateway address), the new error codes, and wiring the gate into the deployment loop.
+- `gateway/src/gateway/features/metrics/service.py`: the three rollout metrics, with finer buckets for the rollout chat times only.
+- `gateway/src/gateway/features/routing/models.py`, `routing/repository.py`, `chat/router.py`, `core/request_context.py`: learn the canary version from the routes and count each chat on the right side.
+- `cli/src/platform_cli/features/rollouts/commands.py`: the new options, the SPEED column, the wait message and the `failed_eval` exit.
+- `deploy/compose/compose.yaml`, `.env.example`: pass the fake-engine switch (off by default) and the gateway address to the control plane.
+- `evals/make_fake_model.py`: new. Writes a fake model file from a golden dataset.
+- `controlplane/tests/features/rollouts/test_gate_and_auto_rollback.py`, `controlplane/tests/features/fake_engine/`, `gateway/tests/features/metrics/test_rollout_metrics.py`: new. Tests for rules 1 to 30.
+- `controlplane/tests/rollout_helpers.py`, `controlplane/tests/fakes/gateway_metrics.py`, `controlplane/tests/fakes/model_server.py`, `controlplane/tests/conftest.py`: shared test helpers, a stand-in for the gateway's counts, and per-version answers for the fake model server.
+- `controlplane/tests/features/rollouts/test_rollouts.py`, `test_draining.py`, `test_routes_and_restarts.py`, `cli/tests/features/rollouts/test_commands.py`: the step 4 tests now pass through the eval gate, and the routes include the canary field.
+- `tests/e2e/rollouts-config.sh`: checks for rules 21, 24 and 30.
+- `docs/known-limits.md`: new lines for the drifting baseline, the min-requests wait, the rough speed check (shared CPU, few chats), the gateway counts read only by the control plane, a dying canary failing chats for about 2 s, and the fake engine.
+
+---
+
 ## Canary rollouts and rollback (Phase 4, step 4)
 
 **Date and time:** 2026-12-22 23:35 IST

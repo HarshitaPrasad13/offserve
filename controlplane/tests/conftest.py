@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from controlplane.core.config import Settings
 from controlplane.main import create_app
+from fakes.gateway_metrics import FakeGatewayMetrics
 from fakes.model_server import FakeModelServer
 from fakes.runtime import FakeBusy, FakeClock, FakeDriver, FakeProbe
 from support import alembic
@@ -88,6 +89,12 @@ def model_server() -> FakeModelServer:
 
 
 @pytest.fixture
+def gateway_metrics() -> FakeGatewayMetrics:
+    """The gateway's rollout numbers: 0 chats on each side unless a test adds some."""
+    return FakeGatewayMetrics()
+
+
+@pytest.fixture
 def driver() -> FakeDriver:
     return FakeDriver()
 
@@ -129,6 +136,7 @@ def make_app(
     busy: FakeBusy,
     model_server: FakeModelServer,
     clock: FakeClock,
+    gateway_metrics: FakeGatewayMetrics,
 ) -> Callable[..., FastAPI]:
     """A new control plane on the same database and the same (fake) Docker, like a restart."""
 
@@ -141,6 +149,7 @@ def make_app(
             busy_probe=busy,
             eval_asker=model_server,
             clock=clock,
+            gateway_metrics=gateway_metrics,
         )
 
     return make

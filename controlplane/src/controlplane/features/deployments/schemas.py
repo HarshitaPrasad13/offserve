@@ -93,6 +93,8 @@ class RouteItem(BaseModel):
     ready: list[ReadyCopyItem]
     # Version -> percent of the chats, or None: the least busy ready copy of any version.
     split: dict[str, int] | None
+    # The rollout's canary version, or None (Phase 4 step 5 rule 10).
+    canary: str | None
 
     @classmethod
     def of(cls, route: ModelRoute) -> "RouteItem":
@@ -101,6 +103,7 @@ class RouteItem(BaseModel):
             state=route.state,
             ready=[ReadyCopyItem(version=c.version, url=c.base_url) for c in route.ready],
             split=route.split,
+            canary=route.canary,
         )
 
 

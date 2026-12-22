@@ -18,7 +18,7 @@ POLL_SECONDS = 2.0
 MIN_STEP_SECONDS, MAX_STEP_SECONDS = 10, 24 * 3600
 # Exit code for "stopped by Ctrl+C", as shells use it.
 INTERRUPTED_EXIT_CODE = 130
-ENDED = {"complete", "rolled_back"}
+ENDED = {"complete", "rolled_back", "failed_eval"}
 
 # Swapped by tests, so waiting takes no real time.
 sleep: Callable[[float], None] = time.sleep
@@ -55,10 +55,30 @@ def rollout(
     step_time: Annotated[
         str, typer.Option(help="Time at each share before the next, like 30s or 10m.")
     ] = "10m",
+    dataset: Annotated[
+        str | None,
+        typer.Option(
+            help="Golden dataset NAME:VERSION for the eval gate. Default: newest general."
+        ),
+    ] = None,
+    min_requests: Annotated[
+        int, typer.Option(min=1, help="Canary chats a step needs before checks and next step.")
+    ] = 20,
+    speed_check: Annotated[
+        bool,
+        typer.Option(
+            "--speed-check/--no-speed-check",
+            help="Roll back if the canary's p95 time is over 1.5x the old version's.",
+        ),
+    ] = True,
     wait: Annotated[bool, typer.Option("--wait", help="Follow the rollout until it ends.")] = False,
 ) -> None:
     """Move a model's chats to a new version in steps: --canary %, then --then %, then 100%.
-    At 100% the old version drains and stops. `platform rollout status` shows rollouts."""
+
+    The new version first has to pass the eval gate (its score at most the margin below the
+    old version's). During the canary it is rolled back automatically if it has more server
+    errors, is slower, or crashes. At 100% the old version drains and stops.
+    `platform rollout status` shows rollouts."""
     if target == "status":
         _status(name)
         return
@@ -66,13 +86,17 @@ def rollout(
         raise typer.BadParameter("--then must be above --canary and below 100", param_hint="--then")
     seconds = _step_seconds(step_time)
     model, version = parse_ref(target)
-    body = {
+    body: dict[str, Any] = {
         "name": model,
         "version": version,
         "canary": canary,
         "then": then,
         "step_seconds": seconds,
+        "min_requests": min_requests,
+        "speed_check": speed_check,
     }
+    if dataset is not None:
+        body["dataset"] = dataset
     started = call("POST", ROLLOUTS, json=body)
     typer.echo(
         f"rollout of {model} from version {started['old_version']} to version "
@@ -105,7 +129,7 @@ def _status(name: str | None) -> None:
     params = {"model": name} if name else None
     items = call("GET", ROLLOUTS, params=params)["data"]
     print_table(
-        ("MODEL", "FROM", "TO", "STATE", "TRAFFIC", "NEXT STEP", "REASON"),
+        ("MODEL", "FROM", "TO", "STATE", "TRAFFIC", "SPEED", "NEXT STEP", "REASON"),
         [
             (
                 item["model"],
@@ -113,7 +137,8 @@ def _status(name: str | None) -> None:
                 item["new_version"],
                 item["state"],
                 f"{item['traffic_percent']}%",
-                _next_step(item["next_step_at"]),
+                "on" if item.get("speed_check", True) else "off",
+                _next_step(item["next_step_at"], item.get("canary_chats_needed")),
                 item["reason"] or "-",
             )
             for item in items
@@ -121,11 +146,17 @@ def _status(name: str | None) -> None:
     )
 
 
-def _next_step(timestamp: str | None) -> str:
+def _next_step(timestamp: str | None, chats_needed: int | None) -> str:
+    """Time left in this step; once it is up, the canary chats still missing (rule 17)."""
     if not timestamp:
         return "-"
     at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    return format_duration((at - datetime.now(UTC)).total_seconds())
+    left = (at - datetime.now(UTC)).total_seconds()
+    if left > 0:
+        return format_duration(left)
+    if chats_needed:
+        return f"waiting for {chats_needed} more canary chats"
+    return "now"
 
 
 def _follow(name: str) -> None:
@@ -149,6 +180,8 @@ def _follow(name: str) -> None:
             "stopped following; the rollout continues. Check: platform rollout status", err=True
         )
         raise typer.Exit(INTERRUPTED_EXIT_CODE) from None
+    if item["state"] == "failed_eval":
+        fail(f"rollout of {name} failed the eval gate: {item['reason']}")
     if item["state"] == "rolled_back":
         fail(f"rollout of {name} was rolled back: {item['reason']}")
     typer.echo(f"rollout of {name} to version {item['new_version']} is complete")

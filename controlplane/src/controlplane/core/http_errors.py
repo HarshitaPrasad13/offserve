@@ -8,6 +8,7 @@ FastAPI uses for its own errors, so the CLI shows every error the same way.
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
+from controlplane.core.engines import FakeEngineOff
 from controlplane.features.deployments import errors as deployment_errors
 from controlplane.features.evals import errors as eval_errors
 from controlplane.features.registry import errors as registry_errors
@@ -46,12 +47,15 @@ STATUS_FOR_ERROR: dict[type[Exception], int] = {
     # Phase 4 traffic split (split rules 3 and 5).
     traffic_errors.SameVersion: status.HTTP_422_UNPROCESSABLE_CONTENT,
     traffic_errors.NotReady: status.HTTP_409_CONFLICT,
+    # Phase 4 step 5 rule 24: the fake engine switch is off.
+    FakeEngineOff: status.HTTP_422_UNPROCESSABLE_CONTENT,
     # Phase 4 rollouts (rollout rules 2, 4, 5, 11 and 13, edge case 1).
     rollout_errors.AlreadyInProgress: status.HTTP_409_CONFLICT,
     rollout_errors.NoReadyVersion: status.HTTP_409_CONFLICT,
     rollout_errors.MoreThanOneReady: status.HTTP_409_CONFLICT,
     rollout_errors.AlreadyServing: status.HTTP_422_UNPROCESSABLE_CONTENT,
     rollout_errors.NothingToRollBack: status.HTTP_409_CONFLICT,
+    rollout_errors.NoBaseline: status.HTTP_409_CONFLICT,
     rollout_errors.Finishing: status.HTTP_409_CONFLICT,
     rollout_errors.InProgress: status.HTTP_409_CONFLICT,
 }

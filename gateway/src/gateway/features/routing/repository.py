@@ -25,6 +25,7 @@ def controlplane_route_loader(
                 state=row["state"],
                 ready=tuple(ReadyCopy(version=c["version"], url=c["url"]) for c in row["ready"]),
                 split=row.get("split"),
+                canary=row.get("canary"),
             )
             for row in rows
         ]
