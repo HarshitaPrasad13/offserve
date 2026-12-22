@@ -1,0 +1,58 @@
+# Inventory (CPU-only setup)
+
+What was downloaded and measured while checking Phase 1 and Phase 2 on a laptop without an
+NVIDIA GPU (2026-12-22). Details of every step are in `docs/phase-1-and-2-verification.md`.
+
+**Hardware for every number below:** laptop with an Intel Core i5-1155G7 (4 cores, 8 threads),
+Intel Iris Xe graphics (no NVIDIA GPU), 16 GB RAM. Everything ran inside Ubuntu on WSL2
+(Docker 29.10.2), which can use **7.6 GiB** of that memory plus 2 GiB swap.
+
+## Downloaded files
+
+### Docker images
+
+| Image (name:tag) | Size on disk | Download size | Used for |
+| --- | --- | --- | --- |
+| `ghcr.io/ggml-org/llama.cpp:server-b11977` | 1.2 GB | 309 MB | Runs GGUF models on the CPU |
+| `postgres:17.11-bookworm` | 626 MB | 156 MB | The platform's database; also the throwaway test database |
+| `python:3.12.16-slim-bookworm` | 188 MB | 45 MB | Base of the gateway and control plane images; the Docker tests |
+
+Built on this machine by `./dev.sh up` (from the images above, plus `ghcr.io/astral-sh/uv:0.13.7`
+which the build copies `uv` from): `offserve-gateway:latest` 394 MB, `offserve-controlplane:latest`
+482 MB, `offserve-migrate:latest` 482 MB.
+
+The vLLM image (`vllm/vllm-openai:v0.33.0`) was not downloaded: it needs an NVIDIA GPU.
+
+### Model file
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `~/models/qwen3-0.6b-gguf/Qwen3-0.6B-Q8_0.gguf` (from Hugging Face `Qwen/Qwen3-0.6B-GGUF`) | 639,446,688 bytes (609.8 MB as the CLI shows it) | `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031` |
+
+## Measured numbers
+
+All on the hardware above, with the model deployed with the default `--max-model-len` 2048.
+These come from a handful of requests, one at a time. They show the rough size of things, not a
+benchmark.
+
+| What | Measured | Hardware |
+| --- | --- | --- |
+| Memory WSL2 can use | 7.6 GiB + 2 GiB swap (of 16 GB in the laptop) | i5-1155G7 laptop, WSL2 |
+| Model memory (real) | about 0.9 GB: 286 MiB for the program + 623 MiB for the model file, which llama.cpp reads in place (`docker stats` shows only the first part, about 285 MiB) | i5-1155G7, llama.cpp CPU |
+| Model memory (fit check's estimate) | 1.3 GB (weights 0.6 + KV cache + overhead 0.5) | Calculated, not measured |
+| Platform memory without the model | about 166 MiB: control plane 77 MiB, gateway 53 MiB, PostgreSQL 36 MiB | i5-1155G7, WSL2 |
+| Whole WSL2 in use with everything running | 2.0 to 2.1 GiB used, 5.6 GiB still available | i5-1155G7, WSL2 |
+| First `./dev.sh up` (builds images, needs internet) | 55 s | i5-1155G7, WSL2 |
+| Later `./dev.sh up` | 15 s; the deployed model is answering 9 s later | i5-1155G7, WSL2 |
+| Register the model (read and hash 610 MB) | 2.8 s | i5-1155G7, WSL2 |
+| Deploy until `ready` (`--wait`) | 6 to 8 s (llama.cpp itself loads the model in about 1.3 s) | i5-1155G7, llama.cpp CPU |
+| Writing speed, long answer | 26.5 tokens/s (1,024 tokens in 38.9 s, using about all 4 cores) | i5-1155G7, llama.cpp CPU, 4 threads |
+| Writing speed, short answers | about 45 to 49 tokens/s (10 to 20 tokens, user's offline test) | i5-1155G7, llama.cpp CPU, 4 threads |
+| Prompt reading speed | 188.7 tokens/s for a normal prompt; about 10 to 80 tokens/s for very short prompts | i5-1155G7, llama.cpp CPU, 4 threads |
+| Short chat, start to finish | 0.31 s (19-token prompt, 10-token answer) | i5-1155G7, llama.cpp CPU |
+| Revoked key refused by the gateway | 1.1 s after `platform keys revoke` | i5-1155G7, WSL2 |
+| Crash noticed (`restarting` shown) | 3.8 to 7.6 s after `docker kill` | i5-1155G7, WSL2 |
+| Wait before the 1st restart / 2nd restart | about 10 s / about 31 s (documented: 10 s / 30 s) | i5-1155G7, WSL2 |
+| Crash to `ready` again (1st crash) | about 20 to 21 s | i5-1155G7, llama.cpp CPU |
+| 3 crashes to `failed` | 65 s from the first kill | i5-1155G7, WSL2 |
+| `failed` to `ready` with one `platform deploy --wait` | 7.3 s | i5-1155G7, llama.cpp CPU |

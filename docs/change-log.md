@@ -6,6 +6,65 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Record of checking Phase 1 and Phase 2 on a laptop without a GPU
+
+**Date and time:** 2026-12-22 13:27 IST
+
+### What the user wanted
+The user's laptop has no NVIDIA graphics card, so the GPU parts of the project (vLLM) cannot run
+on it. They wanted to know whether Phase 1 and Phase 2 really work there, using the CPU path
+instead: a GGUF model file (a compact, single-file model format) served by llama.cpp (a program
+that runs models on the processor). The Phase 1 features (teams, API keys, logins, rate limits,
+request limits, streamed answers) were to be checked through a model started with the Phase 2
+commands, by hand, without the GPU-only smoke test script. Every result was to be written down,
+with the exact error for anything that failed. Afterwards they also wanted the "give up after 3
+crashes" behaviour tested, the test API keys cleaned up, and the four small surprises found
+during the check written down as known limits, without changing any code. Finally they wanted a
+short list of what was downloaded and what was measured, so the numbers are easy to find later.
+
+### What changed
+Nothing about how offserve works changed with this entry. A new document now records the whole
+check, step by step: the command run, what was expected, what actually happened, and PASS, FAIL
+or SKIPPED. In short:
+
+- 91 result rows passed.
+- 3 rows failed, and each was passed after it was dealt with. Two were the model file and the
+  engine images, which were not on the laptop yet; the user approved downloading them. One was
+  a real bug: `./dev.sh` could not be started after a fresh download. That was fixed separately
+  (see the entry "Make dev.sh and smoke.sh runnable after a fresh clone").
+- 1 row was skipped: stopping and starting the stack while offline, which the user did not try.
+- The offline test (Wi-Fi off) was run by the user by hand and is recorded as reported.
+- The "give up after 3 crashes in 10 minutes" test was run with the user's approval. The model
+  was killed 3 times: it restarted after 10 s, then after 30 s, and after the third crash it
+  showed `failed` with the reason `failed 3 times in 10 minutes; last: the container exited
+  with code 137`. Its saved log lines could still be read, and one `platform deploy … --wait`
+  brought it back in 7.3 seconds.
+- Not run: the 60 s restart wait, and everything that needs a GPU.
+- The test API keys were revoked, and the temporary files that held them were deleted.
+
+The list of known limits now has four more entries, found during this check. The gateway's log
+has extra lines besides the one line per request (about 1,800 an hour even when idle). The CLI
+puts `request failed (<status>):` in front of error messages. Two different hashes are both
+labelled `sha256`. And `platform status` can show a crash a few seconds after the gateway already
+notices it. The verification document also explains that Qwen3's "thinking" mode can give an
+empty answer when `max_tokens` is small, and records what the model really costs on this
+laptop: about 0.9 GB of memory and about 26 tokens per second on 4 CPU cores.
+
+A new inventory page lists the Docker images (ready-made packages of software that Docker
+runs) and the model file that were downloaded, with their sizes and the model's SHA-256
+fingerprint. It also has one table of the measured numbers (memory, start-up times, speed and
+restart times), each marked with the hardware it was measured on.
+
+### Files changed
+- `docs/phase-1-and-2-verification.md`: new. The step-by-step record of the check, with every
+  command, expected and actual result, exact error texts, and notes.
+- `docs/known-limits.md`: four new entries for things the check found (log noise, the CLI error
+  prefix, the two `sha256` labels, and the short delay before `platform status` shows a crash).
+- `docs/inventory.md`: new. The downloaded images and model file (name, size, SHA-256) and the
+  measured numbers, each labelled with the hardware.
+
+---
+
 ## Make dev.sh and smoke.sh runnable after a fresh clone
 
 **Date and time:** 2026-12-22 12:50 IST
