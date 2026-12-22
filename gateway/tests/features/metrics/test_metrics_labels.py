@@ -7,45 +7,27 @@ from GET /metrics the way Prometheus reads them.
 import asyncio
 
 import httpx
-from prometheus_client.parser import text_string_to_metric_families
 
 from fakes.keys import KEY_QWEN, KEY_TINY, MODEL, auth, fake_key_loader
 from fakes.routes import FakeRoutes, not_ready, ready
 from gateway.main import create_app
-from support import BODY, CHAT, ServerThread, chat_body, stream_body
+from support import (
+    BODY,
+    CHAT,
+    ServerThread,
+    chat_body,
+    pairs,
+    samples,
+    scrape,
+    stream_body,
+    value,
+)
 
 REQUESTS = "gateway_requests_total"
 DURATION = "gateway_request_duration_seconds"
 CLIENT_ERRORS = "gateway_client_errors_total"
 SERVER_ERRORS = "gateway_server_errors_total"
 GATEWAY_METRICS = (REQUESTS, DURATION, CLIENT_ERRORS, SERVER_ERRORS)
-
-
-def samples(text: str) -> list:
-    """Every sample of the gateway's own metrics (not the *_created timestamps)."""
-    found = []
-    for family in text_string_to_metric_families(text):
-        for sample in family.samples:
-            if sample.name.startswith("gateway_") and not sample.name.endswith("_created"):
-                found.append(sample)
-    return found
-
-
-async def scrape(client) -> list:
-    resp = await client.get("/metrics")
-    assert resp.status_code == 200
-    return samples(resp.text)
-
-
-def value(found: list, name: str, **labels) -> float | None:
-    for sample in found:
-        if sample.name == name and sample.labels == labels:
-            return sample.value
-    return None
-
-
-def pairs(found: list, name: str) -> set[tuple[str, str]]:
-    return {(s.labels["team"], s.labels["model"]) for s in found if s.name == name}
 
 
 # ---- rule 1: the request counter has team and model labels ----

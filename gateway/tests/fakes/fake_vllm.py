@@ -12,6 +12,13 @@ calls: list[dict] = []
 stream_closed_early = threading.Event()
 
 USAGE = {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+# "paced": 5 chunks 0.1 s apart, but usage reports 9 tokens (a chunk is not always one token).
+PACED_CHUNKS, PACED_GAP, PACED_TOKENS = 5, 0.1, 9
+
+
+def _usage(mode: str | None) -> dict:
+    completion = {"paced": PACED_TOKENS, "one_token": 1, "usage_only": 0}.get(mode, 3)
+    return {"prompt_tokens": 5, "completion_tokens": completion, "total_tokens": 5 + completion}
 
 
 def _chunk(text: str) -> str:
@@ -21,7 +28,8 @@ def _chunk(text: str) -> str:
 
 
 async def _stream(body: dict, mode: str | None):
-    total = 200 if mode == "slow_stream" else 3
+    chunks = {"slow_stream": 200, "paced": PACED_CHUNKS, "one_token": 1, "usage_only": 0}
+    total = chunks.get(mode, 3)
     sent = 0
     try:
         for i in range(total):
@@ -29,14 +37,16 @@ async def _stream(body: dict, mode: str | None):
             sent += 1
             if mode == "slow_stream":
                 await asyncio.sleep(0.05)
+            if mode == "paced" and sent < total:
+                await asyncio.sleep(PACED_GAP)
             if mode == "break" and sent == 2:
                 raise RuntimeError("simulated crash mid-stream")
-        if (body.get("stream_options") or {}).get("include_usage"):
+        if (body.get("stream_options") or {}).get("include_usage") and mode != "no_usage":
             usage_chunk = {
                 "id": "c1",
                 "object": "chat.completion.chunk",
                 "choices": [],
-                "usage": USAGE,
+                "usage": _usage(mode),
             }
             yield f"data: {json.dumps(usage_chunk)}\n\n"
         yield "data: [DONE]\n\n"
@@ -70,10 +80,13 @@ async def chat(request: Request):
     if body.get("stream"):
         return StreamingResponse(_stream(body, mode), media_type="text/event-stream")
     message = {"role": "assistant", "content": "hello"}
-    return {
+    answer = {
         "id": "c1",
         "object": "chat.completion",
         "model": body["model"],
         "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
         "usage": USAGE,
     }
+    if mode == "no_usage":
+        del answer["usage"]
+    return answer

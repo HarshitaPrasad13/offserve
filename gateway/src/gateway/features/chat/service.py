@@ -2,6 +2,7 @@
 
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 
 import httpx
@@ -100,9 +101,15 @@ async def relay_events(
             if data != "[DONE]":
                 if ctx.ttft_ms is None:
                     ctx.ttft_ms = ctx.ms_since_start()
-                if _record_usage(data, ctx) and not wants_usage:
+                usage_only = _record_usage(data, ctx)
+                if not usage_only:
+                    ctx.last_chunk_at = time.monotonic()
+                    if ctx.first_chunk_at is None:
+                        ctx.first_chunk_at = ctx.last_chunk_at
+                elif not wants_usage:
                     continue
             yield f"data: {data}\n\n"
+        ctx.stream_finished = True
     except Exception as exc:
         err = upstream_error(exc)
         ctx.error_code = err.code

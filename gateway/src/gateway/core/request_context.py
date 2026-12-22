@@ -29,6 +29,11 @@ class RequestContext:
     model: str | None = None
     stream: bool | None = None
     ttft_ms: float | None = None
+    # time.monotonic() of the first and last streamed content chunk (not a usage-only chunk).
+    first_chunk_at: float | None = None
+    last_chunk_at: float | None = None
+    # True once the model server's stream ended normally (not broken, not abandoned).
+    stream_finished: bool = False
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     error_code: str | None = None

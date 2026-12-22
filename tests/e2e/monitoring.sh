@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks the running monitoring stack. Needs ./dev.sh up.
-# Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12; step 4 rule 12.
+# Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12; step 4 rule 12; step 5 rule 12.
+# Step 5 needs one streamed chat since the gateway started: run tests/e2e/smoke.sh first.
 # It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
 # It reads the Grafana password from .env but never prints it. It makes one failed Grafana login
 # (admin/admin); Grafana locks a user after 5 failed logins in 5 minutes, so do not run it
@@ -101,6 +102,21 @@ check "step 4 rule 12: the duration histogram has 12 buckets" "12" \
   "$(query 'count(gateway_request_duration_seconds_bucket{team="none",model="none"})')"
 check "step 4 rule 12: client errors are collected" "1" \
   "$(query 'count(gateway_client_errors_total{team="none",model="none"})')"
+
+# Step 5 rule 12: the stream metrics reach Prometheus with no config change. They exist only
+# after a streamed chat (step 5 rule 11), which needs an API key; smoke.sh makes one.
+if curl -fs --max-time 3 "$GATEWAY/metrics" | grep -q '^gateway_tokens_per_second_count'; then
+  wait_for "step 5 rule 12: p95 time to first token per model can be queried" 40 1 \
+    query 'clamp_max(count(histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_to_first_token_seconds_bucket[5m])))), 1)'
+  check "step 5 rule 12: the time to first token histogram has 11 buckets" "11" \
+    "$(query 'max(count by (team, model) (gateway_time_to_first_token_seconds_bucket))')"
+  check "step 5 rule 12: the tokens per second histogram has 13 buckets" "13" \
+    "$(query 'max(count by (team, model) (gateway_tokens_per_second_bucket))')"
+  check "step 5 rule 13: completion tokens are collected" "1" \
+    "$(query 'clamp_max(count(gateway_completion_tokens_total > 0), 1)')"
+else
+  echo "SKIP  step 5 rules 12 and 13: no finished streamed chat yet; run tests/e2e/smoke.sh first"
+fi
 
 # ---- Step 3: Grafana ----
 if [[ -z "$(container grafana)" ]]; then

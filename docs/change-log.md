@@ -6,6 +6,78 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Time to first token, writing speed and token counts (Phase 3, step 5)
+
+**Date and time:** 2026-12-22 18:34 IST
+
+### What the user wanted
+Users notice two things when they chat with a model: how long they wait before the first word
+appears, and how fast the rest of the answer is written. The user wanted the gateway (the
+program every request passes through) to measure both for streamed chats (answers sent piece by
+piece as they are written). They also wanted a running total of the tokens (word pieces) the
+models write, so that the step 7 dashboard can show all three. As before, the only labels (extra
+names attached to a number in Prometheus) are team and model, and no prompts, answers or keys
+may appear.
+
+### Agreed rules
+1. A new histogram, `gateway_time_to_first_token_seconds{team, model}`, measures from when a request reaches the gateway to when the gateway sends the first content chunk. This is the same moment as `ttft_ms` in the access log. (you; standard: Prometheus histograms use seconds)
+2. It is recorded only for streamed chats (`"stream": true`) that get a 200 and at least one content chunk. It is not recorded for non-streamed chats, for errors before the stream starts, or for streams with no content chunk. (suggestion: a non-streamed answer has no first token the user can see. The user confirmed that non-streamed chats stay out.)
+3. If a stream breaks, or the client disconnects, after the first chunk, the time to first token is still recorded. (suggestion: the user really did wait that long)
+4. Its buckets are 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10 and 30 s, plus +Inf. (suggestion: a whole short chat took 0.3 s on this laptop; long prompts take seconds)
+5. A new histogram, `gateway_tokens_per_second{team, model}`, measures how fast one streamed answer was written: (completion_tokens − 1) divided by the time from the first to the last content chunk. (you; standard: vLLM's benchmark measures time per output token without the first token in the same way)
+6. The number of tokens is the `completion_tokens` the model server reports at the end of the stream, which the gateway already asks for. The gateway does not count chunks as tokens. (suggestion: one chunk is not always one token)
+7. The speed is recorded only for streams that finish normally, report their usage, have at least 2 completion tokens and took more than 0 seconds. Broken streams, disconnected streams and one-token streams record no speed. (suggestion: avoids dividing by zero and recording numbers that mean nothing)
+8. Its buckets are 1, 2, 5, 10, 20, 30, 50, 75, 100, 150, 200 and 300 tokens/s, plus +Inf. (suggestion: this laptop writes 26 to 49 tokens/s; a GPU later writes hundreds)
+9. The labels follow step 4 rules 7 to 9: `team` or `none`, the model name or `other` or `none`. There are no other labels, and no prompts, answers or keys. (you)
+10. What clients receive does not change: the stream is byte-for-byte the same, the usage chunk is still hidden unless the client asked for it, and the access log is unchanged. (suggestion: measuring must not change answers)
+11. Each new metric appears in `/metrics` only after the first request that records it. (standard: how `prometheus-client` behaves)
+12. Prometheus collects both with no config change, so a query like `histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_to_first_token_seconds_bucket[5m])))` works. (standard)
+13. A new counter, `gateway_completion_tokens_total{team, model}`, adds up `completion_tokens` for both streamed and non-streamed chats whenever the model server reports usage, with the same label rules as the other metrics. (you)
+
+### What changed
+The gateway's `/metrics` page has three new numbers:
+
+- **`gateway_time_to_first_token_seconds`**: for each streamed chat, how long the user waited
+  between sending the request and receiving the first piece of the answer. It is a histogram:
+  it counts how many chats got their first piece within 0.025 s, within 0.05 s, and so on up
+  to 30 s.
+- **`gateway_tokens_per_second`**: for each streamed chat that finished normally, how fast the
+  answer was written once it had started. The token count comes from the model server's own
+  report at the end of the answer. Answers of one token, and answers that broke or were
+  abandoned, are left out, because a speed for them would mean nothing.
+- **`gateway_completion_tokens_total`**: the total number of tokens the models wrote, for
+  streamed and normal chats. Prometheus can turn it into "tokens written per second, across all
+  users".
+
+Non-streamed chats get no time to first token and no speed, because their users see the whole
+answer at once. Answers look exactly as they did before; only the counting is new.
+
+Examples to type at `http://127.0.0.1:9090` after a few streamed chats:
+
+```
+histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_to_first_token_seconds_bucket[5m])))
+                                                   95th percentile wait for the first token
+histogram_quantile(0.5, sum by (le, model) (rate(gateway_tokens_per_second_bucket[5m])))
+                                                   typical writing speed per model
+sum by (model) (rate(gateway_completion_tokens_total[1m]))
+                                                   tokens written per second per model
+```
+
+The live check script now checks these too, if there has been a streamed chat since the
+gateway started (the smoke test makes one). Otherwise it prints `SKIP` for them.
+
+### Files changed
+- `gateway/src/gateway/features/metrics/service.py`: adds the two new histograms and the token counter, and decides when each one is recorded.
+- `gateway/src/gateway/core/request_context.py`: each request now remembers when its first and last streamed pieces passed through, and whether its stream ended normally.
+- `gateway/src/gateway/features/chat/service.py`: notes those times while passing a stream on. What the client receives is unchanged.
+- `gateway/tests/features/metrics/test_metrics_stream.py`: new. Tests for rules 1 to 11 and rule 13, each named after its rule.
+- `gateway/tests/fakes/fake_vllm.py`: the stand-in model server can now send an evenly paced answer, a one-token answer, an answer with no content, and answers without a usage report.
+- `gateway/tests/support.py`, `gateway/tests/features/metrics/test_metrics_labels.py`: the helpers that read `/metrics` moved into the shared test helpers, so the step 4 and step 5 tests both use them.
+- `tests/e2e/monitoring.sh`: checks rules 12 and 13 on the running stack.
+- `docs/known-limits.md`: notes that time to first token and writing speed cover streamed chats only.
+
+---
+
 ## Request times, error counts, and numbers per team and model (Phase 3, step 4)
 
 **Date and time:** 2026-12-22 14:34 IST

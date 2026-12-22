@@ -26,6 +26,10 @@ NONE = "none"
 OTHER = "other"
 # Seconds. Chats on the CPU laptop took from 0.3 s to 39 s (docs/inventory.md).
 DURATION_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120)
+# Seconds. A whole short chat took 0.3 s on the CPU laptop; long prompts take seconds.
+TTFT_BUCKETS = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30)
+# Tokens per second. The CPU laptop writes 26 to 49; a GPU writes hundreds.
+SPEED_BUCKETS = (1, 2, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300)
 
 
 class Metrics:
@@ -56,6 +60,26 @@ class Metrics:
             LABELS,
             registry=self.registry,
         )
+        self.ttft = Histogram(
+            "gateway_time_to_first_token_seconds",
+            "Streamed chats: time from a request's arrival to its first content chunk.",
+            LABELS,
+            buckets=TTFT_BUCKETS,
+            registry=self.registry,
+        )
+        self.speed = Histogram(
+            "gateway_tokens_per_second",
+            "Streamed chats that finished: (completion tokens - 1) / first-to-last chunk time.",
+            LABELS,
+            buckets=SPEED_BUCKETS,
+            registry=self.registry,
+        )
+        self.completion_tokens = Counter(
+            "gateway_completion_tokens",
+            "Completion tokens the model servers reported, streamed or not.",
+            LABELS,
+            registry=self.registry,
+        )
 
     def render(self) -> bytes:
         return generate_latest(self.registry)
@@ -67,6 +91,21 @@ class Metrics:
             self.server_errors.labels(team, model).inc()
         elif status >= 400:
             self.client_errors.labels(team, model).inc()
+
+    def record_tokens(self, team: str, model: str, ctx: RequestContext, status: int) -> None:
+        """Time to first token, writing speed and completion tokens of one chat."""
+        tokens = ctx.completion_tokens
+        reported = isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0
+        if reported:
+            self.completion_tokens.labels(team, model).inc(tokens)
+        if not ctx.stream or status != 200 or ctx.first_chunk_at is None:
+            return
+        self.ttft.labels(team, model).observe(ctx.first_chunk_at - ctx.started)
+        # Only streams that ended normally; one token, or no time, gives no speed.
+        finished = ctx.stream_finished and ctx.error_code is None
+        writing = (ctx.last_chunk_at or ctx.first_chunk_at) - ctx.first_chunk_at
+        if finished and reported and tokens >= 2 and writing > 0:
+            self.speed.labels(team, model).observe((tokens - 1) / writing)
 
 
 class MetricsMiddleware:
@@ -95,9 +134,11 @@ class MetricsMiddleware:
         finally:
             ctx: RequestContext = scope["state"]["ctx"]
             status = 500 if crashed or ctx.status is None else ctx.status
+            team, model = ctx.team or NONE, self._model_label(ctx.model)
+            self.metrics.record_tokens(team, model, ctx, status)
             self.metrics.record(
-                team=ctx.team or NONE,
-                model=self._model_label(ctx.model),
+                team=team,
+                model=model,
                 seconds=time.monotonic() - started,
                 status=status,
                 # A stream that failed after its 200 header: the gateway sent an error event.
