@@ -17,6 +17,7 @@ Intel Iris Xe graphics (no NVIDIA GPU), 16 GB RAM. Everything ran inside Ubuntu 
 | `postgres:17.11-bookworm` | 626 MB | 156 MB | The platform's database; also the throwaway test database |
 | `python:3.12.16-slim-bookworm` | 188 MB | 45 MB | Base of the gateway and control plane images; the Docker tests |
 | `prom/prometheus:v3.17.0` | 401 MB | 113 MB | Prometheus: collects the platform's numbers (Phase 3) |
+| `grafana/grafana:13.4.0` | 2.02 GB | 493 MB | Grafana: dashboards over Prometheus's numbers (Phase 3) |
 
 Built on this machine by `./dev.sh up` (from the images above, plus `ghcr.io/astral-sh/uv:0.13.7`
 which the build copies `uv` from): `offserve-gateway:latest` 394 MB, `offserve-controlplane:latest`
@@ -45,6 +46,8 @@ benchmark.
 | Whole WSL2 in use with everything running | 2.0 to 2.1 GiB used, 5.6 GiB still available | i5-1155G7, WSL2 |
 | Prometheus memory (Phase 3 step 2) | about 35 MiB (cap 256 MiB), scraping only the gateway; its data volume about 21 kB after a few minutes | i5-1155G7, WSL2 |
 | Whole WSL2 in use with Prometheus added | about 2.1 GiB used (2,178 MiB), 5.5 GiB still available, with the model deployed | i5-1155G7, WSL2 |
+| Grafana memory (Phase 3 step 3) | about 257 MiB (cap 384 MiB), a few minutes after start, one dashboard; Prometheus was at 52 MiB at the same time | i5-1155G7, WSL2 |
+| Whole WSL2 in use with Prometheus and Grafana added | about 2.4 GiB used (2,426 MiB), 5.3 GiB still available, with the model deployed | i5-1155G7, WSL2 |
 | First `./dev.sh up` (builds images, needs internet) | 55 s | i5-1155G7, WSL2 |
 | Later `./dev.sh up` | 15 s; the deployed model is answering 9 s later | i5-1155G7, WSL2 |
 | Register the model (read and hash 610 MB) | 2.8 s | i5-1155G7, WSL2 |

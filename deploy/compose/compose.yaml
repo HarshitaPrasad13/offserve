@@ -1,4 +1,4 @@
-# offserve stack: gateway, control plane, PostgreSQL and Prometheus. Run through ./dev.sh (it passes
+# offserve stack: gateway, control plane, PostgreSQL, Prometheus and Grafana. Run through ./dev.sh (it passes
 # --env-file .env). Models are not listed here: the control plane starts them as their own
 # containers when you run `platform deploy`.
 name: offserve
@@ -115,6 +115,46 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    restart: unless-stopped
+
+  grafana:
+    # Dashboards over Prometheus's numbers. Everything comes from files in ./grafana, so it
+    # keeps no data volume: anything made by clicking in the UI is lost when it is recreated.
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # Used when Grafana creates its database, which happens each time the container is
+      # (re)created, so a changed password in .env always takes effect.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # No calls to the internet: usage reports, update checks, plugin downloads and
+      # signing keys, the news feed, Gravatar pictures, public snapshots, feedback links.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_ANALYTICS_FEEDBACK_LINKS_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+    ports:
+      # This machine only.
+      - "127.0.0.1:3000:3000"
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      # A fresh database is set up at each start, which takes a while.
+      start_period: 60s
     restart: unless-stopped
 
 volumes:

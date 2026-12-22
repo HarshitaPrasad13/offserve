@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Checks the monitoring setup in the Compose file and config files, without starting anything.
-# Phase 3 step 2 rules 1-3 and 9-13, and 15. Needs Docker and the prom/prometheus image.
+# Phase 3 step 2 rules 1-3, 9-13 and 15; step 3 rules 1-13 and 15 (not 5's live part, not 14).
+# Needs Docker and the prom/prometheus image. Never prints a password.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
 PROM_IMAGE="prom/prometheus:v3.17.0"
+GRAFANA_IMAGE="grafana/grafana:13.4.0"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 FAILED=0
 
 pass() { echo "PASS  $1"; }
@@ -22,67 +26,206 @@ check() {
 # The Compose file as Docker reads it, with dummy values for the required settings.
 CONFIG="$(
   POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
-    docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
+    GRAFANA_ADMIN_PASSWORD=dummy-for-checks docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
     config --format json
 )"
 
-# prom FIELD-EXPRESSION: a value from the prometheus service, as JSON.
-prom() {
+# service NAME FIELD-EXPRESSION: a value from one service in the Compose file, as JSON.
+service() {
   python3 -c '
 import json, sys
 services = json.loads(sys.argv[1])["services"]
-s = services.get("prometheus", {})
-print(json.dumps(eval(sys.argv[2], {"s": s})))' "$CONFIG" "$1"
+s = services.get(sys.argv[2], {})
+print(json.dumps(eval(sys.argv[3], {"s": s})))' "$CONFIG" "$1" "$2"
 }
+prom() { service prometheus "$1"; }
+graf() { service grafana "$1"; }
 
-check "rule 1: prometheus uses the pinned image" "\"$PROM_IMAGE\"" "$(prom 's.get("image")')"
+check "step 2 rule 1: prometheus uses the pinned image" "\"$PROM_IMAGE\"" "$(prom 's.get("image")')"
 
-check "rule 2: port 9090 is published on 127.0.0.1 only" \
+check "step 2 rule 2: port 9090 is published on 127.0.0.1 only" \
   '[["127.0.0.1", "9090", 9090]]' \
   "$(prom '[[p.get("host_ip"), p.get("published"), p.get("target")] for p in s.get("ports", [])]')"
 
-check "rule 3: the config file from the repo is mounted read-only" \
+check "step 2 rule 3: the config file from the repo is mounted read-only" \
   '[["/etc/prometheus/prometheus.yml", true]]' \
   "$(prom '[[v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["type"] == "bind"]')"
 case "$(prom '[v["source"] for v in s.get("volumes", []) if v["type"] == "bind"]')" in
-  *deploy/compose/prometheus/prometheus.yml*) pass "rule 3: the mounted file is deploy/compose/prometheus/prometheus.yml" ;;
-  *) fail "rule 3: the mounted file is deploy/compose/prometheus/prometheus.yml" ;;
+  *deploy/compose/prometheus/prometheus.yml*) pass "step 2 rule 3: the mounted file is deploy/compose/prometheus/prometheus.yml" ;;
+  *) fail "step 2 rule 3: the mounted file is deploy/compose/prometheus/prometheus.yml" ;;
 esac
 if [[ -f deploy/compose/prometheus/prometheus.yml ]] &&
   docker run --rm -v "$PWD/deploy/compose/prometheus:/cfg:ro" --entrypoint promtool \
     "$PROM_IMAGE" check config /cfg/prometheus.yml >/dev/null 2>&1; then
-  pass "rule 3: promtool accepts the config file"
+  pass "step 2 rule 3: promtool accepts the config file"
 else
-  fail "rule 3: promtool accepts the config file"
+  fail "step 2 rule 3: promtool accepts the config file"
 fi
 
-check "rule 9: data is kept in the promdata volume" \
+check "step 2 rule 9: data is kept in the promdata volume" \
   '[["promdata", "/prometheus"]]' \
   "$(prom '[[v["source"], v["target"]] for v in s.get("volumes", []) if v["type"] == "volume"]')"
 
-check "rule 10: data older than 7 days is deleted, storage capped at 1 GB" \
+check "step 2 rule 10: data older than 7 days is deleted, storage capped at 1 GB" \
   '[true, true]' \
   "$(prom '["--storage.tsdb.retention.time=7d" in (s.get("command") or []), "--storage.tsdb.retention.size=1GB" in (s.get("command") or [])]')"
 
-check "rule 11: memory is capped at 256 MiB" '"268435456"' \
+check "step 2 rule 11: memory is capped at 256 MiB" '"268435456"' \
   "$(prom 'str(s.get("mem_limit") or s.get("deploy", {}).get("resources", {}).get("limits", {}).get("memory"))')"
 
 case "$(prom '" ".join(s.get("healthcheck", {}).get("test", []))')" in
-  *"/-/ready"*) pass "rule 12: the health check asks /-/ready" ;;
-  *) fail "rule 12: the health check asks /-/ready" ;;
+  *"/-/ready"*) pass "step 2 rule 12: the health check asks /-/ready" ;;
+  *) fail "step 2 rule 12: the health check asks /-/ready" ;;
 esac
 if grep -q 'PROMETHEUS_URL="http://127.0.0.1:9090"' dev.sh && grep -q 'PROMETHEUS_URL/-/ready' dev.sh; then
-  pass "rule 12: ./dev.sh up waits for Prometheus"
+  pass "step 2 rule 12: ./dev.sh up waits for Prometheus"
 else
-  fail "rule 12: ./dev.sh up waits for Prometheus"
+  fail "step 2 rule 12: ./dev.sh up waits for Prometheus"
 fi
 
-check "rule 13: it restarts unless stopped" '"unless-stopped"' "$(prom 's.get("restart")')"
+check "step 2 rule 13: it restarts unless stopped" '"unless-stopped"' "$(prom 's.get("restart")')"
 
 if grep -q "\`$PROM_IMAGE\`" docs/inventory.md; then
-  pass "rule 15: docs/inventory.md lists $PROM_IMAGE"
+  pass "step 2 rule 15: docs/inventory.md lists $PROM_IMAGE"
 else
-  fail "rule 15: docs/inventory.md lists $PROM_IMAGE"
+  fail "step 2 rule 15: docs/inventory.md lists $PROM_IMAGE"
+fi
+
+# ---- Step 3: Grafana ----
+GRAFANA_DIR=deploy/compose/grafana
+
+check "step 3 rule 1: grafana uses the pinned image" "\"$GRAFANA_IMAGE\"" "$(graf 's.get("image")')"
+
+check "step 3 rule 2: port 3000 is published on 127.0.0.1 only" \
+  '[["127.0.0.1", "3000", 3000]]' \
+  "$(graf '[[p.get("host_ip"), p.get("published"), p.get("target")] for p in s.get("ports", [])]')"
+
+check "step 3 rule 3: admin user and password come from .env" \
+  '["admin", "dummy-for-checks"]' \
+  "$(graf '[s.get("environment", {}).get("GF_SECURITY_ADMIN_USER"), s.get("environment", {}).get("GF_SECURITY_ADMIN_PASSWORD")]')"
+missing="$(
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+    docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
+    config 2>&1 >/dev/null || true
+)"
+case "$missing" in
+  *"set GRAFANA_ADMIN_PASSWORD in .env"*) pass "step 3 rule 3: Compose stops when the password is missing" ;;
+  *) fail "step 3 rule 3: Compose stops when the password is missing" ;;
+esac
+
+# Rules 4 and 5 run a copy of dev.sh in a scratch folder, with docker and curl replaced by
+# stand-ins that do nothing, so nothing starts and the real .env is never touched.
+mkdir -p "$TMP/bin" "$TMP/run"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/docker"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/curl"
+chmod +x "$TMP/bin/docker" "$TMP/bin/curl"
+cp dev.sh "$TMP/run/dev.sh"
+devsh() { (cd "$TMP/run" && PATH="$TMP/bin:$PATH" HOME="$TMP" ./dev.sh "$@"); }
+# env_value NAME: a value from the scratch .env (only compared, never printed).
+env_value() { grep "^$1=" "$TMP/run/.env" | cut -d= -f2-; }
+
+devsh init >/dev/null 2>&1 || true
+init_pw="$(env_value GRAFANA_ADMIN_PASSWORD || true)"
+if [[ "$init_pw" =~ ^[0-9a-f]{32,}$ ]]; then
+  pass "step 3 rule 4: ./dev.sh init writes a random GRAFANA_ADMIN_PASSWORD"
+else
+  fail "step 3 rule 4: ./dev.sh init writes a random GRAFANA_ADMIN_PASSWORD"
+fi
+rm "$TMP/run/.env"
+devsh init >/dev/null 2>&1 || true
+if [[ -n "$init_pw" && "$(env_value GRAFANA_ADMIN_PASSWORD || true)" != "$init_pw" ]]; then
+  pass "step 3 rule 4: each ./dev.sh init makes a different password"
+else
+  fail "step 3 rule 4: each ./dev.sh init makes a different password"
+fi
+if grep -q '^GRAFANA_ADMIN_PASSWORD=change-me' .env.example; then
+  pass "step 3 rule 4: .env.example has a placeholder password"
+else
+  fail "step 3 rule 4: .env.example has a placeholder password"
+fi
+
+# Rule 5: an older .env without the password gets one from ./dev.sh up, not printed.
+grep -v '^GRAFANA_ADMIN_PASSWORD=' "$TMP/run/.env" >"$TMP/run/.env.old" || true
+mv "$TMP/run/.env.old" "$TMP/run/.env"
+chmod 600 "$TMP/run/.env"
+up_out="$(devsh up 2>&1 || true)"
+up_pw="$(env_value GRAFANA_ADMIN_PASSWORD || true)"
+if [[ "$up_pw" =~ ^[0-9a-f]{32,}$ ]]; then
+  pass "step 3 rule 5: ./dev.sh up adds a missing GRAFANA_ADMIN_PASSWORD"
+else
+  fail "step 3 rule 5: ./dev.sh up adds a missing GRAFANA_ADMIN_PASSWORD"
+fi
+if [[ "$up_out" == *"Added a random GRAFANA_ADMIN_PASSWORD to .env"* ]] &&
+  [[ -z "$up_pw" || "$up_out" != *"$up_pw"* ]]; then
+  pass "step 3 rule 5: ./dev.sh up says so without printing the password"
+else
+  fail "step 3 rule 5: ./dev.sh up says so without printing the password"
+fi
+check "step 3 rule 5: .env stays readable by its owner only" "600" "$(stat -c %a "$TMP/run/.env")"
+devsh up >/dev/null 2>&1 || true
+if [[ -n "$up_pw" && "$(env_value GRAFANA_ADMIN_PASSWORD)" == "$up_pw" ]] &&
+  [[ "$(grep -c '^GRAFANA_ADMIN_PASSWORD=' "$TMP/run/.env")" == "1" ]]; then
+  pass "step 3 rule 5: a second ./dev.sh up keeps the same password"
+else
+  fail "step 3 rule 5: a second ./dev.sh up keeps the same password"
+fi
+
+check "step 3 rules 6 and 7: provisioning files are mounted read-only" \
+  '[["/etc/grafana/dashboards", true], ["/etc/grafana/provisioning/dashboards", true], ["/etc/grafana/provisioning/datasources", true]]' \
+  "$(graf 'sorted([v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["type"] == "bind")')"
+
+datasource="$GRAFANA_DIR/provisioning/datasources/prometheus.yaml"
+if [[ -f "$datasource" ]] && grep -q 'name: Prometheus' "$datasource" &&
+  grep -q 'url: http://prometheus:9090' "$datasource" && grep -q 'isDefault: true' "$datasource" &&
+  grep -q 'editable: false' "$datasource"; then
+  pass "step 3 rule 6: data source file: Prometheus, http://prometheus:9090, default, not editable"
+else
+  fail "step 3 rule 6: data source file: Prometheus, http://prometheus:9090, default, not editable"
+fi
+
+check "step 3 rule 7: dashboard file: offserve, one graph of requests per second" \
+  '["offserve", [["timeseries", "Gateway requests per second", "sum(rate(gateway_requests_total[1m]))"]]]' \
+  "$(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except OSError:
+    print("no file"); sys.exit()
+panels = [[p.get("type"), p.get("title"), [t.get("expr") for t in p.get("targets", [])][0]] for p in d.get("panels", [])]
+print(json.dumps([d.get("title"), panels]))' "$GRAFANA_DIR/dashboards/offserve.json")"
+provider="$GRAFANA_DIR/provisioning/dashboards/offserve.yaml"
+if [[ -f "$provider" ]] && grep -q 'allowUiUpdates: false' "$provider"; then
+  pass "step 3 rule 7: dashboard changes in the UI cannot be saved over the file"
+else
+  fail "step 3 rule 7: dashboard changes in the UI cannot be saved over the file"
+fi
+
+check "step 3 rules 8 and 9: no internet calls, no anonymous access, no sign-up" \
+  '{"GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES": "false", "GF_ANALYTICS_CHECK_FOR_UPDATES": "false", "GF_ANALYTICS_FEEDBACK_LINKS_ENABLED": "false", "GF_ANALYTICS_REPORTING_ENABLED": "false", "GF_AUTH_ANONYMOUS_ENABLED": "false", "GF_NEWS_NEWS_FEED_ENABLED": "false", "GF_PLUGINS_PLUGIN_ADMIN_ENABLED": "false", "GF_PLUGINS_PREINSTALL_DISABLED": "true", "GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED": "true", "GF_SECURITY_DISABLE_GRAVATAR": "true", "GF_SNAPSHOTS_EXTERNAL_ENABLED": "false", "GF_USERS_ALLOW_SIGN_UP": "false"}' \
+  "$(graf '{k: v for k, v in sorted(s.get("environment", {}).items()) if k.startswith("GF_") and not k.startswith("GF_SECURITY_ADMIN")}')"
+
+check "step 3 rule 10: no data volume" '[]' \
+  "$(graf '[v["target"] for v in s.get("volumes", []) if v["type"] != "bind"]')"
+
+check "step 3 rule 11: memory is capped at 384 MiB" '"402653184"' \
+  "$(graf 'str(s.get("mem_limit") or s.get("deploy", {}).get("resources", {}).get("limits", {}).get("memory"))')"
+
+case "$(graf '" ".join(s.get("healthcheck", {}).get("test", []))')" in
+  *"/api/health"*) pass "step 3 rule 12: the health check asks /api/health" ;;
+  *) fail "step 3 rule 12: the health check asks /api/health" ;;
+esac
+if grep -q 'GRAFANA_URL="http://127.0.0.1:3000"' dev.sh && grep -q 'GRAFANA_URL/api/health' dev.sh; then
+  pass "step 3 rule 12: ./dev.sh up waits for Grafana"
+else
+  fail "step 3 rule 12: ./dev.sh up waits for Grafana"
+fi
+
+check "step 3 rule 13: it restarts unless stopped" '"unless-stopped"' "$(graf 's.get("restart")')"
+
+if grep -q "\`$GRAFANA_IMAGE\`" docs/inventory.md; then
+  pass "step 3 rule 15: docs/inventory.md lists $GRAFANA_IMAGE"
+else
+  fail "step 3 rule 15: docs/inventory.md lists $GRAFANA_IMAGE"
 fi
 
 if ((FAILED)); then

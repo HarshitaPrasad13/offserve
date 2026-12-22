@@ -1,0 +1,11 @@
+# Loaded by Grafana at start-up: dashboards come from JSON files in deploy/compose/grafana/dashboards.
+# allowUiUpdates: false means changes made in the UI cannot be saved over them; edit the files.
+apiVersion: 1
+providers:
+  - name: offserve
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards

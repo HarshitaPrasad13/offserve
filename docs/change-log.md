@@ -6,6 +6,79 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Grafana added to the stack, with a requests-per-second graph (Phase 3, step 3)
+
+**Date and time:** 2026-12-22 14:06 IST
+
+### What the user wanted
+Prometheus now collects the gateway's numbers, but only shows them as query results. The user
+wanted Grafana (a program that draws dashboards, pages of graphs, from Prometheus's numbers) in
+the stack, already connected to Prometheus and with one graph, so nothing has to be set up by
+clicking. It had to stay offline (no update checks, usage reports or plugin downloads), be
+reachable only from the laptop, keep its admin password in `.env` and never in files saved in
+Git, and use little memory.
+
+### Agreed rules
+1. `./dev.sh up` also starts a `grafana` service from the pinned image `grafana/grafana:13.4.0`; `./dev.sh down` stops it. (you)
+2. Grafana is reachable at `http://127.0.0.1:3000` from this machine only. (you)
+3. Login is `admin` with the password from `GRAFANA_ADMIN_PASSWORD` in `.env`; the default `admin`/`admin` is refused. If it is missing, Compose stops with `set GRAFANA_ADMIN_PASSWORD in .env`. (you; the stop is a suggestion, matching the other secrets)
+4. `./dev.sh init` generates a random `GRAFANA_ADMIN_PASSWORD`; `.env.example` gets a placeholder; no real password is in any committed file. (you)
+5. If an existing `.env` has no `GRAFANA_ADMIN_PASSWORD`, `./dev.sh up` adds a random one and says so without printing it (you read it with `grep GRAFANA_ADMIN_PASSWORD .env`). (suggestion: your current `.env` lacks it; avoids a manual edit)
+6. A data source named `Prometheus` (`http://prometheus:9090`) is loaded from a file in the repo; it is the default and cannot be changed in the UI. (you; file loading is the standard: Grafana provisioning)
+7. A dashboard named `offserve`, loaded from a JSON file in the repo, has one graph, "Gateway requests per second" (`sum(rate(gateway_requests_total[1m]))`); UI edits cannot be saved over the file. (you)
+8. Grafana contacts no one on the internet: analytics, update checks (Grafana and plugins), plugin downloads and preinstalls, the news feed and Gravatar are all off. (you)
+9. Anonymous access and sign-up are off. (standard: security practice)
+10. Grafana has no data volume, because everything it needs comes from repo files. Anything clicked together in the UI is lost when the container is recreated, and a changed `.env` password always takes effect. (suggestion: Grafana only sets the admin password when it first creates its database, so a kept database would keep the old password)
+11. The container's memory is capped at 384 MiB. (you: keep memory small; the number is a suggestion: Grafana typically uses about 100–200 MiB)
+12. Grafana has a Docker health check on `/api/health`; `./dev.sh up` waits for it and prints its URL. (suggestion: same pattern as the other services)
+13. It restarts by itself unless stopped, like the other services. (suggestion: consistent with the stack)
+14. It works with Wi-Fi off once the image is pulled. (you)
+15. `docs/inventory.md` lists the image with its download size, size on disk and measured memory. (you)
+
+### What changed
+`./dev.sh up` now also starts Grafana, waits until it is ready, and prints where to find it:
+
+```
+  Prometheus:           http://127.0.0.1:9090 (this machine only)
+  Grafana:              http://127.0.0.1:3000 (this machine only; user admin,
+                        password: grep GRAFANA_ADMIN_PASSWORD .env)
+```
+
+Open `http://127.0.0.1:3000` on the laptop and log in as `admin`. The password is in `.env`.
+New setups get a random one from `./dev.sh init`. If an older `.env` has none, `./dev.sh up`
+adds one and prints `Added a random GRAFANA_ADMIN_PASSWORD to .env`, never the password
+itself. Under Dashboards there is one dashboard, `offserve`, with the graph "Gateway requests
+per second". Grafana is already connected to Prometheus, so the graph fills in as requests come
+in.
+
+The connection to Prometheus and the dashboard come from files in the project, loaded by
+Grafana when it starts ("provisioning"). They cannot be changed or overwritten from the Grafana
+screens; to change them, edit the files. Grafana keeps no data between container rebuilds, so
+anything made by clicking in Grafana is lost when its container is recreated. A new password in
+`.env` always takes effect at the next `./dev.sh up`.
+
+Grafana is set not to contact the internet: no usage reports, update checks, plugin
+downloads, news feed or Gravatar profile pictures, and no public snapshots. Nobody can view it
+without logging in, and nobody can sign up. Its memory is capped at 384 MiB; it used about
+257 MiB on this laptop. The image takes 2.02 GB of disk.
+
+The two monitoring check scripts now also check Grafana. The file check runs a copy of
+`dev.sh` in a scratch folder, so it never touches the real `.env`. The live check logs in
+without putting the password on a command line, and never prints it.
+
+### Files changed
+- `deploy/compose/compose.yaml`: adds the `grafana` service (pinned image, port on `127.0.0.1` only, admin password from `.env`, internet features off, no data volume, 384 MiB memory cap, health check).
+- `deploy/compose/grafana/provisioning/datasources/prometheus.yaml`: new. Connects Grafana to Prometheus as the default data source, not editable in the UI.
+- `deploy/compose/grafana/provisioning/dashboards/offserve.yaml`: new. Tells Grafana to load dashboards from the JSON files and not to let the UI save over them.
+- `deploy/compose/grafana/dashboards/offserve.json`: new. The `offserve` dashboard with the "Gateway requests per second" graph.
+- `dev.sh`: `init` creates a Grafana password; `up` adds one to older `.env` files, waits for Grafana and prints its address.
+- `.env.example`: adds a placeholder `GRAFANA_ADMIN_PASSWORD`.
+- `tests/e2e/monitoring-config.sh`: adds the Grafana file checks (rules 1–13 and 15), and labels the Prometheus checks "step 2".
+- `tests/e2e/monitoring.sh`: adds the live Grafana checks (rules 2–9 and 12), and labels the Prometheus checks "step 2".
+- `docs/inventory.md`: lists the Grafana image (2.02 GB on disk, 493 MB download) and its measured memory.
+
+---
+
 ## Prometheus added to the stack, collecting the gateway's numbers (Phase 3, step 2)
 
 **Date and time:** 2026-12-22 13:46 IST

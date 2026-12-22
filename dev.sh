@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 
 GATEWAY_URL="http://localhost:8000"
 PROMETHEUS_URL="http://127.0.0.1:9090"
+GRAFANA_URL="http://127.0.0.1:3000"
 WAIT_SECONDS=180
 # Every model container the control plane starts carries this label.
 MODEL_LABEL="offserve.managed=true"
@@ -51,36 +52,55 @@ cmd_init() {
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 GATEWAY_DB_PASSWORD=$(openssl rand -hex 24)
 ADMIN_TOKEN=$(openssl rand -hex 24)
+GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)
 MODELS_DIR=$HOME/models
 EOF
   echo "Created .env (MODELS_DIR=$HOME/models; edit it if your model folder is elsewhere)."
 }
 
+# .env files made before Grafana was added have no password for it: add a random one.
+# It is never printed; read it with: grep GRAFANA_ADMIN_PASSWORD .env
+ensure_grafana_password() {
+  if grep -q '^GRAFANA_ADMIN_PASSWORD=' .env; then
+    return
+  fi
+  # Start on a new line if the file does not end with one.
+  if [[ -s .env && -n "$(tail -c 1 .env)" ]]; then
+    echo >>.env
+  fi
+  echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)" >>.env
+  echo "Added a random GRAFANA_ADMIN_PASSWORD to .env (read it with: grep GRAFANA_ADMIN_PASSWORD .env)."
+}
+
 cmd_up() {
   require_env
+  ensure_grafana_password
   compose up -d --build
 
   local port controlplane_url
   port="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
   controlplane_url="http://127.0.0.1:${port:-8080}"
 
-  echo "Waiting for the gateway, the control plane and Prometheus (up to $((WAIT_SECONDS / 60)) min)..."
-  local start=$SECONDS gateway controlplane prometheus
+  echo "Waiting for the gateway, the control plane, Prometheus and Grafana (up to $((WAIT_SECONDS / 60)) min)..."
+  local start=$SECONDS gateway controlplane prometheus grafana
   while true; do
     gateway="starting"
     controlplane="starting"
     prometheus="starting"
+    grafana="starting"
     curl -fs -o /dev/null --max-time 3 "$GATEWAY_URL/healthz" && gateway="ok"
     curl -fs -o /dev/null --max-time 3 "$controlplane_url/healthz" && controlplane="ok"
     curl -fs -o /dev/null --max-time 3 "$PROMETHEUS_URL/-/ready" && prometheus="ok"
-    if [[ "$gateway" == "ok" && "$controlplane" == "ok" && "$prometheus" == "ok" ]]; then
+    curl -fs -o /dev/null --max-time 3 "$GRAFANA_URL/api/health" && grafana="ok"
+    if [[ "$gateway" == "ok" && "$controlplane" == "ok" && "$prometheus" == "ok" &&
+      "$grafana" == "ok" ]]; then
       break
     fi
     if ((SECONDS - start >= WAIT_SECONDS)); then
-      echo "Timed out: gateway=$gateway controlplane=$controlplane prometheus=$prometheus. Check ./dev.sh logs" >&2
+      echo "Timed out: gateway=$gateway controlplane=$controlplane prometheus=$prometheus grafana=$grafana. Check ./dev.sh logs" >&2
       exit 1
     fi
-    echo "  $((SECONDS - start))s: gateway=$gateway controlplane=$controlplane prometheus=$prometheus"
+    echo "  $((SECONDS - start))s: gateway=$gateway controlplane=$controlplane prometheus=$prometheus grafana=$grafana"
     sleep 5
   done
 
@@ -90,6 +110,8 @@ offserve is up.
   Gateway (OpenAI API): $GATEWAY_URL/v1
   Control plane:        $controlplane_url
   Prometheus:           $PROMETHEUS_URL (this machine only)
+  Grafana:              $GRAFANA_URL (this machine only; user admin,
+                        password: grep GRAFANA_ADMIN_PASSWORD .env)
 
 Use the CLI:
   export PLATFORM_URL="$controlplane_url"

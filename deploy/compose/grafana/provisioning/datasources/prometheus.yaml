@@ -1,0 +1,14 @@
+# Loaded by Grafana at start-up: the Prometheus in this stack is the default data source.
+# editable: false means it cannot be changed in the Grafana UI; change this file instead.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # How often Prometheus reads the gateway; graphs do not ask for finer detail.
+      timeInterval: 15s

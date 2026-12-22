@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Checks the running monitoring stack (Phase 3 step 2 rules 2, 4-8 and 12). Needs ./dev.sh up.
-# It stops the gateway for about half a minute (rule 7), then starts it again.
+# Checks the running monitoring stack. Needs ./dev.sh up.
+# Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12.
+# It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
+# It reads the Grafana password from .env but never prints it. It makes one failed Grafana login
+# (admin/admin); Grafana locks a user after 5 failed logins in 5 minutes, so do not run it
+# more than 4 times in a row.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
 GATEWAY="${OFFSERVE_GATEWAY_URL:-http://localhost:8000}"
 PROM="http://127.0.0.1:9090"
+GRAFANA="http://127.0.0.1:3000"
 FAILED=0
 
 pass() { echo "PASS  $1"; }
@@ -59,13 +64,13 @@ if [[ -z "$(container prometheus)" ]]; then
 fi
 
 # Rule 2: reachable on 127.0.0.1:9090, published nowhere else.
-check "rule 2: Prometheus answers on 127.0.0.1:9090" "200" \
+check "step 2 rule 2: Prometheus answers on 127.0.0.1:9090" "200" \
   "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$PROM/-/ready" || true)"
-check "rule 2: port 9090 is published on 127.0.0.1 only" "127.0.0.1:9090" \
+check "step 2 rule 2: port 9090 is published on 127.0.0.1 only" "127.0.0.1:9090" \
   "$(docker port "$(container prometheus)" 9090/tcp | sort -u | paste -sd,)"
 
 # Rule 12: the Docker health check reports healthy.
-check "rule 12: the container is healthy" "healthy" \
+check "step 2 rule 12: the container is healthy" "healthy" \
   "$(docker inspect -f '{{.State.Health.Status}}' "$(container prometheus)")"
 
 # Rules 4 and 8: exactly one target, the gateway, every 15 s.
@@ -73,28 +78,90 @@ targets="$(curl -fs --max-time 5 "$PROM/api/v1/targets?state=active" | python3 -
 import json, sys
 targets = json.load(sys.stdin)["data"]["activeTargets"]
 print(";".join(" ".join((t["labels"]["job"], t["scrapeUrl"], t["scrapeInterval"])) for t in targets))')"
-check "rules 4 and 8: only the gateway is scraped, at /metrics every 15 s" \
+check "step 2 rules 4 and 8: only the gateway is scraped, at /metrics every 15 s" \
   "gateway http://gateway:8000/metrics 15s" "$targets"
 
 # Rule 5: the target is UP.
-wait_for "rule 5: up{job=\"gateway\"} is 1" 35 1 query 'up{job="gateway"}'
+wait_for "step 2 rule 5: up{job=\"gateway\"} is 1" 35 1 query 'up{job="gateway"}'
 
 # Rule 6: Prometheus has the gateway's counter, within one scrape.
 for _ in 1 2 3; do curl -s -o /dev/null "$GATEWAY/v1/models"; done # 401s, still counted
 expected="$(gateway_counter)"
-wait_for "rule 6: gateway_requests_total matches /metrics" 20 "$expected" \
+wait_for "step 2 rule 6: gateway_requests_total matches /metrics" 20 "$expected" \
   query 'gateway_requests_total{job="gateway"}'
+
+# ---- Step 3: Grafana ----
+if [[ -z "$(container grafana)" ]]; then
+  fail "step 3: no grafana container; run ./dev.sh up first"
+else
+  GRAFANA_PW="$(grep '^GRAFANA_ADMIN_PASSWORD=' .env | cut -d= -f2- || true)"
+  # Logs in as admin without the password ever being on a command line.
+  gcurl() { curl -s --max-time 10 --netrc-file <(printf 'machine 127.0.0.1 login admin password %s\n' "$GRAFANA_PW") "$@"; }
+  # json EXPRESSION: evaluates EXPRESSION on the JSON read from stdin (as "d").
+  json() { python3 -c 'import json, sys; d = json.load(sys.stdin); print(json.dumps(eval(sys.argv[1], {"d": d})))' "$1" 2>/dev/null || echo "unreadable"; }
+
+  check "step 3 rule 2: Grafana answers on 127.0.0.1:3000" "200" \
+    "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$GRAFANA/api/health" || true)"
+  check "step 3 rule 2: port 3000 is published on 127.0.0.1 only" "127.0.0.1:3000" \
+    "$(docker port "$(container grafana)" 3000/tcp | sort -u | paste -sd,)"
+  check "step 3 rule 12: the container is healthy" "healthy" \
+    "$(docker inspect -f '{{.State.Health.Status}}' "$(container grafana)")"
+
+  if [[ -n "$GRAFANA_PW" ]]; then
+    pass "step 3 rule 5: .env has a GRAFANA_ADMIN_PASSWORD"
+  else
+    fail "step 3 rule 5: .env has a GRAFANA_ADMIN_PASSWORD"
+  fi
+  if [[ -n "$GRAFANA_PW" ]] && ! git grep -qF -- "$GRAFANA_PW"; then
+    pass "step 3 rule 4: the real password is in no committed file"
+  else
+    fail "step 3 rule 4: the real password is in no committed file"
+  fi
+
+  check "step 3 rule 3: admin logs in with the .env password" "200" \
+    "$(gcurl -o /dev/null -w '%{http_code}' "$GRAFANA/api/user")"
+  check "step 3 rule 3: admin/admin is refused" "401" \
+    "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -u admin:admin "$GRAFANA/api/user")"
+
+  check "step 3 rule 6: data source Prometheus, http://prometheus:9090, default, read-only" \
+    '["Prometheus", "http://prometheus:9090", true, true]' \
+    "$(gcurl "$GRAFANA/api/datasources/uid/prometheus" | json '[d["name"], d["url"], d["isDefault"], d["readOnly"]]')"
+  check "step 3 rule 6: Grafana can reach Prometheus" '"OK"' \
+    "$(gcurl "$GRAFANA/api/datasources/uid/prometheus/health" | json 'd["status"]')"
+
+  dashboard="$(gcurl "$GRAFANA/api/dashboards/uid/offserve")"
+  check "step 3 rule 7: dashboard offserve has one graph, Gateway requests per second" \
+    '["offserve", true, [["timeseries", "Gateway requests per second"]]]' \
+    "$(json '[d["dashboard"]["title"], d["meta"]["provisioned"], [[p["type"], p["title"]] for p in d["dashboard"]["panels"]]]' <<<"$dashboard")"
+  query_body='{"from":"now-5m","to":"now","queries":[{"refId":"A","datasource":{"uid":"prometheus"},"expr":"sum(rate(gateway_requests_total[1m]))","range":true,"intervalMs":15000,"maxDataPoints":100}]}'
+  check "step 3 rule 7: the graph's query returns data through Grafana" "true" \
+    "$(gcurl -H 'Content-Type: application/json' -d "$query_body" "$GRAFANA/api/ds/query" |
+      json 'len(d["results"]["A"]["frames"][0]["data"]["values"][0]) > 0')"
+  save_body="$(json '{"dashboard": d["dashboard"], "overwrite": True}' <<<"$dashboard")"
+  save_status="$(gcurl -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$save_body" "$GRAFANA/api/dashboards/db")"
+  if [[ "$save_status" != "200" ]]; then
+    pass "step 3 rule 7: saving over the dashboard is refused ($save_status)"
+  else
+    fail "step 3 rule 7: saving over the dashboard is refused (got 200)"
+  fi
+
+  check "step 3 rules 8 and 9: settings for no internet, no anonymous access, no sign-up" \
+    '["false", "false", "false", "false", "true", "false", "true", "false", "true", "false", "false", "false"]' \
+    "$(gcurl "$GRAFANA/api/admin/settings" | json '[d["analytics"]["reporting_enabled"], d["analytics"]["check_for_updates"], d["analytics"]["check_for_plugin_updates"], d["analytics"]["feedback_links_enabled"], d["plugins"]["preinstall_disabled"], d["plugins"]["plugin_admin_enabled"], d["plugins"]["public_key_retrieval_disabled"], d["news"]["news_feed_enabled"], d["security"]["disable_gravatar"], d["snapshots"]["external_enabled"], d["auth.anonymous"]["enabled"], d["users"]["allow_sign_up"]]')"
+  check "step 3 rule 9: the dashboard needs a login" "401" \
+    "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$GRAFANA/api/dashboards/uid/offserve")"
+fi
 
 # Rule 7: gateway stopped -> DOWN (0), Prometheus keeps running; gateway back -> UP (1).
 gateway_id="$(container gateway)"
 docker stop "$gateway_id" >/dev/null
 trap 'docker start "$gateway_id" >/dev/null' EXIT
-wait_for "rule 7: gateway stopped, up{job=\"gateway\"} is 0" 40 0 query 'up{job="gateway"}'
-check "rule 7: Prometheus keeps running while the gateway is down" "200" \
+wait_for "step 2 rule 7: gateway stopped, up{job=\"gateway\"} is 0" 40 0 query 'up{job="gateway"}'
+check "step 2 rule 7: Prometheus keeps running while the gateway is down" "200" \
   "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$PROM/-/ready" || true)"
 docker start "$gateway_id" >/dev/null
 trap - EXIT
-wait_for "rule 7: gateway back, up{job=\"gateway\"} is 1" 60 1 query 'up{job="gateway"}'
+wait_for "step 2 rule 7: gateway back, up{job=\"gateway\"} is 1" 60 1 query 'up{job="gateway"}'
 
 if ((FAILED)); then
   echo "Some checks failed."
