@@ -13,6 +13,8 @@ from gateway.core.upstream import create_upstream_client
 from gateway.features.auth.repository import postgres_key_loader
 from gateway.features.auth.service import KeyCache, KeyLoader
 from gateway.features.chat.router import router as chat_router
+from gateway.features.metrics.router import router as metrics_router
+from gateway.features.metrics.service import Metrics, MetricsMiddleware
 from gateway.features.models.router import router as models_router
 from gateway.features.ratelimit.service import RateLimiter
 from gateway.features.routing.repository import controlplane_route_loader
@@ -60,14 +62,18 @@ def create_app(
     app.state.rate_limiter = RateLimiter()
     app.state.routes = RouteTable(route_loader)
     app.state.balancer = Balancer()
+    app.state.metrics = Metrics()
 
     install_error_handlers(app)
+    # Added first, so it runs inside RequestContextMiddleware and can read its context.
+    app.add_middleware(MetricsMiddleware, metrics=app.state.metrics)
     app.add_middleware(RequestContextMiddleware)
 
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"status": "ok"}
 
+    app.include_router(metrics_router)
     app.include_router(models_router)
     app.include_router(chat_router)
     return app

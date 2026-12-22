@@ -26,3 +26,5 @@ def setup_logging(level: int = logging.INFO) -> None:
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)
+    # httpx logs every call at INFO (the model list every 2 s, each chat). Keep its warnings.
+    logging.getLogger("httpx").setLevel(logging.WARNING)

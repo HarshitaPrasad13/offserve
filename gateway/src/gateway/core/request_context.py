@@ -15,6 +15,8 @@ from gateway.core.errors import error_body
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 access_log = logging.getLogger("gateway.access")
 log = logging.getLogger("gateway")
+# Prometheus scrapes these every 15 s; an access line each would flood the log.
+NO_ACCESS_LOG = frozenset({"/metrics"})
 
 
 @dataclass
@@ -83,7 +85,8 @@ class RequestContextMiddleware:
             if not response_started:
                 await self._send_500(send_with_id)
         finally:
-            self._log_access(scope, ctx)
+            if scope["path"] not in NO_ACCESS_LOG:
+                self._log_access(scope, ctx)
 
     @staticmethod
     async def _send_500(send: Send) -> None:

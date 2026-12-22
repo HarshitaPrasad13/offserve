@@ -1,4 +1,4 @@
-# Known limits (Phase 2)
+# Known limits (Phase 2 and Phase 3)
 
 - **Docker only.** The stack runs with Docker Compose on one machine; there is no k3s setup yet (Phase 6).
 - **The control plane has full control of Docker.** It starts model containers through the Docker socket (`/var/run/docker.sock`), which can do anything Docker can. This is a development shortcut; the Kubernetes driver replaces it in Phase 6.
@@ -13,7 +13,9 @@
 - **Changes reach the gateway after a short delay.** Keys are refreshed every 5 seconds (a revoked key keeps working for up to 5 seconds), and the model list every 2 seconds.
 - **Secrets are in `.env` and environment variables.** Phase 5 moves them to secret files.
 - **No HTTPS.** Traffic is plain HTTP (Phase 5).
-- **The gateway log has more than the request lines.** Each request gets exactly one JSON access line, but the log also has a few plain-text start-up lines from the web server, one line every 2 seconds when the gateway asks for the model list (about 1,800 lines an hour, even when idle), and a second line for every chat that reaches a model. None of them contain prompts, answers or keys.
+- **Fixed in Phase 3: the gateway log was flooded with model-list lines.** The gateway now keeps only warnings and errors from httpx (the library it uses to call the control plane and the models). The line every 2 seconds for the model list (about 1,800 an hour, even when idle) and the second line for every chat are gone. The log still has one JSON access line per request and a few plain-text start-up lines from the web server. None of them contain prompts, answers or keys.
 - **CLI errors have an extra prefix.** The CLI prints `error: request failed (<status>): <message>`, for example `error: request failed (409): qwen3-0.6b:1 is already registered`. The Phase 2 rules quote only `error: <message>`; the message itself is the same.
 - **Two different hashes are both labelled `sha256`.** In `platform model add` and `model show`, the `sha256:` line is one hash for the whole model (the SHA-256 of a `sha256sum`-style list of its files). The hashes under `files:` are each file's own SHA-256, which is what `sha256sum <file>` prints. For a single `.gguf` file the two differ, which can look like a damaged file.
 - **A crash shows up in `platform status` a few seconds late.** The deployment loop runs every 5 seconds, so after a crash `platform status` can still say `ready` for a few seconds while the gateway already answers 503. On a CPU laptop, `restarting` was first seen 4 to 8 seconds after a `docker kill`.
+- **`/metrics` is open on the gateway port.** Anyone who can reach port 8000 can read `GET /metrics` without an API key. It holds only counts and, from Phase 3 step 4, team and model names; never prompts, answers or keys. To be restricted in Phase 5.
+- **The metrics assume one gateway worker.** Like the rate-limit buckets, the metrics are kept in the memory of the one gateway process. A second worker would keep its own separate counts, and Prometheus would see only whichever worker answered. Every count starts again at 0 when the gateway restarts.
