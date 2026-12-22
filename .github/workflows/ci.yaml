@@ -42,3 +42,20 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest
+
+  # The scripts people run from the root of the project. A fresh checkout must be able to run
+  # them directly, so these steps check the file mode git stores, not a local chmod.
+  scripts:
+    name: scripts
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Rules 1 and 2: ./dev.sh help runs directly and prints its usage"
+        run: |
+          out="$(./dev.sh help)"
+          grep -qx 'Usage: ./dev.sh <command>' <<<"$out"
+      - name: "Rule 3: tests/e2e/smoke.sh is executable"
+        run: test -x tests/e2e/smoke.sh

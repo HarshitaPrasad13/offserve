@@ -6,6 +6,61 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Make dev.sh and smoke.sh runnable after a fresh clone
+
+**Date and time:** 2026-12-22 12:50 IST
+
+### What the user wanted
+While checking Phase 1 and Phase 2 on a laptop without a GPU, the very first step of bringing
+the stack up, `./dev.sh init`, stopped with `Permission denied`. The docs and `dev.sh` itself tell
+people to run `./dev.sh` like this, so anyone who downloads the project hits the same wall. The
+user wanted the scripts to run directly, as the docs say, on any machine, and a check that keeps
+it from breaking again.
+
+### Agreed rules
+1. On a fresh clone, `./dev.sh help` and every other `./dev.sh` command run directly, instead of failing with `Permission denied` (exit 126). `./dev.sh help` prints `Usage: ./dev.sh <command>` and exits 0. **(you)**: you asked me to run `./dev.sh init` and `up`, and `docs/phase-1.md`, `docs/phase-2.md` and `dev.sh` itself tell users to.
+2. Git records `dev.sh` as executable (mode `100755`), so the fix survives cloning on any machine. A `chmod` on this laptop alone wouldn't do that. **(standard: git keeps the execute permission as the file mode 100755)**
+3. `tests/e2e/smoke.sh` gets the same permission-only fix, with its contents untouched, because `docs/phase-1.md` tells people to run it as `tests/e2e/smoke.sh`. **(suggestion)**: you said not to edit `smoke.sh`, so I'll only do this if you say a permission change is allowed.
+4. Nothing inside `dev.sh` changes, and its commands behave exactly as before. **(suggestion: keeps the fix small)**
+
+The user approved all four, allowed the permission change for `smoke.sh` (contents unchanged),
+and asked for one CI check covering exactly two things: `./dev.sh help` exits 0 and prints the
+`Usage:` line, and `tests/e2e/smoke.sh` is executable.
+
+### What changed
+On Linux and macOS, a file can only be started as a program (`./name`) if it has the "execute"
+permission. Git saves this permission with each file as its *mode*: `100644` means a normal file
+and `100755` means a program. Both scripts were saved as normal files, so after downloading the
+project:
+
+```
+$ ./dev.sh init
+bash: ./dev.sh: Permission denied
+```
+
+Both scripts are now saved as programs, so the same command works on a fresh copy:
+
+```
+$ ./dev.sh help
+Usage: ./dev.sh <command>
+...
+```
+
+The text inside both scripts did not change at all. GitHub's automatic checks (CI, the tests that
+run on every push) now include a small `scripts` job that runs `./dev.sh help` and checks that
+`tests/e2e/smoke.sh` can be run. Before the fix this job failed (`Permission denied`, exit code
+126); after the fix it passes. That was checked by running the job's own steps, with the same
+shell settings GitHub uses, on a copy of the project taken straight from git.
+
+### Files changed
+- `dev.sh`: permission only. Git now stores it as a program (mode `100644` → `100755`), so
+  `./dev.sh` works right after a clone. The contents are unchanged.
+- `tests/e2e/smoke.sh`: permission only, for the same reason. The contents are unchanged.
+- `.github/workflows/ci.yaml`: a new `scripts` job checks that `./dev.sh help` runs and prints
+  its usage, and that `tests/e2e/smoke.sh` is executable, so this cannot break again unnoticed.
+
+---
+
 ## Phase 2: model registry and deployment manager
 
 **Date and time:** 2026-11-14 20:28 IST
