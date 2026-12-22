@@ -10,6 +10,8 @@ GRAFANA_URL="http://127.0.0.1:3000"
 WAIT_SECONDS=180
 # Every model container the control plane starts carries this label.
 MODEL_LABEL="offserve.managed=true"
+# Set by `up --no-build`: use only images already on this machine, never contact a registry.
+NO_BUILD=0
 
 usage() {
   cat <<EOF
@@ -17,6 +19,7 @@ Usage: ./dev.sh <command>
 
   init            create .env with random secrets (never overwrites)
   up              build and start the stack, wait until it is ready
+  up --no-build   start from images already on this machine (no build, no internet)
   down            stop the stack and its model containers (data volume is kept)
   logs [service]  follow logs (all services, or one)
 EOF
@@ -31,7 +34,9 @@ compose() {
 # normal user and needs this group to start model containers. The number differs between
 # machines (Docker Desktop, native Linux), so it is looked up instead of written down.
 docker_socket_group() {
-  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  local pull=()
+  if ((NO_BUILD)); then pull=(--pull never); fi
+  docker run --rm "${pull[@]}" -v /var/run/docker.sock:/var/run/docker.sock \
     postgres:17.11-bookworm stat -c %g /var/run/docker.sock
 }
 
@@ -72,10 +77,41 @@ ensure_grafana_password() {
   echo "Added a random GRAFANA_ADMIN_PASSWORD to .env (read it with: grep GRAFANA_ADMIN_PASSWORD .env)."
 }
 
+# Before an offline start: every image the Compose file uses must already be here. Stops at
+# the first missing one, before anything starts.
+require_images() {
+  local images image
+  # DOCKER_GID is not needed to list the images; a dummy skips the lookup.
+  images="$(DOCKER_GID=0 compose config --images | sort -u)"
+  for image in $images; do
+    # Images built by Compose have no tag in the list; Docker tags them "latest".
+    [[ "${image##*/}" == *:* ]] || image="$image:latest"
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+      echo "error: image $image is not on this machine; run ./dev.sh up once with internet first" >&2
+      exit 1
+    fi
+  done
+}
+
 cmd_up() {
+  while (($#)); do
+    case "$1" in
+      --no-build) NO_BUILD=1 ;;
+      *)
+        usage >&2
+        exit 1
+        ;;
+    esac
+    shift
+  done
   require_env
   ensure_grafana_password
-  compose up -d --build
+  if ((NO_BUILD)); then
+    require_images
+    compose up -d --no-build --pull never
+  else
+    compose up -d --build
+  fi
 
   local port controlplane_url
   port="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
@@ -153,7 +189,7 @@ cmd_logs() {
 
 case "${1:-}" in
   init) cmd_init ;;
-  up) cmd_up ;;
+  up) shift; cmd_up "$@" ;;
   down) cmd_down ;;
   logs) shift; cmd_logs "$@" ;;
   -h | --help | help | "") usage ;;

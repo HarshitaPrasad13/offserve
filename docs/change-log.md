@@ -6,6 +6,63 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Start the stack offline with `./dev.sh up --no-build`
+
+**Date and time:** 2026-12-22 14:18 IST
+
+### What the user wanted
+The user tested the stack with Wi-Fi off and `./dev.sh up` failed. Plain `up` rebuilds the
+gateway and control plane images (packages of software that Docker runs). Even when everything
+is already on the laptop, the rebuild asks an online image store (a "registry", here ghcr.io)
+about the image it starts from, and with no internet that fails with `dial tcp: lookup ghcr.io
+... i/o timeout`. The user wanted a way to start the stack offline from the images that are
+already on the machine, without changing how plain `./dev.sh up` works.
+
+### Agreed rules
+1. `./dev.sh up --no-build` starts the stack only from images already on this machine. It builds nothing and contacts no image registry. (you)
+2. Otherwise it works like `./dev.sh up`: it adds a missing Grafana password, waits for every service, and prints the same addresses. (suggestion: one start-up path, one output)
+3. If an image is missing, it stops before starting anything with `error: image <name:tag> is not on this machine; run ./dev.sh up once with internet first` and exits with code 1. It names the first missing image. (suggestion: clearer than Docker's own network timeout)
+4. Plain `./dev.sh up` is unchanged: it still rebuilds and may need internet. (you)
+5. An unknown option, such as `./dev.sh up --fast`, prints the usage text to stderr and exits with code 1. Nothing starts. (suggestion: same as an unknown command today)
+6. `./dev.sh help` lists `up --no-build` with a one-line description. (suggestion: so it can be found)
+7. `docs/known-limits.md` gets: "A rebuild needs internet; use `./dev.sh up --no-build` offline; the offline bundle in Phase 6 removes this." (you)
+8. Under `--no-build`, the Docker-group lookup (`docker run postgres:17.11-bookworm stat`) and the `compose up` both use `--pull never`. The missing-image check from rule 3 covers `postgres:17.11-bookworm` and every image the Compose file builds or pulls: gateway, controlplane, migrate, postgres, prometheus and grafana. (you)
+
+### What changed
+There is a new way to start the stack, for when there is no internet:
+
+```
+./dev.sh up --no-build
+```
+
+It starts the stack from the images already on the laptop. It builds nothing and never asks an
+image registry for anything, so it works with Wi-Fi off. Apart from that it does the same as
+`./dev.sh up`: it waits until everything is ready and prints the same addresses.
+
+Before starting anything, it checks that all six images the stack needs are on the laptop. If
+one is missing, it stops at once and says which, for example:
+
+```
+error: image prom/prometheus:v3.17.0 is not on this machine; run ./dev.sh up once with internet first
+```
+
+Plain `./dev.sh up` has not changed. It still rebuilds the gateway and control plane, so it
+still needs internet. An unknown option such as `./dev.sh up --fast` now prints the usage text
+and stops, instead of being ignored. `./dev.sh help` lists the new option, and the known-limits
+page explains why a rebuild needs internet.
+
+A new check script tests all of this with a copy of `dev.sh` and stand-ins for Docker, so
+nothing is started and the real `.env` is not touched. It also runs in CI (the automatic checks
+on GitHub). Starting with Wi-Fi really off is still checked by hand.
+
+### Files changed
+- `dev.sh`: adds the `--no-build` option to `up`: checks that every image is present, then starts without building or downloading. Unknown options to `up` now print the usage text.
+- `tests/e2e/dev-up-no-build.sh`: new. Checks rules 1 to 8 without starting anything.
+- `.github/workflows/ci.yaml`: runs the new check script.
+- `docs/known-limits.md`: adds "A rebuild needs internet", pointing to `./dev.sh up --no-build`.
+
+---
+
 ## Grafana added to the stack, with a requests-per-second graph (Phase 3, step 3)
 
 **Date and time:** 2026-12-22 14:06 IST

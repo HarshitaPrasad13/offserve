@@ -59,6 +59,8 @@ jobs:
           grep -qx 'Usage: ./dev.sh <command>' <<<"$out"
       - name: "Rule 3: tests/e2e/smoke.sh is executable"
         run: test -x tests/e2e/smoke.sh
+      - name: "dev.sh up --no-build (rules 1-8)"
+        run: tests/e2e/dev-up-no-build.sh
       - name: "Monitoring step 2: Compose and Prometheus config (rules 1-3, 9-13, 15)"
         run: tests/e2e/monitoring-config.sh
       - name: "Metrics rule 11: known limits mark the gateway log flooding as fixed"
