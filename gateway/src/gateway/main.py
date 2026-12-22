@@ -66,7 +66,11 @@ def create_app(
 
     install_error_handlers(app)
     # Added first, so it runs inside RequestContextMiddleware and can read its context.
-    app.add_middleware(MetricsMiddleware, metrics=app.state.metrics)
+    app.add_middleware(
+        MetricsMiddleware,
+        metrics=app.state.metrics,
+        known_model=lambda name: app.state.routes.lookup(name) is not None,
+    )
     app.add_middleware(RequestContextMiddleware)
 
     @app.get("/healthz")

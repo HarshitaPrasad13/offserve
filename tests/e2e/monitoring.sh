@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the running monitoring stack. Needs ./dev.sh up.
-# Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12.
+# Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12; step 4 rule 12.
 # It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
 # It reads the Grafana password from .env but never prints it. It makes one failed Grafana login
 # (admin/admin); Grafana locks a user after 5 failed logins in 5 minutes, so do not run it
@@ -55,7 +55,7 @@ wait_for() {
 }
 
 gateway_counter() {
-  curl -fs --max-time 3 "$GATEWAY/metrics" | awk '$1 == "gateway_requests_total" { print $2 + 0 }'
+  curl -fs --max-time 3 "$GATEWAY/metrics" | awk '$1 ~ /^gateway_requests_total[{ ]?/ { sum += $NF } END { print sum + 0 }'
 }
 
 if [[ -z "$(container prometheus)" ]]; then
@@ -88,7 +88,19 @@ wait_for "step 2 rule 5: up{job=\"gateway\"} is 1" 35 1 query 'up{job="gateway"}
 for _ in 1 2 3; do curl -s -o /dev/null "$GATEWAY/v1/models"; done # 401s, still counted
 expected="$(gateway_counter)"
 wait_for "step 2 rule 6: gateway_requests_total matches /metrics" 20 "$expected" \
-  query 'gateway_requests_total{job="gateway"}'
+  query 'sum(gateway_requests_total{job="gateway"})'
+
+# Step 4 rule 12: the labelled metrics reach Prometheus with no config change. The three
+# requests above had no API key, so they are team "none", model "none", and client errors.
+# rate() needs two scrapes of a series, so this can take up to one more scrape interval.
+wait_for "step 4 rule 12: requests per model can be queried" 40 1 \
+  query 'count(sum by (model) (rate(gateway_requests_total{model="none"}[1m])))'
+check "step 4 rule 12: requests per team can be queried" "1" \
+  "$(query 'count(sum by (team) (gateway_requests_total{team="none"}))')"
+check "step 4 rule 12: the duration histogram has 12 buckets" "12" \
+  "$(query 'count(gateway_request_duration_seconds_bucket{team="none",model="none"})')"
+check "step 4 rule 12: client errors are collected" "1" \
+  "$(query 'count(gateway_client_errors_total{team="none",model="none"})')"
 
 # ---- Step 3: Grafana ----
 if [[ -z "$(container grafana)" ]]; then

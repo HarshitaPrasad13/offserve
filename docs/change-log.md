@@ -6,6 +6,74 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Request times, error counts, and numbers per team and model (Phase 3, step 4)
+
+**Date and time:** 2026-12-22 14:34 IST
+
+### What the user wanted
+Until now the gateway counted only the total number of requests. The user wanted to see how
+long requests take, how many fail, and how the traffic splits between teams and models, so
+that slow or failing models can be spotted, and so that the alert for a high error rate in
+step 7 has numbers to work with. Labels (the extra names attached to a number in Prometheus)
+were to be limited to team and model, and must never hold prompts, answers or keys. The
+dashboard graphs for these numbers are left for step 7; for now the user checks them with
+Prometheus queries.
+
+### Agreed rules
+1. `gateway_requests_total` gets the labels `team` and `model`. This replaces step 1 rule 5 ("no labels yet"), and the step 1 test for it changes. Summed over all labels, it is still the total from step 1. (you)
+2. A new histogram, `gateway_request_duration_seconds{team, model}`, measures the time from a request's arrival to the last byte of its response; for a stream, until it ends or the client disconnects. It covers the same requests as the counter, so not `/metrics` or `/healthz`. (you; standard: Prometheus histograms, with seconds as the unit)
+3. Its buckets are 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120 s, plus +Inf. (suggestion: chats on this laptop took from 0.3 s to 39 s)
+4. Two error counters, both labelled `{team, model}`: `gateway_client_errors_total` counts 4xx responses (400, 401, 403, 404, 413, 429), and `gateway_server_errors_total` counts 5xx responses (500, 502, 503 including "model not ready", 504). (suggestion: a user's bad key shouldn't look like a platform failure; since labels are limited to team and model, the kind of error goes into the name. The user confirmed that 503 "model not ready" is a server error.)
+5. A streamed chat that fails after its 200 header (the model breaks mid-answer and the gateway sends an error event) counts as a server error. (suggestion: the user saw a failure even though the status was 200)
+6. A client that disconnects mid-stream is not counted as an error. (suggestion: not the platform's fault)
+7. The `team` label is the team of a valid API key, or `none` when there is no valid key (401, unknown paths, keys not loaded yet). (suggestion)
+8. The `model` label is the requested model if the gateway knows it (in its model list, ready or not). It is `other` for unknown names and `none` when there is no model (`/v1/models`, a 401 before the body is read, an unreadable body). (suggestion: user-typed text never becomes a label, which keeps the label set small and private)
+9. There are no other labels, and label values never contain prompts, answers, keys, key prefixes, request IDs, paths or status codes. (you)
+10. All the new metrics start at 0 when the gateway restarts and live in its one process, as in step 1 rules 6 and 12. (standard: Prometheus counters)
+11. A `team`/`model` pair shows up in `/metrics` only after its first request; nothing is pre-filled with zeros. (standard: how `prometheus-client` behaves)
+12. Prometheus collects the new metrics with no config change, so queries like `sum by (model) (rate(gateway_requests_total[1m]))` work. (standard)
+
+### What changed
+The gateway's `/metrics` page now splits every number by team and by model, and has three new
+numbers:
+
+- **`gateway_request_duration_seconds`**: how long requests take, from arrival until the
+  answer (or the whole stream) has been sent. It is a histogram: it counts how many requests
+  finished within 0.05 s, 0.1 s, 0.25 s, and so on up to 120 s. From that, Prometheus can work
+  out values like "95% of requests finished within X seconds".
+- **`gateway_client_errors_total`**: requests the gateway refused because of the request
+  itself, such as a wrong key, an unknown model, a bad body or too many requests (4xx).
+- **`gateway_server_errors_total`**: requests that failed on the platform's side, such as a
+  model error, a model that is not ready yet, or a timeout (5xx). This also counts a streamed
+  answer that broke halfway, even though it had started with "200 OK". A user hanging up
+  mid-answer is not an error.
+
+Each number carries only two labels: `team` (or `none` without a valid key) and `model` (the
+model's name if the gateway knows it, `other` for an unknown name, `none` when the request
+names no model). A name someone types into a request therefore never becomes a label unless
+it is a real model.
+
+Examples to type at `http://127.0.0.1:9090`:
+
+```
+sum by (model) (rate(gateway_requests_total[1m]))          requests per second per model
+sum by (team) (increase(gateway_requests_total[1h]))       requests per team in the last hour
+histogram_quantile(0.95, sum by (le, model) (rate(gateway_request_duration_seconds_bucket[5m])))
+                                                           95th percentile time per model
+sum by (model) (rate(gateway_server_errors_total[5m]))     server errors per second per model
+```
+
+The Grafana graph from step 3 still works, because it adds up all labels.
+
+### Files changed
+- `gateway/src/gateway/features/metrics/service.py`: adds the time histogram, the two error counters and the team and model labels, and decides which label a request gets.
+- `gateway/src/gateway/main.py`: tells the metrics which model names are known (the gateway's model list).
+- `gateway/tests/features/metrics/test_metrics_labels.py`: new. Tests for rules 1 to 11, each named after its rule.
+- `gateway/tests/features/metrics/test_metrics.py`: the step 1 tests now add up the counter over its labels; the step 1 "no labels" test is removed, because rule 1 replaces it.
+- `tests/e2e/monitoring.sh`: checks rule 12 on the running stack, and adds up the labelled counter in the step 2 check.
+
+---
+
 ## Start the stack offline with `./dev.sh up --no-build`
 
 **Date and time:** 2026-12-22 14:18 IST

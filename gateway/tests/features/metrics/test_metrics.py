@@ -1,6 +1,7 @@
 """Phase 3 step 1: GET /metrics with a total-requests counter, and quiet httpx logs.
 
-Each test name starts with the number of the approved rule it checks.
+Each test name starts with the number of the approved step 1 rule it checks. Step 1 rule 5
+("no labels yet") was replaced by step 4 rule 1; see test_metrics_labels.py.
 """
 
 import json
@@ -13,15 +14,15 @@ COUNTER = "gateway_requests_total"
 
 
 async def requests_total(client) -> float:
-    """The counter's value, read the way Prometheus reads it: from the /metrics text."""
+    """The counter summed over all its labels, read from the /metrics text like Prometheus."""
     resp = await client.get("/metrics")
     assert resp.status_code == 200
+    assert f"# TYPE {COUNTER} counter" in resp.text
+    total = 0.0
     for line in resp.text.splitlines():
-        if line.startswith(COUNTER):
-            name, value = line.rsplit(" ", 1)
-            assert name == COUNTER  # rule 5: no labels
-            return float(value)
-    raise AssertionError(f"{COUNTER} not found in /metrics")
+        if line.startswith(COUNTER + " ") or line.startswith(COUNTER + "{"):
+            total += float(line.rsplit(" ", 1)[1])
+    return total
 
 
 async def test_rule1_metrics_is_prometheus_text(client):
@@ -74,13 +75,6 @@ async def test_rule4_metrics_and_healthz_not_counted(client):
         await client.get("/metrics")
         await client.get("/healthz")
     assert await requests_total(client) == before
-
-
-async def test_rule5_counter_has_no_labels(client):
-    await client.post(CHAT, headers=auth(), json=BODY)
-    resp = await client.get("/metrics")
-    lines = [line for line in resp.text.splitlines() if line.startswith(COUNTER)]
-    assert lines and all("{" not in line for line in lines)
 
 
 async def test_rule6_counter_starts_at_zero_after_restart(make_client):
