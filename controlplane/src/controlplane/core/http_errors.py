@@ -12,6 +12,7 @@ from controlplane.features.deployments import errors as deployment_errors
 from controlplane.features.evals import errors as eval_errors
 from controlplane.features.registry import errors as registry_errors
 from controlplane.features.registry.inspection import InspectionError
+from controlplane.features.traffic import errors as traffic_errors
 
 STATUS_FOR_ERROR: dict[type[Exception], int] = {
     # Rule 18: unknown names.
@@ -41,6 +42,9 @@ STATUS_FOR_ERROR: dict[type[Exception], int] = {
     eval_errors.NotReady: status.HTTP_409_CONFLICT,
     eval_errors.AlreadyRunning: status.HTTP_409_CONFLICT,
     eval_errors.DatasetInvalid: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    # Phase 4 traffic split (split rules 3 and 5).
+    traffic_errors.SameVersion: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    traffic_errors.NotReady: status.HTTP_409_CONFLICT,
 }
 
 

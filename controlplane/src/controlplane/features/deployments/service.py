@@ -20,6 +20,7 @@ from controlplane.features.deployments.models import Deployment
 from controlplane.features.deployments.states import HOLDS_MEMORY, Desired, State, move
 from controlplane.features.registry import service as registry
 from controlplane.features.registry.models import Model, ModelVersion
+from controlplane.features.traffic.models import TrafficSplit
 from controlplane.runtime.driver import RuntimeDriver
 
 # Serialises deploy decisions, so two deploys at once cannot both take the last GPU memory.
@@ -97,6 +98,8 @@ class ModelRoute:
     model: str
     state: str
     ready: list[ReadyCopy]
+    # Percent of the chats per version, or None when the name has no traffic split.
+    split: dict[str, int] | None = None
 
 
 async def deploy(
@@ -206,6 +209,7 @@ async def read_logs(
 
 async def routes(session: AsyncSession) -> list[ModelRoute]:
     """Every model name that is deployed, with the addresses of its ready copies (rule 50)."""
+    splits = await traffic_splits(session)
     by_model: dict[str, list[Deployment]] = {}
     for deployment in await list_deployments(session):
         if deployment.desired_state == Desired.RUNNING.value:
@@ -222,8 +226,17 @@ async def routes(session: AsyncSession) -> list[ModelRoute]:
         # "failed" only when every copy has failed (drain rules 15 and 16).
         coming_up = [d.state for d in deployments if d.state != State.FAILED.value]
         state = State.READY.value if ready else (coming_up or [State.FAILED.value])[0]
-        result.append(ModelRoute(model=name, state=state, ready=ready))
+        result.append(ModelRoute(model=name, state=state, ready=ready, split=splits.get(name)))
     return result
+
+
+async def traffic_splits(session: AsyncSession) -> dict[str, dict[str, int]]:
+    """Every traffic split, by model name: version -> percent (split rules 7 and 14)."""
+    found = await session.scalars(select(TrafficSplit).execution_options(populate_existing=True))
+    return {
+        split.version.name: {version.version: percent for version, percent in split.shares()}
+        for split in found
+    }
 
 
 def _check_same_settings(existing: Deployment, request: DeployRequest, ref: str) -> None:

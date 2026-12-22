@@ -499,7 +499,7 @@ async def test_drain_rule15_every_copy_failed_is_reported_as_failed(
         await reconcile()
         clock.advance(seconds=61)
 
-    assert await routes(client) == [{"model": CPU, "state": "failed", "ready": []}]
+    assert await routes(client) == [{"model": CPU, "state": "failed", "ready": [], "split": None}]
 
 
 async def test_drain_rule16_a_copy_still_coming_up_hides_a_failed_one(
@@ -523,4 +523,4 @@ async def test_drain_rule16_a_copy_still_coming_up_hides_a_failed_one(
     await deploy(client, CPU, "2")
     await reconcile()
 
-    assert await routes(client) == [{"model": CPU, "state": "loading", "ready": []}]
+    assert await routes(client) == [{"model": CPU, "state": "loading", "ready": [], "split": None}]

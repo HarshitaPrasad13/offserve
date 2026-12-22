@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import random
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 
@@ -72,7 +73,7 @@ class Balancer:
         self._in_flight: defaultdict[str, int] = defaultdict(int)
 
     def acquire(self, route: ModelRoute) -> Lease:
-        copy = min(route.ready, key=lambda c: self._in_flight[c.url])
+        copy = min(candidates(route), key=lambda c: self._in_flight[c.url])
         self._in_flight[copy.url] += 1
         return Lease(self, copy)
 
@@ -81,3 +82,26 @@ class Balancer:
 
     def in_flight(self, url: str) -> int:
         return self._in_flight[url]
+
+
+def candidates(route: ModelRoute) -> tuple[ReadyCopy, ...]:
+    """The ready copies this chat may go to (Phase 4 traffic split, split rules 7 to 11).
+
+    Without a split: every ready copy. With one: pick a version at random by its percent,
+    then its copies. A version in the split with no ready copy gives its share to the other;
+    if neither has one, every ready copy is used, as without a split.
+    """
+    if not route.split:
+        return route.ready
+    by_version = {
+        version: tuple(c for c in route.ready if c.version == version) for version in route.split
+    }
+    available = [(version, route.split[version]) for version in route.split if by_version[version]]
+    if not available:
+        return route.ready
+    versions = [version for version, _ in available]
+    weights = [percent for _, percent in available]
+    if sum(weights) == 0:
+        # Only a 0 % version is still up: it takes the whole share (split rule 9).
+        weights = [1] * len(versions)
+    return by_version[random.choices(versions, weights=weights)[0]]

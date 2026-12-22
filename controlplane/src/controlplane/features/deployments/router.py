@@ -57,8 +57,12 @@ async def deploy(
 
 @router.get("")
 async def list_deployments(session: AsyncSession = Depends(get_session)) -> DeploymentList:
+    splits = await service.traffic_splits(session)
     return DeploymentList(
-        data=[DeploymentItem.of(d) for d in await service.list_deployments(session)]
+        data=[
+            DeploymentItem.of(d, (splits.get(d.version.name) or {}).get(d.version.version))
+            for d in await service.list_deployments(session)
+        ]
     )
 
 

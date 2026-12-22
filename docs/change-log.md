@@ -6,6 +6,110 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Traffic split: share a model's chats between two versions (Phase 4, step 3)
+
+**Date and time:** 2026-12-22 23:17 IST
+
+### What the user wanted
+A safe rollout gives a new model version a small share of the real chats first, and more
+later. The user wanted the building block for that: one platform command that sends a chosen
+percentage of a model's chats to one version and the rest to another. It had to keep serving
+users if one of the two versions goes down, survive restarts, add no new metrics or images,
+and work offline. Two documentation fixes came with it: the known limit about sums that the
+`general` v1 dataset marks wrong also covers `math-09` for version 2.
+
+### Agreed rules
+1. `platform traffic set NAME:VERSION PERCENT --rest OTHER` sends PERCENT% of NAME's chats to VERSION and the rest to OTHER. It prints `qwen3-0.6b-gguf: 10% to version 2, 90% to version 1`. (you)
+2. PERCENT is a whole number from 0 to 100. Anything else gets the CLI's usage error, and the API answers 422. (suggestion: whole percents are enough for 10/50/100 stages)
+3. VERSION and OTHER must be different. The same version twice gets 422 `the two versions must be different`. (suggestion)
+4. An unregistered version gets 404 with the existing "not registered" message. (standard: HTTP; existing registry message)
+5. Both versions must be `ready` when the split is set. If not, 409 `NAME:VERSION is not ready (state: X); deploy it and wait until it is ready`. (suggestion: same wording as the eval rule 17)
+6. A model name has at most one split. Setting it again replaces the old one. (suggestion)
+7. Within 2 s (the gateway's route refresh), new chats follow the split. Over 1,000 chats at 10/90, version 2 gets between 7% and 13% of them. (standard: build-plan 4.5; suggestion: the tolerance)
+8. Within the chosen version, the gateway picks the least busy ready copy, as today. (standard: build-plan 4.5)
+9. If one version in the split has no ready copy (crashed, draining, stopped), its whole share goes to the other version, with no errors. If neither is ready, the existing 404/503 rules apply. (suggestion: keep serving rather than fail a share of users)
+10. While a split is set, other ready versions of that name get no chats. Evals still reach them directly. (suggestion)
+11. With no split set, nothing changes: chats go to the least busy ready copy of any version. (suggestion: no surprise for existing setups)
+12. `platform traffic show NAME` prints a table VERSION / PERCENT / STATE. With no split it prints `NAME: no split; chats go to the least busy ready version`. (suggestion)
+13. `platform traffic clear NAME` removes the split and prints `NAME: split removed`. If there is no split it prints `NAME: no split to remove` and exits 0. (suggestion)
+14. `platform status` gets a TRAFFIC column: `10%` / `90%` for versions in a split, `-` otherwise. (suggestion: the demo shows the split at a glance)
+15. The split is stored in the database. It survives a control-plane restart, and the gateway keeps the last good split while the control plane is down (existing rule 57). (standard: build-plan 4.4)
+16. Deleting a model version also deletes any split it is in. (suggestion: same as eval runs, rule 26 of step 2)
+17. The traffic endpoints need the admin token. (standard: the existing admin API)
+18. No new metrics or labels in this step. (you: label rule)
+19. No new images. The stack starts offline with `./dev.sh up --no-build` after one rebuild. (you)
+20. `docs/known-limits.md` gets a line saying the split is random per chat, so a small number of chats can be off from the exact percentages. (suggestion)
+
+The user also chose to keep rule 9 (users first). Step 5 will instead treat a canary version
+that is `restarting` or `failed` as a reason to roll back. The 1,000-chat check of rule 7 is a
+unit test; on the laptop, 40 short chats at 25/75 were enough. Build-plan 4.5 asks for a
+`version` label on the gateway's numbers; the user's label rule (model and state only) replaces
+it, and step 5 will use a `state` label with the values `stable` and `canary`. While building,
+one detail came up that the rules did not fix, and it was chosen without asking: `traffic show`
+and `traffic clear` for a model name that is not registered answer as for "no split".
+
+### What changed
+**Splitting a model's chats.** When two versions of a model are deployed and `ready`:
+
+```
+$ platform traffic set qwen3-0.6b-gguf:2 25 --rest 1
+qwen3-0.6b-gguf: 25% to version 2, 75% to version 1
+
+$ platform traffic show qwen3-0.6b-gguf
+VERSION  PERCENT  STATE
+2        25%      ready
+1        75%      ready
+
+$ platform status
+MODEL            VERSION  ENGINE    STATE    TRAFFIC  RESTARTS  SINCE   REASON
+qwen3-0.6b-gguf  1        llamacpp  ready    75%      0         3h 33m  -
+qwen3-0.6b-gguf  2        llamacpp  ready    25%      0         5s      -
+```
+
+Apps change nothing: they still ask for `qwen3-0.6b-gguf`. For each chat, the gateway draws a
+version with those odds, like a weighted coin toss, and then sends the chat to the least busy
+copy of that version. It learns about a new split within about 2 seconds. Versions outside the
+split get no chats. If one of the two versions stops serving (it crashed, is draining or was
+stopped), the other version gets all the chats, so users see no errors. `platform traffic
+clear qwen3-0.6b-gguf` removes the split, and chats again go to the least busy ready version
+of any version, as before.
+
+A split is refused if a version is not ready
+(`qwen3-0.6b-gguf:3 is not ready (state: stopped); deploy it and wait until it is ready`), is
+not registered, or is the same version twice (`the two versions must be different`). The
+percent must be a whole number from 0 to 100. The split is kept in the database, so a control
+plane restart keeps it. Deleting a model version removes any split it is in. There are no new
+metrics.
+
+**Checked on the laptop:** after `./dev.sh up`, version 2 was deployed next to version 1, the
+split was set to 25/75, and 40 short chats (5 tokens each) went through the gateway with a
+temporary key: all 40 got 200, 13 went to version 2 and 27 to version 1. The counts came from
+each model server's own log. With random draws, 13 of 40 is within normal chance of 10 (the
+exact 25%). Afterwards the split was cleared, the key revoked and its file deleted, and
+version 2 undeployed (drained, then stopped).
+
+**Known limits.** The split is random per chat and counts chats, not tokens. A version that
+stops serving gives its share away without a warning. The line about sums now also names
+`math-09`, which version 2 answers as `2^10 = 1024`.
+
+### Files changed
+- `controlplane/migrations/versions/0005_traffic_splits.py`: new. The table that stores one split per model name; it is removed together with either of its versions.
+- `controlplane/src/controlplane/features/traffic/`: new. Setting, showing and clearing a split, its checks and error messages, and the admin API for it.
+- `controlplane/src/controlplane/features/deployments/service.py`, `controlplane/src/controlplane/features/deployments/schemas.py`, `controlplane/src/controlplane/features/deployments/router.py`: the model list the gateway reads now carries each model's split, and the deployment list carries each version's percent for the TRAFFIC column.
+- `controlplane/src/controlplane/core/http_errors.py`: the status codes of the two new errors.
+- `controlplane/src/controlplane/main.py`: adds the traffic API behind the admin token.
+- `gateway/src/gateway/features/routing/models.py`, `gateway/src/gateway/features/routing/repository.py`, `gateway/src/gateway/features/routing/service.py`: the gateway reads the split and draws a version for each chat before picking the least busy copy.
+- `cli/src/platform_cli/features/traffic/`: new. `platform traffic set`, `show` and `clear`.
+- `cli/src/platform_cli/main.py`: adds the `traffic` commands.
+- `cli/src/platform_cli/features/deployments/commands.py`: the TRAFFIC column in `platform status`.
+- `controlplane/tests/features/traffic/test_traffic.py`, `gateway/tests/features/routing/test_split.py`, `cli/tests/features/traffic/test_commands.py`: new. Tests for rules 1 to 18.
+- `controlplane/tests/conftest.py`: empties the new table between tests.
+- `controlplane/tests/features/deployments/test_draining.py`, `controlplane/tests/features/deployments/test_routes_and_restarts.py`, `cli/tests/features/deployments/test_commands.py`: the model list now has a `split` field, and `platform status` has the TRAFFIC column.
+- `tests/e2e/rollouts-config.sh`: checks rules 19 and 20.
+- `docs/known-limits.md`: two new lines (the split is random per chat; a version that stops serving gives its share away silently), and `math-09` added to the line about sums.
+
+---
+
 ## Evals: score a model version on a golden dataset (Phase 4, step 2)
 
 **Date and time:** 2026-12-22 20:38 IST

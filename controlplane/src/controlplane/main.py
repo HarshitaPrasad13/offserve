@@ -23,6 +23,7 @@ from controlplane.features.metrics.router import router as metrics_router
 from controlplane.features.metrics.service import Metrics
 from controlplane.features.registry.router import router as registry_router
 from controlplane.features.teams.router import router as teams_router
+from controlplane.features.traffic.router import router as traffic_router
 from controlplane.runtime.driver import RuntimeDriver
 from controlplane.runtime.engines import build_adapters
 from controlplane.runtime.health import (
@@ -115,7 +116,14 @@ def create_app(
         return {"status": "ok"}
 
     admin = [Depends(require_admin)]
-    for router in (teams_router, keys_router, registry_router, deployments_router, evals_router):
+    for router in (
+        teams_router,
+        keys_router,
+        registry_router,
+        deployments_router,
+        evals_router,
+        traffic_router,
+    ):
         app.include_router(router, prefix="/admin", dependencies=admin)
     app.include_router(internal_router)
     app.include_router(metrics_router)

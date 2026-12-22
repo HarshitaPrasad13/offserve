@@ -227,14 +227,15 @@ def test_rule_43_status_prints_the_table(cp):
         "VERSION",
         "ENGINE",
         "STATE",
+        "TRAFFIC",
         "RESTARTS",
         "SINCE",
         "REASON",
     ]
-    assert lines[1].split()[:7] == ["qwen3-0.6b", "1", "vllm", "failed", "3", "2m", "5s"]
+    assert lines[1].split()[:8] == ["qwen3-0.6b", "1", "vllm", "failed", "-", "3", "2m", "5s"]
     assert lines[1].endswith("failed 3 times in 10 minutes; last: boom")
     # A reason is shown only for failed deployments.
-    assert lines[2].split() == ["other", "1", "vllm", "restarting", "1", "2m", "5s", "-"]
+    assert lines[2].split() == ["other", "1", "vllm", "restarting", "-", "1", "2m", "5s", "-"]
 
 
 def test_rule_43_no_deployments_prints_only_the_header(cp):
@@ -248,6 +249,7 @@ def test_rule_43_no_deployments_prints_only_the_header(cp):
         "VERSION",
         "ENGINE",
         "STATE",
+        "TRAFFIC",
         "RESTARTS",
         "SINCE",
         "REASON",

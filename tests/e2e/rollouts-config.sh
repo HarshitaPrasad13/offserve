@@ -3,6 +3,8 @@
 # Step 1 (draining) rule 17: the docs record the fixed limit, the new one, and the 503 change.
 # Step 2 (evals) rules 29 to 31: the golden datasets folder is mounted read-only, no new
 # images, the eval scores are recorded, and the new limits are written down.
+# Step 3 (traffic split) rules 19 and 20: still no new images, and the known limits say the
+# split is random per chat.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -64,9 +66,9 @@ print(" ".join(sorted(s["image"] for s in services.values() if "image" in s and 
 ' "$CONFIG")"
 EXPECTED_IMAGES="grafana/grafana:13.4.0 postgres:17.11-bookworm prom/prometheus:v3.17.0"
 if [[ "$IMAGES" == "$EXPECTED_IMAGES" ]]; then
-  pass "eval rule 29: no new images"
+  pass "eval rule 29, split rule 19: no new images"
 else
-  fail "eval rule 29: no new images (got: $IMAGES)"
+  fail "eval rule 29, split rule 19: no new images (got: $IMAGES)"
 fi
 
 INVENTORY=docs/inventory.md
@@ -89,5 +91,11 @@ for pattern in "restart.*eval run|eval run.*restart" "one case at a time|one at 
     fail "eval rule 31: known limits mention: $pattern"
   fi
 done
+
+if grep -iqE '^- \*\*.*split.*random' "$LIMITS"; then
+  pass "split rule 20: known limits say the traffic split is random per chat"
+else
+  fail "split rule 20: known limits say the traffic split is random per chat"
+fi
 
 exit "$FAILED"

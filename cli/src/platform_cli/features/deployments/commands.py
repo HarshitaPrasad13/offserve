@@ -155,13 +155,14 @@ def status(
 def _print_all() -> None:
     items = call("GET", "/admin/deployments")["data"]
     print_table(
-        ("MODEL", "VERSION", "ENGINE", "STATE", "RESTARTS", "SINCE", "REASON"),
+        ("MODEL", "VERSION", "ENGINE", "STATE", "TRAFFIC", "RESTARTS", "SINCE", "REASON"),
         [
             (
                 item["name"],
                 item["version"],
                 item["engine"],
                 item["state"],
+                _traffic(item),
                 str(item["restarts"]),
                 since(item["state_changed_at"]),
                 (item["reason"] or "-") if item["state"] == "failed" else "-",
@@ -169,6 +170,12 @@ def _print_all() -> None:
             for item in items
         ],
     )
+
+
+def _traffic(item: dict[str, Any]) -> str:
+    """Its percent of the model's chats when a traffic split names it, otherwise '-'."""
+    percent = item.get("traffic_percent")
+    return "-" if percent is None else f"{percent}%"
 
 
 def _share(deployment: dict[str, Any]) -> str:

@@ -31,9 +31,11 @@ class DeploymentItem(BaseModel):
     state_changed_at: datetime
     next_attempt_at: datetime | None
     reason: str | None
+    # Its percent of the model name's chats when a traffic split names it (split rule 14).
+    traffic_percent: int | None = None
 
     @classmethod
-    def of(cls, deployment: Deployment) -> "DeploymentItem":
+    def of(cls, deployment: Deployment, traffic_percent: int | None = None) -> "DeploymentItem":
         return cls(
             name=deployment.version.name,
             version=deployment.version.version,
@@ -46,6 +48,7 @@ class DeploymentItem(BaseModel):
             state_changed_at=deployment.state_changed_at,
             next_attempt_at=deployment.next_attempt_at,
             reason=deployment.reason,
+            traffic_percent=traffic_percent,
         )
 
 
@@ -88,6 +91,8 @@ class RouteItem(BaseModel):
     model: str
     state: str
     ready: list[ReadyCopyItem]
+    # Version -> percent of the chats, or None: the least busy ready copy of any version.
+    split: dict[str, int] | None
 
     @classmethod
     def of(cls, route: ModelRoute) -> "RouteItem":
@@ -95,6 +100,7 @@ class RouteItem(BaseModel):
             model=route.model,
             state=route.state,
             ready=[ReadyCopyItem(version=c.version, url=c.base_url) for c in route.ready],
+            split=route.split,
         )
 
 
