@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks the monitoring setup in the Compose file and config files, without starting anything.
-# Phase 3 step 2 rules 1-3, 9-13 and 15; step 3 rules 1-13 and 15 (not 5's live part, not 14).
+# Phase 3 step 2 rules 1-3, 9-13 and 15; step 3 rules 1-13 and 15 (not 5's live part, not 14);
+# step 6 rules 10 and 12.
 # Needs Docker and the prom/prometheus image. Never prints a password.
 set -euo pipefail
 
@@ -226,6 +227,26 @@ if grep -q "\`$GRAFANA_IMAGE\`" docs/inventory.md; then
   pass "step 3 rule 15: docs/inventory.md lists $GRAFANA_IMAGE"
 else
   fail "step 3 rule 15: docs/inventory.md lists $GRAFANA_IMAGE"
+fi
+
+# ---- Step 6: control plane metrics ----
+# Rule 10: a second scrape job, the control plane on the Docker network, every 15 s (the global
+# interval; no job sets its own).
+check "step 6 rule 10: Prometheus scrapes the gateway and the control plane" \
+  'gateway:gateway:8000 controlplane:controlplane:8080' \
+  "$(awk '/job_name:/ {job = $NF} /targets:/ {gsub(/[\[\]",]/, "", $NF); printf "%s%s:%s", sep, job, $NF; sep = " "}' deploy/compose/prometheus/prometheus.yml)"
+check "step 6 rule 10: every job uses the 15 s interval" "0" \
+  "$(grep -c 'scrape_interval' deploy/compose/prometheus/prometheus.yml | awk '{print $1 - 1}')"
+# Rule 12: still the same six images; the new package goes into the existing control plane image.
+check "step 6 rule 12: no new images" \
+  "grafana/grafana:13.4.0 offserve-controlplane offserve-gateway offserve-migrate postgres:17.11-bookworm prom/prometheus:v3.17.0" \
+  "$(POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+    GRAFANA_ADMIN_PASSWORD=x docker compose -p offserve -f deploy/compose/compose.yaml \
+    --env-file /dev/null config --images | sort | paste -sd' ')"
+if grep -q '"prometheus-client' controlplane/pyproject.toml; then
+  pass "step 6 rule 12: the control plane depends on prometheus-client"
+else
+  fail "step 6 rule 12: the control plane depends on prometheus-client"
 fi
 
 if ((FAILED)); then

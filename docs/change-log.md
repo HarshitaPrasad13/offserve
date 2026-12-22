@@ -6,6 +6,90 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Control plane numbers: deployment states, restarts and the deployment loop (Phase 3, step 6)
+
+**Date and time:** 2026-12-22 18:54 IST
+
+### What the user wanted
+The control plane (the program that starts, watches and restarts model containers) had no
+numbers Prometheus could read. The user wanted to see how many deployments are in each state
+(for example `ready` or `failed`) and how often models crash and are restarted, so that the
+step 7 dashboard and its "deployment not ready" alert have data. They also wanted the original
+build plan for this step in full, not a reduced version: a count of errors in the deployment
+loop (the background job that runs every 5 seconds and makes the containers match what was
+asked for) and how long each round of that loop takes. As before, labels were to stay small
+(model, plus the deployment state here), with no secrets, no new images, and the stack still
+starting offline.
+
+### Agreed rules
+1. The control plane answers `GET /metrics` in Prometheus text format, with no admin token needed, the same as the gateway. (you; standard: Prometheus exposition format)
+2. A new gauge, `controlplane_deployments{model, state}`, shows how many deployments of each model are in each of the 7 states: pending, loading, ready, restarting, failed, stopping and stopped. (you)
+3. It is read from the database each time Prometheus asks, so it always matches `platform status` at that moment. (suggestion: the numbers stay correct even if the deployment loop is stuck)
+4. Every model with at least one deployment shows all 7 states, with 0 for the states it is not in. A model with no deployments shows nothing. (suggestion: lets the step 7 alert and graphs work without gaps; standard: kube-state-metrics, Kubernetes' own exporter, does the same)
+5. A new counter, `controlplane_restarts_total{model}`, goes up by 1 for each crash the deployment loop counts: a container exited, failed to start, or was not ready within 10 minutes. These are the same events that raise RESTARTS in `platform status`. A container removed from outside (for example by `./dev.sh down`) is not counted. (you; same meaning as the existing RESTARTS column)
+6. Unlike RESTARTS, the counter does not go back to 0 on a new deploy. It starts again at 0 only when the control plane restarts. (standard: Prometheus counters only go up)
+7. Each model with a deployment shows its restart counter at 0 from the first scrape, before any crash. (suggestion: otherwise Prometheus's `increase()` misses the first crash)
+8. The only labels are `model` (the registered model name, with all its versions added together) and `state`. There are no teams, versions, deployment IDs, failure reasons, logs, paths or tokens. (you; adding versions together is a suggestion, because labels are limited to model)
+9. If the database cannot be read, `/metrics` answers 503, so Prometheus shows the control plane as down instead of showing zeros. (suggestion: zeros would look like "no deployments"; the user chose 503)
+10. Prometheus scrapes it as job `controlplane` at `http://controlplane:8080/metrics` every 15 s, and `up{job="controlplane"}` is 1. The step 2 rule "only the gateway is scraped" becomes "the gateway and the control plane", and its live check changes to match. (you)
+11. Queries like `sum by (state) (controlplane_deployments)` and `sum by (model) (increase(controlplane_restarts_total[1h]))` work in Prometheus. (standard)
+12. The control plane gets the `prometheus-client` package, which the gateway already uses. No new image is needed, but one `./dev.sh up` with internet is needed to rebuild; after that, `./dev.sh up --no-build` works offline. (you: no new images)
+13. `docs/known-limits.md` gets a line: the control plane's `/metrics` is open without the token on `127.0.0.1:8080`, holds only model names and counts, and is to be restricted in Phase 5. (suggestion: same as the gateway's entry)
+14. A new counter with no labels, `controlplane_reconcile_errors_total`, goes up by 1 for each deployment whose step fails with an unexpected error in a pass (the `reconcile failed` log line), and by 1 for each pass that fails as a whole (the `reconcile pass failed` log line). A model crash is not a loop error (it is a restart, rule 5). (you: name and no labels, from build plan step 3.2; suggestion: an error is exactly what the loop already logs as one)
+15. A new histogram with no labels, `controlplane_reconcile_duration_seconds`, times each pass of the deployment loop, failed passes included. A pass skipped because another control plane holds the loop's lock is not timed. (you: name and no labels, from build plan step 3.2; suggestion: what is timed)
+16. Its buckets are 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 and 30 s, plus +Inf. (suggestion: a pass checks each container in milliseconds; starting one or saving its logs can take seconds)
+17. Both loop numbers show from the first scrape (errors 0, no passes timed yet), and start again at 0 when the control plane restarts. (standard: how `prometheus-client` shows metrics without labels)
+
+Rules 14 to 17 were written after the user asked for the build plan's loop metrics. The user
+asked for them in the same message that approved rules 1 to 13, without seeing their wording
+first.
+
+### What changed
+The control plane now has a `/metrics` page, and Prometheus reads it every 15 seconds as a
+second target, next to the gateway. It shows:
+
+- **`controlplane_deployments`**: how many deployments of each model are in each state. Every
+  model that has a deployment shows all 7 states, most of them 0. The numbers are read from the
+  database each time, so they match `platform status`.
+- **`controlplane_restarts_total`**: how many times each model crashed and was restarted (it
+  stopped, did not start, or did not get ready within 10 minutes). Unlike RESTARTS in
+  `platform status`, it does not go back to 0 when you deploy again.
+- **`controlplane_reconcile_errors_total`**: how many times the deployment loop itself hit an
+  error, for example because Docker did not answer. A crashing model does not count here.
+- **`controlplane_reconcile_duration_seconds`**: how long each round of the deployment loop
+  took.
+
+If the control plane cannot read its database, the page answers 503 and Prometheus shows the
+control plane as down. The page needs no token, like the gateway's; it is only reachable from
+this machine, and holds no secrets.
+
+Examples to type at `http://127.0.0.1:9090`:
+
+```
+sum by (state) (controlplane_deployments)                 deployments in each state
+controlplane_deployments{state="ready"}                   ready deployments per model
+sum by (model) (increase(controlplane_restarts_total[1h]))  restarts per model in the last hour
+rate(controlplane_reconcile_errors_total[5m])             loop errors per second
+histogram_quantile(0.95, rate(controlplane_reconcile_duration_seconds_bucket[5m]))
+                                                          95th percentile loop round time
+```
+
+### Files changed
+- `controlplane/src/controlplane/features/metrics/service.py`: new. The four numbers, and the database query that counts deployments per model and state.
+- `controlplane/src/controlplane/features/metrics/router.py`: new. The `/metrics` page, which answers 503 when the database cannot be read.
+- `controlplane/src/controlplane/features/metrics/__init__.py`: new, empty; marks the folder as a Python package.
+- `controlplane/src/controlplane/features/deployments/reconciler.py`: the deployment loop counts restarts and its own errors, and times each round.
+- `controlplane/src/controlplane/main.py`: creates the metrics and adds the `/metrics` page.
+- `controlplane/pyproject.toml`, `controlplane/uv.lock`: add the `prometheus-client` package (0.27.0, the same version as the gateway).
+- `controlplane/tests/features/metrics/test_metrics.py`: new. Tests for rules 1 to 9 and 14 to 17, each named after its rule.
+- `controlplane/tests/fakes/runtime.py`: the stand-in for Docker can now act as if Docker were not answering.
+- `deploy/compose/prometheus/prometheus.yml`: adds the `controlplane` scrape job.
+- `tests/e2e/monitoring-config.sh`: checks rules 10 and 12 without starting anything.
+- `tests/e2e/monitoring.sh`: checks rules 1, 2, 4, 10, 11 and 14 to 17 on the running stack; the step 2 target check now expects both targets.
+- `docs/known-limits.md`: the control plane's open `/metrics` page, no numbers while its database is down, and numbers that start again at 0 on restart.
+
+---
+
 ## Time to first token, writing speed and token counts (Phase 3, step 5)
 
 **Date and time:** 2026-12-22 18:34 IST

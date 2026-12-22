@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks the running monitoring stack. Needs ./dev.sh up.
-# Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12; step 4 rule 12; step 5 rule 12.
+# Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12; step 4 rule 12; step 5 rule 12;
+# step 6 rules 1, 2, 4, 10, 11 and 14-17 (step 6 rule 10 replaces step 2 rules 4 and 8).
 # Step 5 needs one streamed chat since the gateway started: run tests/e2e/smoke.sh first.
 # It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
 # It reads the Grafana password from .env but never prints it. It makes one failed Grafana login
@@ -12,6 +13,7 @@ cd "$(dirname "$0")/../.."
 
 GATEWAY="${OFFSERVE_GATEWAY_URL:-http://localhost:8000}"
 PROM="http://127.0.0.1:9090"
+CONTROLPLANE="http://127.0.0.1:$(grep '^CONTROLPLANE_PORT=' .env 2>/dev/null | cut -d= -f2- | grep . || echo 8080)"
 GRAFANA="http://127.0.0.1:3000"
 FAILED=0
 
@@ -74,13 +76,13 @@ check "step 2 rule 2: port 9090 is published on 127.0.0.1 only" "127.0.0.1:9090"
 check "step 2 rule 12: the container is healthy" "healthy" \
   "$(docker inspect -f '{{.State.Health.Status}}' "$(container prometheus)")"
 
-# Rules 4 and 8: exactly one target, the gateway, every 15 s.
+# Step 2 rules 4 and 8, as changed by step 6 rule 10: the gateway and the control plane, every 15 s.
 targets="$(curl -fs --max-time 5 "$PROM/api/v1/targets?state=active" | python3 -c '
 import json, sys
 targets = json.load(sys.stdin)["data"]["activeTargets"]
-print(";".join(" ".join((t["labels"]["job"], t["scrapeUrl"], t["scrapeInterval"])) for t in targets))')"
-check "step 2 rules 4 and 8: only the gateway is scraped, at /metrics every 15 s" \
-  "gateway http://gateway:8000/metrics 15s" "$targets"
+print(";".join(sorted(" ".join((t["labels"]["job"], t["scrapeUrl"], t["scrapeInterval"])) for t in targets)))')"
+check "step 6 rule 10: the gateway and the control plane are scraped, at /metrics every 15 s" \
+  "controlplane http://controlplane:8080/metrics 15s;gateway http://gateway:8000/metrics 15s" "$targets"
 
 # Rule 5: the target is UP.
 wait_for "step 2 rule 5: up{job=\"gateway\"} is 1" 35 1 query 'up{job="gateway"}'
@@ -117,6 +119,26 @@ if curl -fs --max-time 3 "$GATEWAY/metrics" | grep -q '^gateway_tokens_per_secon
 else
   echo "SKIP  step 5 rules 12 and 13: no finished streamed chat yet; run tests/e2e/smoke.sh first"
 fi
+
+# ---- Step 6: control plane metrics ----
+check "step 6 rule 1: the control plane's /metrics answers without the admin token" "200" \
+  "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$CONTROLPLANE/metrics" || true)"
+wait_for "step 6 rule 10: up{job=\"controlplane\"} is 1" 35 1 query 'up{job="controlplane"}'
+if [[ "$(query 'count(controlplane_deployments)')" == "none" ]]; then
+  echo "SKIP  step 6 rules 2, 4 and 11: no deployments; deploy a model first"
+else
+  check "step 6 rules 2 and 4: each model shows all 7 states" "7" \
+    "$(query 'max(count by (model) (controlplane_deployments))')"
+  check "step 6 rule 11: deployments per state can be queried" "7" \
+    "$(query 'count(sum by (state) (controlplane_deployments))')"
+  # increase() needs two scrapes of a series, so this can take one more scrape interval.
+  wait_for "step 6 rule 11: restarts per model can be queried" 40 1 \
+    query 'clamp_max(count(sum by (model) (increase(controlplane_restarts_total[1h]))), 1)'
+fi
+check "step 6 rules 14 and 17: the loop error counter is collected" "1" \
+  "$(query 'count(controlplane_reconcile_errors_total)')"
+check "step 6 rules 15 and 16: the loop duration histogram has 12 buckets" "12" \
+  "$(query 'count(controlplane_reconcile_duration_seconds_bucket)')"
 
 # ---- Step 3: Grafana ----
 if [[ -z "$(container grafana)" ]]; then

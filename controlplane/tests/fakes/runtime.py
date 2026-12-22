@@ -22,6 +22,8 @@ class FakeDriver:
     starts: list[ContainerSpec] = field(default_factory=list)
     next_start_error: str | None = None
     log_text: str = ""
+    # Like Docker not answering: inspecting and listing containers raise.
+    docker_down: bool = False
 
     async def start(self, deployment_id: str, spec: ContainerSpec) -> None:
         if self.next_start_error is not None:
@@ -35,6 +37,8 @@ class FakeDriver:
         self.containers.pop(deployment_id, None)
 
     async def inspect(self, deployment_id: str) -> ContainerStatus | None:
+        if self.docker_down:
+            raise RuntimeError("docker is not reachable")
         container = self.containers.get(deployment_id)
         if container is None:
             return None
@@ -47,6 +51,8 @@ class FakeDriver:
         return "\n".join(container.logs.splitlines()[-tail:])
 
     async def managed_deployment_ids(self) -> set[str]:
+        if self.docker_down:
+            raise RuntimeError("docker is not reachable")
         return set(self.containers)
 
     # Test controls, by container name (what `docker ps` shows).

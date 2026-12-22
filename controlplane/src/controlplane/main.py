@@ -15,6 +15,8 @@ from controlplane.features.deployments.router import internal_router
 from controlplane.features.deployments.router import router as deployments_router
 from controlplane.features.deployments.service import DeployLimits
 from controlplane.features.keys.router import router as keys_router
+from controlplane.features.metrics.router import router as metrics_router
+from controlplane.features.metrics.service import Metrics
 from controlplane.features.registry.router import router as registry_router
 from controlplane.features.teams.router import router as teams_router
 from controlplane.runtime.driver import RuntimeDriver
@@ -38,6 +40,7 @@ def create_app(
     if driver is None:
         driver = _docker_driver(settings)
     probe_client = httpx.AsyncClient()
+    metrics = Metrics()
     reconciler = Reconciler(
         engine=engine,
         sessionmaker=sessionmaker,
@@ -46,6 +49,7 @@ def create_app(
         probe=probe or http_health_probe(probe_client),
         host_models_dir=settings.host_models_dir,
         clock=clock,
+        metrics=metrics,
     )
 
     @asynccontextmanager
@@ -72,6 +76,7 @@ def create_app(
     app.state.driver = driver
     app.state.reconciler = reconciler
     app.state.clock = clock
+    app.state.metrics = metrics
     app.state.deploy_limits = DeployLimits.from_gb(
         gpu_memory_gb=settings.gpu_memory_gb,
         cpu_memory_gb=settings.cpu_memory_gb,
@@ -91,6 +96,7 @@ def create_app(
     for router in (teams_router, keys_router, registry_router, deployments_router):
         app.include_router(router, prefix="/admin", dependencies=admin)
     app.include_router(internal_router)
+    app.include_router(metrics_router)
     return app
 
 

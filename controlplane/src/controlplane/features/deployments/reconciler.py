@@ -9,6 +9,7 @@ A PostgreSQL advisory lock makes sure only one loop works at a time.
 import asyncio
 import contextlib
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from controlplane.core.engines import Engine
 from controlplane.features.deployments.models import Deployment
 from controlplane.features.deployments.states import Desired, State, move
+from controlplane.features.metrics.service import Metrics
 from controlplane.runtime.driver import ContainerStatus, RuntimeDriver, StartFailed
 from controlplane.runtime.engines import EngineAdapter, ServerPlan
 from controlplane.runtime.health import HealthProbe
@@ -54,6 +56,7 @@ class Reconciler:
         probe: HealthProbe,
         host_models_dir: str,
         clock: Clock = utc_now,
+        metrics: Metrics | None = None,
     ) -> None:
         self._engine = engine
         self._sessionmaker = sessionmaker
@@ -62,6 +65,7 @@ class Reconciler:
         self._probe = probe
         self._host_models_dir = host_models_dir
         self._clock = clock
+        self._metrics = metrics or Metrics()
 
     async def run_forever(self, interval_seconds: float) -> None:
         while True:
@@ -72,7 +76,21 @@ class Reconciler:
             await asyncio.sleep(interval_seconds)
 
     async def tick(self) -> bool:
-        """One pass over every deployment. Returns False if another loop holds the lock."""
+        """One pass over every deployment. Returns False if another loop holds the lock.
+
+        Every pass is timed, failed ones too; a failed pass counts as one loop error."""
+        started = time.monotonic()
+        try:
+            ran = await self._locked_pass()
+        except Exception:
+            self._metrics.reconcile_errors.inc()
+            self._metrics.reconcile_duration.observe(time.monotonic() - started)
+            raise
+        if ran:
+            self._metrics.reconcile_duration.observe(time.monotonic() - started)
+        return ran
+
+    async def _locked_pass(self) -> bool:
         async with self._engine.connect() as lock_conn:
             got_lock = await lock_conn.scalar(
                 text("SELECT pg_try_advisory_lock(:id)"), {"id": RECONCILER_LOCK_ID}
@@ -96,6 +114,7 @@ class Reconciler:
             try:
                 await self._reconcile_one(deployment_id)
             except Exception:
+                self._metrics.reconcile_errors.inc()
                 log.exception("reconcile failed", extra={"deployment_id": str(deployment_id)})
         await self._remove_orphans({str(i) for i in ids})
 
@@ -178,6 +197,7 @@ class Reconciler:
         recent = [t for t in deployment.failure_times if now - t < FAILURE_WINDOW]
         deployment.failure_times = [*recent, now]
         deployment.restart_count += 1
+        self._metrics.restarts.labels(deployment.version.name).inc()
         deployment.consecutive_failures += 1
         deployment.base_url = None
 
