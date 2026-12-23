@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # End-to-end smoke test for the whole stack. Needs `./dev.sh up`, .env, a saved login of an
-# admin (`platform login`; the test creates teams), and the Qwen3-0.6B files in MODELS_DIR/qwen3-0.6b (it registers and deploys them if needed).
+# admin (`platform login`; the test creates teams), and a model that is already ready. It never
+# deploys or registers anything.
+#   tests/e2e/smoke.sh                        # the first ready model in `platform status`
+#   MODEL=qwen3-0.6b-gguf tests/e2e/smoke.sh  # a ready version of this model
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
 GATEWAY="${OFFSERVE_GATEWAY_URL:-http://localhost:8000}"
-MODEL="qwen3-0.6b"
+MODEL="${MODEL:-}"
 FAILED=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -79,20 +82,23 @@ if ! platform users list >/dev/null 2>"$TMP/login.err"; then
   exit 1
 fi
 
+# The model to chat with: the first ready one, or a ready version of MODEL. Columns of
+# `platform status`: MODEL VERSION ENGINE STATE ...
+ready="$(platform status | awk -v want="$MODEL" \
+  'NR > 1 && $4 == "ready" && (want == "" || $1 == want) { print $1 ":" $2; exit }')"
+if [[ -z "$ready" && -z "$MODEL" ]]; then
+  echo "no ready model; deploy one or set MODEL=NAME" >&2
+  exit 1
+elif [[ -z "$ready" ]]; then
+  echo "$MODEL has no ready version; run platform deploy NAME:VERSION --wait first" >&2
+  exit 1
+fi
+MODEL="${ready%:*}"
+echo "using model $ready"
+
 suffix="$(openssl rand -hex 4)"
 
 check "gateway /healthz" 200 "$(status GET /healthz)"
-
-# The model must be registered and ready. Both steps do nothing if that is already true.
-if ! platform model show "$MODEL:1" >/dev/null 2>&1; then
-  platform model add "$MODEL" --name "$MODEL" --version 1 --license apache-2.0 >/dev/null
-fi
-if platform deploy "$MODEL:1" --wait --timeout 10m >/dev/null; then
-  pass "deploy $MODEL:1 --wait"
-else
-  fail "deploy $MODEL:1 --wait"
-  exit 1
-fi
 
 read -r KEY KEY_ID < <(create_key "smoke-$suffix") || {
   fail "create key with the CLI"

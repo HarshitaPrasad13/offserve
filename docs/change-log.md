@@ -6,6 +6,51 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Smoke test uses a model that is already ready
+
+**Date and time:** 2026-12-23 11:33 IST
+
+### What the user wanted
+The end-to-end smoke test (`tests/e2e/smoke.sh`) only worked with one fixed model,
+`qwen3-0.6b`, which needs a GPU. It tried to register and deploy that model itself, so it
+could not run on this CPU-only laptop. The user wanted it to work with any ready model, such as
+`qwen3-0.6b-gguf`, and never to change what is deployed.
+
+### Agreed rules
+1. `MODEL=NAME tests/e2e/smoke.sh` tests that model; without `MODEL`, it uses the first `ready` model in `platform status`. (you)
+2. With no ready model, it stops with exit 1 and `no ready model; deploy one or set MODEL=NAME`. (suggestion)
+3. A `MODEL` with no ready version stops with exit 1 and `MODEL has no ready version; run platform deploy NAME:VERSION --wait first`. The built-in registration and deploy of `qwen3-0.6b` is removed: `smoke.sh` never deploys anything and only uses a ready model. (suggestion: the script cannot know another model's file path; you: never deploy)
+4. It prints `using model NAME:VERSION` first. (suggestion)
+5. Every check stays as it is, and every chat sends `enable_thinking: false`, so it passes with `qwen3-0.6b-gguf` on this CPU laptop. (you)
+6. A new offline check runs `smoke.sh` with stand-ins for the CLI and `curl` to prove rules 1 to 4; then `smoke.sh` runs once in full on the live stack. (you)
+
+### What changed
+The smoke test now works with whichever model is already running, and never deploys or
+registers one. Before, it always used `qwen3-0.6b` and tried to start it (which fails without a
+GPU). Now:
+
+```
+$ tests/e2e/smoke.sh
+using model qwen3-0.6b-gguf:1
+PASS  gateway /healthz
+...
+Smoke test passed
+
+$ MODEL=qwen3-0.6b tests/e2e/smoke.sh
+qwen3-0.6b has no ready version; run platform deploy NAME:VERSION --wait first
+```
+
+A new offline check (run in CI too) proves how the model is chosen, using stand-in programs
+instead of the real CLI and network. Live run on this laptop, as a temporary admin: all 9
+checks passed with `qwen3-0.6b-gguf:1` in 15 seconds.
+
+### Files changed
+- `tests/e2e/smoke.sh`: picks a ready model (or a ready version of `MODEL`), names it, and no longer registers or deploys `qwen3-0.6b`.
+- `tests/e2e/smoke-config.sh`: new. Checks rules 1 to 5 with stand-ins, so nothing is deployed or sent.
+- `.github/workflows/ci.yaml`: runs the new check.
+
+---
+
 ## Monitoring check expects 8 deployment states
 
 **Date and time:** 2026-12-23 11:25 IST
