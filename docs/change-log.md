@@ -74,6 +74,14 @@ A trial build on this laptop (with `--allow-dirty`, before this change was commi
 51 s and gave a 2.8 GB bundle whose 342 files all matched `MANIFEST`; its `bin/platform` ran on
 Python 3.12 with nothing installed.
 
+The live check, after the commit: `./dev.sh up` rebuilt and labelled our three images with the
+commit (25 s), then `./dev.sh bundle --version 1.0.0-rc.1`, without `--allow-dirty`, built
+`~/offserve-bundles/offserve-1.0.0-rc.1.tar` in 6 min 10 s: 2,810,030,080 bytes (2.8 GB), SHA-256
+`69dcfb040268d196b5b8df920c8073a0f390a781613721d3409b4ccc2b308e82`, Trivy database of 2026-12-23.
+Unpacked, `sha256sum -c MANIFEST` said OK for all 345 files; `bundle.json` says `"dirty": false`,
+our three images were built from that commit, and the only secret exception used is the Postgres
+placeholder key.
+
 ### Files changed
 - `bundle/build.py`: the new bundle builder (checks, packing, forbidden-content check, secret scan, manifest).
 - `bundle/inventory.toml`: the list of everything the bundle carries, with digests, sizes and SHA-256 hashes, and the one allowed secret.
