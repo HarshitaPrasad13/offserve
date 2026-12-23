@@ -12,18 +12,30 @@ WAIT_SECONDS=180
 MODEL_LABEL="offserve.managed=true"
 # Set by `up --no-build`: use only images already on this machine, never contact a registry.
 NO_BUILD=0
+# The secrets, one file each in secrets/ (Phase 5 step 5), in the order `rotate all` changes
+# them: database passwords first, Grafana last. Before step 5 each was a line in .env, named
+# in capitals (postgres_password was POSTGRES_PASSWORD).
+SECRETS=(postgres_password gateway_db_password controlplane_db_password admin_token
+  routes_token metrics_token grafana_admin_password)
+# The database user whose password each database secret is.
+declare -A DB_ROLE=([postgres_password]=offserve [gateway_db_password]=offserve_gateway
+  [controlplane_db_password]=offserve_controlplane)
 
 usage() {
   cat <<EOF
 Usage: ./dev.sh <command>
 
-  init            create .env with random secrets (never overwrites)
+  init            create .env (settings) and secrets/ (random secrets); never overwrites
   up              build and start the stack, wait until it is ready
   up --no-build   start from images already on this machine (no build, no internet)
   down            stop the stack and its model containers (data volume is kept)
   logs [service]  follow logs (all services, or one)
   reset-admin NAME [--password-stdin]
                   set a new password for an admin who forgot theirs
+  rotate NAME     give one secret a new random value and restart what uses it
+  rotate all      the same for all seven, one after the other
+
+Secrets (files in secrets/): ${SECRETS[*]}
 EOF
 }
 
@@ -44,9 +56,26 @@ docker_socket_group() {
 
 require_env() {
   if [[ ! -f .env ]]; then
-    echo "No .env found. Run ./dev.sh init first (or copy .env.example to .env)." >&2
+    echo "No .env found. Run ./dev.sh init first." >&2
     exit 1
   fi
+}
+
+# ---- secrets (Phase 5 step 5) ----
+# Never printed, never on a command line: values only pass through shell variables and
+# printf (built into bash), and reach containers as files or on stdin.
+
+random_secret() { openssl rand -hex 24; }
+
+# write_secret FILE VALUE: secrets/FILE, mode 600, no newline. Written to a new file first,
+# then moved into place, so a stop half way never leaves half a secret.
+write_secret() {
+  (
+    umask 077
+    mkdir -p secrets
+    printf '%s' "$2" >"secrets/.$1.tmp"
+    mv -f "secrets/.$1.tmp" "secrets/$1"
+  )
 }
 
 cmd_init() {
@@ -54,36 +83,192 @@ cmd_init() {
     echo ".env already exists; not overwriting it." >&2
     exit 1
   fi
+  if [[ -e secrets ]]; then
+    echo "secrets/ already exists; not overwriting it." >&2
+    exit 1
+  fi
   umask 077
+  mkdir secrets
+  local name
+  for name in "${SECRETS[@]}"; do
+    write_secret "$name" "$(random_secret)"
+  done
   cat >.env <<EOF
-POSTGRES_PASSWORD=$(openssl rand -hex 24)
-GATEWAY_DB_PASSWORD=$(openssl rand -hex 24)
-CONTROLPLANE_DB_PASSWORD=$(openssl rand -hex 24)
-ADMIN_TOKEN=$(openssl rand -hex 24)
-ROUTES_TOKEN=$(openssl rand -hex 24)
-METRICS_TOKEN=$(openssl rand -hex 24)
-GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)
+# Settings only. The secrets are files in secrets/ (never commit either).
 MODELS_DIR=$HOME/models
 EOF
   echo "Created .env (MODELS_DIR=$HOME/models; edit it if your model folder is elsewhere)."
+  echo "Created secrets/ with ${#SECRETS[@]} random secrets (read one with: cat secrets/NAME)."
 }
 
-# .env files made by older versions lack newer secrets: add a random one for each. They are
-# never printed. GRAFANA_ADMIN_PASSWORD came with Grafana (Phase 3); CONTROLPLANE_DB_PASSWORD
-# with the control plane's own database user (Phase 5 step 2), which the migrate service then
-# creates with it on the existing database. ROUTES_TOKEN and METRICS_TOKEN came with the
-# tokens for the route list and the /metrics pages (Phase 5 step 3).
-ensure_secret() {
-  local name="$1"
-  if grep -q "^$name=" .env; then
-    return
+# env_value NAME: NAME's value in .env (its first line), without surrounding quotes.
+env_value() {
+  local value
+  value="$(grep -m1 "^$1=" .env | cut -d= -f2-)"
+  if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+    value="${BASH_REMATCH[1]}"
   fi
-  # Start on a new line if the file does not end with one.
-  if [[ -s .env && -n "$(tail -c 1 .env)" ]]; then
-    echo >>.env
+  printf '%s' "$value"
+}
+
+# The one-command upgrade (rules 9 and 10): an .env from before step 5 has the secrets in
+# it. Each moves, unchanged, into its file, and its line leaves .env. Safe to stop half way:
+# a file already there with the same value is kept, and the next run finishes the move. A
+# file with a different value stops it before anything changes.
+move_env_secrets() {
+  local name old found=() conflict=0 pattern=""
+  for name in "${SECRETS[@]}"; do
+    old="${name^^}"
+    grep -q "^$old=" .env || continue
+    found+=("$name")
+    pattern+="${pattern:+|}$old"
+    if [[ -e "secrets/$name" && "$(cat "secrets/$name")" != "$(env_value "$old")" ]]; then
+      echo "error: $old in .env differs from secrets/$name; keep one and delete the other" >&2
+      conflict=1
+    fi
+  done
+  ((${#found[@]})) || return 0
+  ((conflict == 0)) || exit 1
+  for name in "${found[@]}"; do
+    [[ -e "secrets/$name" ]] || write_secret "$name" "$(env_value "${name^^}")"
+  done
+  # Read back before any line leaves .env.
+  for name in "${found[@]}"; do
+    if [[ "$(cat "secrets/$name" 2>/dev/null)" != "$(env_value "${name^^}")" ]]; then
+      echo "error: could not write secrets/$name; .env is unchanged" >&2
+      exit 1
+    fi
+  done
+  # An .env from before Phase 5 step 2 has no CONTROLPLANE_DB_PASSWORD: its database user does
+  # not exist yet, and the migrate service creates it with this new random password.
+  if [[ " ${found[*]} " != *" controlplane_db_password "* && ! -e secrets/controlplane_db_password ]]; then
+    write_secret controlplane_db_password "$(random_secret)"
+    echo "Added a random secrets/controlplane_db_password (read it with: cat secrets/controlplane_db_password)."
   fi
-  echo "$name=$(openssl rand -hex 24)" >>.env
-  echo "Added a random $name to .env (read it with: grep $name .env)."
+  (
+    umask 077
+    grep -vE "^($pattern)=" .env >.env.tmp || true
+    mv -f .env.tmp .env
+  )
+  echo "Moved ${#found[@]} secrets from .env to secrets/ (values unchanged)."
+}
+
+# Rule 3: secrets/ and every file in it are for your user alone.
+check_permissions() {
+  local file
+  [[ -d secrets ]] || return 0
+  if (($(stat -c '0%a' secrets) & 077)); then
+    echo "error: secrets/ can be read by other users; run chmod 700 secrets" >&2
+    exit 1
+  fi
+  for file in secrets/* secrets/.[!.]*; do
+    [[ -f "$file" ]] || continue
+    if (($(stat -c '0%a' "$file") & 077)); then
+      echo "error: $file can be read by other users; run chmod 600 $file" >&2
+      exit 1
+    fi
+  done
+}
+
+# Rule 4: a missing token or Grafana password is made up (nothing else knows it yet). A
+# missing database password is not: the database still has the old one. Names given as
+# arguments are skipped (rotate is about to set them).
+ensure_secret_files() {
+  local name missing=0 skip=" $* "
+  for name in "${!DB_ROLE[@]}"; do
+    [[ "$skip" == *" $name "* || -s "secrets/$name" ]] && continue
+    echo "error: secrets/$name is missing; restore it, or set a new one with ./dev.sh rotate $name" >&2
+    missing=1
+  done
+  ((missing == 0)) || exit 1
+  for name in admin_token routes_token metrics_token grafana_admin_password; do
+    [[ "$skip" == *" $name "* || -s "secrets/$name" ]] && continue
+    write_secret "$name" "$(random_secret)"
+    echo "Added a random secrets/$name (read it with: cat secrets/$name)."
+  done
+}
+
+# compose without its progress lines ("Container ... Started"), for the steps of rotate.
+qcompose() { compose --progress quiet "$@"; }
+
+# Copies each service's own secrets into its volume (the one-shot secrets service).
+refresh_copies() {
+  if ! qcompose run --rm --no-deps secrets >/dev/null; then
+    echo "error: could not copy the secrets for the services; check the message above" >&2
+    exit 1
+  fi
+}
+
+# Postgres must run for a database password change (and for the audit record).
+ensure_postgres() {
+  if [[ -z "$(qcompose ps -q --status running postgres)" ]]; then
+    refresh_copies
+    qcompose up -d --no-deps --wait postgres >/dev/null
+  fi
+}
+
+# db_accepts NAME FILE: whether the database accepts the password in FILE for NAME's user
+# (checked from the control plane image, the password on stdin).
+db_accepts() {
+  qcompose run --rm --no-deps -T migrate python -m controlplane.core.db_login "${DB_ROLE[$1]}" \
+    <"$2" >/dev/null 2>&1
+}
+
+# set_db_password NAME FILE: the database user of NAME gets the password in FILE. Postgres is
+# given only a SCRAM hash of it, made in the control plane image from stdin, over its local
+# socket, with statement logging off for this session.
+set_db_password() {
+  local verifier
+  verifier="$(qcompose run --rm --no-deps -T migrate python -m controlplane.core.scram <"$2")" || return 1
+  [[ "$verifier" == SCRAM-SHA-256\$* ]] || return 1
+  printf "SET log_statement = 'none';\nALTER ROLE %s PASSWORD '%s';\n" "${DB_ROLE[$1]}" "$verifier" |
+    qcompose exec -T postgres psql -v ON_ERROR_STOP=1 -q -U offserve -d offserve >/dev/null
+}
+
+# restart_for NAME: restarts what reads NAME, and says what in RESTARTED. Prometheus reads
+# its token file at each scrape, so it needs no restart.
+restart_for() {
+  case "$1" in
+    postgres_password) RESTARTED="nothing to restart" ;;
+    gateway_db_password) qcompose restart gateway >/dev/null && RESTARTED="restarted gateway" ;;
+    controlplane_db_password | admin_token)
+      qcompose restart controlplane >/dev/null && RESTARTED="restarted controlplane"
+      ;;
+    routes_token | metrics_token)
+      qcompose restart gateway controlplane >/dev/null && RESTARTED="restarted gateway and controlplane"
+      ;;
+    # Grafana sets its admin password only when it creates its database: a new container.
+    grafana_admin_password)
+      qcompose up -d --no-deps --force-recreate grafana >/dev/null 2>&1 && RESTARTED="restarted grafana"
+      ;;
+  esac
+}
+
+# Rule 15: a rotation stopped half way left secrets/NAME.new. For a database password, the
+# value the database accepts is kept (the new one, or the one in secrets/NAME). Then the
+# services are brought in line with secrets/NAME, and NAME.new goes last.
+finish_interrupted_rotations() {
+  local name kept
+  for name in "${SECRETS[@]}"; do
+    [[ -e "secrets/$name.new" ]] || continue
+    kept="the services use the value in secrets/$name"
+    if [[ -n "${DB_ROLE[$name]:-}" ]]; then
+      ensure_postgres
+      if db_accepts "$name" "secrets/$name.new"; then
+        write_secret "$name" "$(cat "secrets/$name.new")"
+        kept="kept the new value, which the database accepts"
+      elif db_accepts "$name" "secrets/$name"; then
+        kept="kept the value in secrets/$name, which the database accepts"
+      else
+        echo "error: the database accepts neither secrets/$name nor secrets/$name.new for ${DB_ROLE[$name]}; restore the right one, or set a new one with ./dev.sh rotate $name" >&2
+        exit 1
+      fi
+    fi
+    refresh_copies
+    restart_for "$name"
+    rm -f "secrets/$name.new"
+    echo "Finished an interrupted rotation of $name: $kept"
+  done
 }
 
 # Before an offline start: every image the Compose file uses must already be here. Stops at
@@ -114,16 +299,23 @@ cmd_up() {
     shift
   done
   require_env
-  ensure_secret GRAFANA_ADMIN_PASSWORD
-  ensure_secret CONTROLPLANE_DB_PASSWORD
-  ensure_secret ROUTES_TOKEN
-  ensure_secret METRICS_TOKEN
+  move_env_secrets
+  check_permissions
+  ensure_secret_files
   if ((NO_BUILD)); then
     require_images
-    compose up -d --no-build --pull never
-  else
-    compose up -d --build
   fi
+  if compgen -G "secrets/*.new" >/dev/null; then
+    finish_interrupted_rotations
+  fi
+  # --remove-orphans: the prometheus-token service of Phase 5 step 3 is gone (rule 11).
+  if ((NO_BUILD)); then
+    compose up -d --no-build --pull never --remove-orphans
+  else
+    compose up -d --build --remove-orphans
+  fi
+  # Its volume, which held a copy of the metrics token, is not used any more.
+  docker volume rm offserve_promsecrets >/dev/null 2>&1 || true
 
   local port controlplane_url
   port="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
@@ -166,13 +358,13 @@ offserve is up.
   Control plane:        $controlplane_url
   Prometheus:           $PROMETHEUS_URL (this machine only)
   Grafana:              $GRAFANA_URL (this machine only; user admin,
-                        password: grep GRAFANA_ADMIN_PASSWORD .env)
+                        password: cat secrets/grafana_admin_password)
 
 Use the CLI:
   export PLATFORM_URL="$controlplane_url"; alias platform='uv run --project cli platform'
 
 The first time only, create the first admin (asks for a username and a password):
-  PLATFORM_ADMIN_TOKEN="\$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)" platform admin init
+  platform admin init --admin-token-file secrets/admin_token
 
 Log in (lasts 12 hours):
   platform login
@@ -245,12 +437,64 @@ cmd_reset_admin() {
     python -m controlplane.features.users.reset_admin "$name"
 }
 
+# Rules 12 to 16: a new random value for one secret (or all), with no lockout. The new value
+# goes to secrets/NAME.new first. A database password is changed in the database next (if
+# that fails, NAME.new is deleted and nothing has changed); then the file, the services'
+# copies, the restarts, and last the audit record. NAME.new is deleted only when all is done.
+cmd_rotate() {
+  local names=() name audit_failed=0
+  if (($# != 1)); then
+    usage >&2
+    exit 1
+  fi
+  if [[ "$1" == all ]]; then
+    names=("${SECRETS[@]}")
+  elif [[ " ${SECRETS[*]} " == *" $1 "* ]]; then
+    names=("$1")
+  else
+    echo "error: unknown secret $1 (one of: ${SECRETS[*]}, or all)" >&2
+    exit 1
+  fi
+  require_env
+  move_env_secrets
+  check_permissions
+  ensure_secret_files "${names[@]}"
+  DOCKER_GID="${DOCKER_GID:-$(docker_socket_group)}"
+  export DOCKER_GID
+  finish_interrupted_rotations
+  for name in "${names[@]}"; do
+    write_secret "$name.new" "$(random_secret)"
+    if [[ -n "${DB_ROLE[$name]:-}" ]]; then
+      ensure_postgres
+      if ! set_db_password "$name" "secrets/$name.new"; then
+        rm -f "secrets/$name.new"
+        echo "error: could not change the database password of ${DB_ROLE[$name]}; nothing was changed" >&2
+        exit 1
+      fi
+    fi
+    write_secret "$name" "$(cat "secrets/$name.new")"
+    refresh_copies
+    restart_for "$name"
+    rm -f "secrets/$name.new"
+    echo "Rotated $name; $RESTARTED"
+    # Rule 16: who did it (their login name on this machine), and which secret; never the value.
+    ensure_postgres
+    if ! qcompose run --rm --no-deps -T -e OFFSERVE_ROTATED_BY="$(id -un)" controlplane \
+      python -m controlplane.features.audit.rotation "$name" >/dev/null; then
+      echo "warning: the rotation of $name could not be recorded in the audit log" >&2
+      audit_failed=1
+    fi
+  done
+  ((audit_failed == 0)) || exit 1
+}
+
 case "${1:-}" in
   init) cmd_init ;;
   up) shift; cmd_up "$@" ;;
   down) cmd_down ;;
   logs) shift; cmd_logs "$@" ;;
   reset-admin) shift; cmd_reset_admin "$@" ;;
+  rotate) shift; cmd_rotate "$@" ;;
   -h | --help | help | "") usage ;;
   *)
     usage >&2

@@ -13,13 +13,12 @@
 Needs Docker with GPU support, uv, and the model in `~/models/qwen3-0.6b` (see `docs/dev-setup.md`).
 
 ```bash
-./dev.sh init          # writes .env with random secrets (edit MODELS_DIR if needed)
+./dev.sh init          # writes .env (edit MODELS_DIR if needed) and secrets/ (random secrets)
 ./dev.sh up            # builds, starts and waits until vLLM is loaded (a few minutes)
 
 # Create a team, then a key for it (the key is printed once, on stdout)
 # The first time only: create the first admin. Then log in (lasts 12 hours).
-PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)" \
-  uv run --project cli platform admin init
+uv run --project cli platform admin init --admin-token-file secrets/admin_token
 uv run --project cli platform login
 uv run --project cli platform teams create demo                 # default limit: burst 20, refill 2/s
 uv run --project cli platform keys create --team demo

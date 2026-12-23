@@ -2,6 +2,15 @@
 # --env-file .env). Models are not listed here: the control plane starts them as their own
 # containers when you run `platform deploy`.
 #
+# Secrets (Phase 5 step 5): no secret is in this file, in .env or in any container's
+# environment. They are files in secrets/ (next to dev.sh, mode 600, git-ignored). The one-shot
+# `secrets` service copies each service's own secrets into a volume of its own, owned by that
+# service's user and readable by it alone; the service reads them from /run/secrets.
+#
+# Locked down (Phase 5 step 5): every service runs as a normal user, with a read-only root
+# (only its data volume and small in-memory `tmpfs` folders are writable), drops every Linux
+# capability and cannot gain new privileges.
+#
 # Networks (Phase 5 step 4): model containers run on `models`, and Postgres and migrate on
 # `backend`. Both are internal: nothing on them can reach the internet or this machine. Only
 # the gateway and the control plane join them. The four services with a published port
@@ -9,15 +18,99 @@
 name: offserve
 
 services:
+  secrets:
+    # Runs before the others, at each ./dev.sh up and ./dev.sh rotate: copies each service's own
+    # secrets from secrets/ into that service's volume, owned by its user, mode 400. A missing
+    # or empty file stops it (and so every service) with "missing secrets/NAME; run ./dev.sh
+    # up". Root, but with only the three capabilities it needs to read files owned by you and
+    # hand them over, no network and a read-only root. It uses the Prometheus image (already
+    # here) for its small shell.
+    image: prom/prometheus:v3.17.0
+    user: "0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/bin/sh", "-c"]
+    # Each copy is written to a new file, then moved into place, so a service never reads half
+    # a secret. Names a service should not have (left from an older version) are removed.
+    command:
+      - |
+        set -eu
+        umask 077
+        missing=0
+        for name in postgres_password gateway_db_password controlplane_db_password \
+          admin_token routes_token metrics_token grafana_admin_password; do
+          if [ ! -s "/in/$$name" ]; then
+            echo "missing secrets/$$name; run ./dev.sh up" >&2
+            missing=1
+          fi
+        done
+        [ "$$missing" = 0 ] || exit 1
+        copy() {
+          dir="/out/$$1"
+          owner="$$2"
+          shift 2
+          for old in "$$dir"/* "$$dir"/.[!.]*; do
+            [ -e "$$old" ] || continue
+            case " $$* " in
+              *" $${old##*/} "*) ;;
+              *) rm -f "$$old" ;;
+            esac
+          done
+          for name in "$$@"; do
+            cat "/in/$$name" > "$$dir/.$$name.new"
+            chown "$$owner" "$$dir/.$$name.new"
+            chmod 400 "$$dir/.$$name.new"
+            mv -f "$$dir/.$$name.new" "$$dir/$$name"
+          done
+        }
+        copy postgres 999:999 postgres_password
+        copy migrate 10001:10001 postgres_password gateway_db_password controlplane_db_password
+        copy controlplane 10001:10001 controlplane_db_password admin_token routes_token metrics_token
+        copy gateway 10001:10001 gateway_db_password routes_token metrics_token
+        copy prometheus 65534:65534 metrics_token
+        copy grafana 472:0 grafana_admin_password
+    volumes:
+      - type: bind
+        source: ../../secrets
+        target: /in
+        read_only: true
+        # Never let Docker make an empty secrets/ (owned by root): ./dev.sh creates it.
+        bind:
+          create_host_path: false
+      - secrets-postgres:/out/postgres
+      - secrets-migrate:/out/migrate
+      - secrets-controlplane:/out/controlplane
+      - secrets-gateway:/out/gateway
+      - secrets-prometheus:/out/prometheus
+      - secrets-grafana:/out/grafana
+    restart: "no"
+
   postgres:
     image: postgres:17.11-bookworm
+    # The image's own postgres user, which owns the data folder.
+    user: "999:999"
     environment:
       POSTGRES_USER: offserve
       POSTGRES_DB: offserve
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Used only when the database is first created.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - secrets-postgres:/run/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      # Its socket (used by `./dev.sh rotate`) and lock files.
+      - /var/run/postgresql:uid=999,gid=999,mode=0755
+      - /tmp
     networks: [backend]
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U offserve -d offserve"]
       interval: 5s
@@ -28,30 +121,43 @@ services:
   migrate:
     build: ../../controlplane
     command: ["alembic", "upgrade", "head"]
+    user: "10001:10001"
     networks: [backend]
     environment:
-      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve:${POSTGRES_PASSWORD}@postgres:5432/offserve
-      CONTROLPLANE_GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
-      # Migrations run as the database owner and create the control plane's own limited user
-      # with this password (Phase 5 step 2).
-      CONTROLPLANE_APP_DB_PASSWORD: ${CONTROLPLANE_DB_PASSWORD:?set CONTROLPLANE_DB_PASSWORD in .env (./dev.sh up adds it)}
+      # As the database owner; the password is added from the file.
+      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve@postgres:5432/offserve
+      CONTROLPLANE_DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
+      CONTROLPLANE_GATEWAY_DB_PASSWORD_FILE: /run/secrets/gateway_db_password
+      # Migrations create the control plane's own limited user with this password (Phase 5
+      # step 2).
+      CONTROLPLANE_APP_DB_PASSWORD_FILE: /run/secrets/controlplane_db_password
+    volumes:
+      - secrets-migrate:/run/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     depends_on:
+      secrets:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
     restart: "no"
 
   controlplane:
     build: ../../controlplane
+    user: "10001:10001"
     environment:
       # Its own limited user: it may only add to and read the audit log, and cannot change
       # any table's structure (the migrate service, as the owner, does that).
-      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve_controlplane:${CONTROLPLANE_DB_PASSWORD:?set CONTROLPLANE_DB_PASSWORD in .env (./dev.sh up adds it)}@postgres:5432/offserve
-      CONTROLPLANE_ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
-      # The gateway must send ROUTES_TOKEN to read /internal/routes, and Prometheus
-      # METRICS_TOKEN to read /metrics. The control plane sends METRICS_TOKEN itself when it
-      # reads the gateway's /metrics for rollouts (Phase 5 step 3).
-      CONTROLPLANE_ROUTES_TOKEN: ${ROUTES_TOKEN:?set ROUTES_TOKEN in .env (./dev.sh up adds it)}
-      CONTROLPLANE_METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env (./dev.sh up adds it)}
+      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve_controlplane@postgres:5432/offserve
+      CONTROLPLANE_DATABASE_PASSWORD_FILE: /run/secrets/controlplane_db_password
+      CONTROLPLANE_ADMIN_TOKEN_FILE: /run/secrets/admin_token
+      # The gateway must send the routes token to read /internal/routes, and Prometheus the
+      # metrics token to read /metrics. The control plane sends the metrics token itself when
+      # it reads the gateway's /metrics for rollouts (Phase 5 step 3).
+      CONTROLPLANE_ROUTES_TOKEN_FILE: /run/secrets/routes_token
+      CONTROLPLANE_METRICS_TOKEN_FILE: /run/secrets/metrics_token
       # Model containers are started by the host's Docker, so their mounts need host paths.
       CONTROLPLANE_HOST_MODELS_DIR: ${MODELS_DIR:?set MODELS_DIR in .env}
       # Model containers join only this internal network (the `models` network below).
@@ -68,12 +174,19 @@ services:
       # Full control of Docker, so it can start model containers. Development only:
       # see docs/known-limits.md. k3s replaces this in Phase 6.
       - /var/run/docker.sock:/var/run/docker.sock
+      - secrets-controlplane:/run/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     # The socket belongs to a group, not to our non-root user. ./dev.sh finds its number.
     group_add:
       - "${DOCKER_GID:?run through ./dev.sh, or set DOCKER_GID to the docker socket's group}"
     # default: its published port; backend: the database; models: health checks, evals.
     networks: [default, backend, models]
     depends_on:
+      secrets:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
     ports:
@@ -93,18 +206,28 @@ services:
 
   gateway:
     build: ../../gateway
+    user: "10001:10001"
     environment:
-      GATEWAY_DATABASE_URL: postgresql://offserve_gateway:${GATEWAY_DB_PASSWORD}@postgres:5432/offserve
+      GATEWAY_DATABASE_URL: postgresql://offserve_gateway@postgres:5432/offserve
+      GATEWAY_DATABASE_PASSWORD_FILE: /run/secrets/gateway_db_password
       # Asked every 2 seconds which models are ready and where they run.
       GATEWAY_CONTROLPLANE_URL: http://controlplane:8080
       # Sent with each of those requests (Phase 5 step 3).
-      GATEWAY_ROUTES_TOKEN: ${ROUTES_TOKEN:?set ROUTES_TOKEN in .env (./dev.sh up adds it)}
+      GATEWAY_ROUTES_TOKEN_FILE: /run/secrets/routes_token
       # What Prometheus and the control plane must send to read the gateway's /metrics.
-      GATEWAY_METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env (./dev.sh up adds it)}
+      GATEWAY_METRICS_TOKEN_FILE: /run/secrets/metrics_token
+    volumes:
+      - secrets-gateway:/run/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     # default: its published port; backend: API keys in the database; models: the chats.
     networks: [default, backend, models]
     # Not on the control plane: if it is down, the gateway keeps its last list of models.
     depends_on:
+      secrets:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       migrate:
@@ -123,33 +246,11 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  prometheus-token:
-    # Runs once before Prometheus, at each ./dev.sh up: copies METRICS_TOKEN from .env into the
-    # promsecrets volume, as a file only Prometheus's user (nobody, 65534) can read. So
-    # prometheus.yml names only that file, and no token file is left on this machine
-    # (Phase 5 step 3). It uses the Prometheus image (already here) for its small shell.
-    image: prom/prometheus:v3.17.0
-    user: "0"
-    network_mode: none
-    entrypoint: ["/bin/sh", "-c"]
-    # printf is built into the shell, so the token is never on a command line. Written to a
-    # new file, then moved into place, so Prometheus never reads half a token.
-    command:
-      - >-
-        umask 077 &&
-        printf %s "$$METRICS_TOKEN" > /secrets/metrics_token.new &&
-        chown 65534:65534 /secrets/metrics_token.new &&
-        chmod 400 /secrets/metrics_token.new &&
-        mv -f /secrets/metrics_token.new /secrets/metrics_token
-    environment:
-      METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env (./dev.sh up adds it)}
-    volumes:
-      - promsecrets:/secrets
-    restart: "no"
-
   prometheus:
     # Collects the numbers on each service's /metrics page every 15 s (config in ./prometheus).
     image: prom/prometheus:v3.17.0
+    # The image's own user (nobody), which owns its data volume.
+    user: "65534:65534"
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -161,10 +262,14 @@ services:
       # seen at the next reload; a single-file mount would keep the old copy.
       - ./prometheus:/etc/prometheus:ro
       - promdata:/prometheus
-      # METRICS_TOKEN as a file, read at each scrape (written by prometheus-token).
-      - promsecrets:/run/secrets:ro
+      # The metrics token as a file, read at each scrape (copied by the secrets service).
+      - secrets-prometheus:/run/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     depends_on:
-      prometheus-token:
+      secrets:
         condition: service_completed_successfully
     ports:
       # This machine only: Prometheus has no login.
@@ -183,11 +288,15 @@ services:
     # Dashboards over Prometheus's numbers. Everything comes from files in ./grafana, so it
     # keeps no data volume: anything made by clicking in the UI is lost when it is recreated.
     image: grafana/grafana:13.4.0
+    # The image's own user.
+    user: "472:0"
     environment:
       GF_SECURITY_ADMIN_USER: admin
       # Used when Grafana creates its database, which happens each time the container is
-      # (re)created, so a changed password in .env always takes effect.
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      # (re)created, so a new password in secrets/ takes effect then (./dev.sh rotate does it).
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      # Logs go to `docker logs` only, never to a file (the root is read-only).
+      GF_LOG_MODE: console
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_USERS_ALLOW_SIGN_UP: "false"
       # No calls to the internet: usage reports, update checks, plugin downloads and
@@ -206,6 +315,17 @@ services:
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
       - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - secrets-grafana:/run/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      # Its database (rebuilt from files at each start) and plugins, in memory.
+      - /var/lib/grafana:uid=472,gid=0,mode=0770
+      - /tmp
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
     ports:
       # This machine only.
       - "127.0.0.1:3000:3000"
@@ -235,5 +355,10 @@ networks:
 volumes:
   pgdata:
   promdata:
-  # Holds only Prometheus's copy of METRICS_TOKEN.
-  promsecrets:
+  # Each service's own copy of its secrets (filled by the secrets service).
+  secrets-postgres:
+  secrets-migrate:
+  secrets-controlplane:
+  secrets-gateway:
+  secrets-prometheus:
+  secrets-grafana:

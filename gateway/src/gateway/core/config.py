@@ -1,5 +1,7 @@
 from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+from gateway.core.secret_files import SecretFiles
 
 
 class Settings(BaseSettings):
@@ -22,3 +24,16 @@ class Settings(BaseSettings):
     key_refresh_seconds: float = 5
     connect_timeout: float = 5
     read_timeout: float = 120
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # Secret files (Phase 5 step 5) win over plain environment variables.
+        files = SecretFiles(settings_cls, "GATEWAY_", ("routes_token", "metrics_token"))
+        return init_settings, files, env_settings, dotenv_settings, file_secret_settings

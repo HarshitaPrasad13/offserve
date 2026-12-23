@@ -1,5 +1,6 @@
 """Logging in, and managing the people who may use the platform."""
 
+from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
@@ -37,11 +38,26 @@ def register(app: typer.Typer) -> None:
     app.add_typer(admin_app, name="admin")
 
 
+AdminTokenFile = Annotated[
+    Path | None,
+    typer.Option(
+        "--admin-token-file",
+        metavar="FILE",
+        help="The file with the admin token (secrets/admin_token). "
+        "Without it, PLATFORM_ADMIN_TOKEN is used.",
+    ),
+]
+
+
 @admin_app.command()
-def init(name: OwnName = None, password_stdin: PasswordStdin = False) -> None:
-    """Create the first admin. Works once; needs ADMIN_TOKEN in PLATFORM_ADMIN_TOKEN."""
+def init(
+    name: OwnName = None,
+    password_stdin: PasswordStdin = False,
+    admin_token_file: AdminTokenFile = None,
+) -> None:
+    """Create the first admin. Works once; needs the admin token (--admin-token-file)."""
     try:
-        settings = setup_settings()
+        settings = setup_settings(admin_token_file)
     except CliError as exc:
         fail(str(exc))
     username = read_username(name, password_stdin)

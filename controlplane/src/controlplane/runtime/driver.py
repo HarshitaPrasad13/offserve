@@ -26,6 +26,14 @@ class ContainerSpec:
     mounts: tuple[Mount, ...] = ()
     network_alias: str = ""
     gpu: bool = False
+    # Locked down (Phase 5 step 5, rule 20): run as this "uid:gid" instead of the image's user,
+    # with a read-only root (only `tmpfs` folders writable, in memory), no way to gain
+    # privileges, and these Linux capabilities dropped. The defaults leave the image as it is.
+    user: str | None = None
+    read_only: bool = False
+    tmpfs: tuple[str, ...] = ()
+    no_new_privileges: bool = False
+    cap_drop: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

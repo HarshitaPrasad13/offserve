@@ -9,10 +9,13 @@ A PostgreSQL advisory lock makes sure only one loop works at a time.
 import asyncio
 import contextlib
 import logging
+import os
+import stat
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -44,6 +47,40 @@ DRAIN_MINIMUM_SECONDS = 5.0
 Clock = Callable[[], datetime]
 
 
+def readable_by(path: Path, uid: int, gid: int) -> bool:
+    """Whether a user with only this uid and gid could read the file, or every file and folder
+    under the folder, at `path`: judged from the owner, group and mode bits, not from who this
+    process is. Extra groups and access lists are not looked at."""
+
+    def allowed(info: os.stat_result, need: int) -> bool:
+        if uid == 0:
+            return True
+        if info.st_uid == uid:
+            bits = (info.st_mode >> 6) & 7
+        elif info.st_gid == gid:
+            bits = (info.st_mode >> 3) & 7
+        else:
+            bits = info.st_mode & 7
+        return bits & need == need
+
+    try:
+        info = path.stat()
+        if not stat.S_ISDIR(info.st_mode):
+            return allowed(info, 4)
+        if not allowed(info, 5):
+            return False
+        for root, dirs, files in os.walk(path):
+            for name in dirs:
+                if not allowed((Path(root) / name).stat(), 5):
+                    return False
+            for name in files:
+                if not allowed((Path(root) / name).stat(), 4):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -64,6 +101,7 @@ class Reconciler:
         metrics: Metrics | None = None,
         after_pass: Callable[[], Awaitable[None]] | None = None,
         allow_fake_engine: bool = False,
+        models_dir: str | None = None,
     ) -> None:
         self._engine = engine
         self._sessionmaker = sessionmaker
@@ -78,6 +116,9 @@ class Reconciler:
         # Runs after every pass over the deployments, under the same lock (the rollouts).
         self._after_pass = after_pass
         self._allow_fake_engine = allow_fake_engine
+        # The models folder as this container sees it, to check a model's files can be read
+        # by the model server's user before it starts (Phase 5 step 5, rule 20). None: no check.
+        self._models_dir = models_dir
 
     async def run_forever(self, interval_seconds: float) -> None:
         while True:
@@ -242,8 +283,19 @@ class Reconciler:
             return
         adapter = self._adapters[Engine(deployment.engine)]
         plan = self._plan(deployment)
+        spec = adapter.container_spec(plan)
+        if spec.user is not None and not self._readable_by(deployment, spec.user):
+            # Starting would only crash: say how to fix it instead (step 5 rule 20).
+            uid = spec.user.split(":")[0]
+            deployment.reason = (
+                f"model files are not readable by the model server's user (uid {uid}); "
+                f"run chmod -R a+rX {plan.host_model_path}"
+            )
+            deployment.next_attempt_at = None
+            move(deployment, State.FAILED, now)
+            return
         try:
-            await self._driver.start(str(deployment.id), adapter.container_spec(plan))
+            await self._driver.start(str(deployment.id), spec)
         except StartFailed as exc:
             await self._fail(deployment, f"could not start the container: {exc}", now)
             return
@@ -299,6 +351,13 @@ class Reconciler:
                     network,
                     moved.network,
                 )
+
+    def _readable_by(self, deployment: Deployment, user: str) -> bool:
+        if self._models_dir is None:
+            return True
+        uid, _, gid = user.partition(":")
+        path = Path(self._models_dir) / deployment.version.path
+        return readable_by(path, int(uid), int(gid or uid))
 
     def _plan(self, deployment: Deployment) -> ServerPlan:
         version = deployment.version

@@ -90,6 +90,7 @@ def create_app(
         metrics=metrics,
         after_pass=rollouts.tick,
         allow_fake_engine=settings.allow_fake_engine,
+        models_dir=settings.models_dir,
     )
 
     @asynccontextmanager

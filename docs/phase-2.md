@@ -35,7 +35,7 @@ Needs Docker with GPU support, uv, and model files in your models folder (see
 # ./dev.sh up prints this line with the right address
 export PLATFORM_URL="http://127.0.0.1:8080"; alias platform='uv run --project cli platform'
 # The first time only: create the first admin. Then log in (lasts 12 hours).
-PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)" platform admin init
+platform admin init --admin-token-file secrets/admin_token
 platform login
 
 # 1. Register models that are already in the models folder (paths are inside that folder)

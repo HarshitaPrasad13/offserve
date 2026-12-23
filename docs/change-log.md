@@ -6,6 +6,161 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Secret files, rotation, and locked-down containers (Phase 5, step 5)
+
+**Date and time:** 2026-12-23 13:55 IST
+
+### What the user wanted
+The platform's seven secrets (database passwords, internal tokens, the admin token and the Grafana password) were lines in `.env` and were handed to the containers as environment variables, where anyone allowed to run `docker inspect` could read them. The user wanted them moved into secret files, a safe way to change ("rotate") each one, and every container to run as a normal user on a read-only filesystem. An existing install had to upgrade with one command, with nothing lost and nobody locked out, and the printed setup lines had to stay correct.
+
+### Agreed rules
+*Secret files*
+1. The seven secrets in the table move from `.env` into `secrets/`, one value per file with no newline. `.env` keeps only the non-secret settings. (you; suggestion: a folder next to `.env`)
+2. `./dev.sh init` creates `.env` (settings only) and the seven files with random values. It never overwrites anything and never prints a value. (you)
+3. `./dev.sh up` refuses to start if `secrets/` or a file in it can be read by other users, with for example `secrets/admin_token can be read by other users; run chmod 600 secrets/admin_token`. (standard: like ssh's key-file check)
+4. `up` adds a missing file with a random value only where a new value takes effect by itself: `admin_token`, `routes_token`, `metrics_token` and `grafana_admin_password`. It never makes up a database password, because that would lock the service out. A missing database password file stops `up` with `secrets/NAME is missing; restore it, or set a new one with ./dev.sh rotate NAME`. (suggestion: no lockout)
+
+*Inside the containers*
+
+5. No secret is in any container's environment, command or labels, so `docker inspect` shows none, for the services and the model containers alike. Each app reads its secrets from files in `/run/secrets/`. This fixes the step 3 limit. (you)
+6. Each service gets only its own secrets from the table, as files owned by its own user, mode 400, on a read-only mount. For example, the gateway can't read `admin_token` or `postgres_password`. (suggestion: least privilege)
+7. A one-shot `secrets` service replaces `prometheus-token`. At each `./dev.sh up`, before anything else starts, it copies the files into one small Docker volume per service.
+   - It uses the Prometheus image already here, so no new image.
+   - It has no network and a read-only root.
+   - It runs as root only to set file owners, with just the `CHOWN`, `DAC_OVERRIDE` and `FOWNER` capabilities.
+
+   (suggestion: I tested this on your Docker; Compose's own secrets keep your user and mode 600, so other users can't read them)
+8. If a file is missing or empty, `secrets` fails with `missing secrets/NAME; run ./dev.sh up`, and nothing that needs that secret starts. An app whose secret file is missing, empty or too short refuses to start, with an error naming the file but never its contents. (standard: fail closed)
+
+*Upgrading with one command*
+
+9. On an install whose secrets are still in `.env`, `./dev.sh up` moves each value, unchanged, into its file, then removes those lines from `.env`. It says `Moved 7 secrets from .env to secrets/ (values unchanged)`. Because the values are the same, database users, logins, sessions, API keys, the CLI and Grafana all keep working, and no data is touched. An old `.env` with `ADMIN_TOKEN` starts this way. (you)
+10. The move is safe to interrupt: all files are written and read back before any `.env` line is removed, and a rerun finishes the job. If a value is in both places and they differ, `up` stops and changes nothing: `ADMIN_TOKEN in .env differs from secrets/admin_token; keep one and delete the other`. No other copy of a secret is made. (suggestion)
+11. The upgrade removes the old `prometheus-token` container and its volume, and restarts Postgres, migrate, the gateway, the control plane, Prometheus and Grafana once (a few seconds). Model containers keep running as they are until their next start. (you)
+
+*Rotation*
+
+12. `./dev.sh rotate NAME` sets a new random value for one secret, applies it, and restarts only what reads it. It never prints the value, and says for example `Rotated routes_token; restarted gateway and controlplane`. `./dev.sh rotate all` does all seven, in an order that can't lock anything out. (you)
+13. How each secret is rotated:
+    - **`postgres_password`, `gateway_db_password`, `controlplane_db_password`:** first the database user's password is changed, from inside the Postgres container over its local socket. So the old value isn't needed, which is also how a lost one is replaced. Then the file is written, then the service that uses it restarts. The new password never appears on a command line or in a log, including Postgres's own logs. (standard: PostgreSQL's ALTER ROLE warning)
+    - **`admin_token`:** new file, then the control plane restarts. Once the first admin exists, this token opens nothing anyway.
+    - **`routes_token`:** new file, then the gateway and control plane restart together. Meanwhile the gateway keeps its last route list.
+    - **`metrics_token`:** new file, Prometheus's copy updated, then the gateway and control plane restart. At most one Prometheus scrape fails.
+    - **`grafana_admin_password`:** new file, then Grafana is recreated. Dashboards come from files, so nothing is lost; open Grafana sessions end.
+    - **Users' passwords and API keys** don't change here: `platform passwd`, `platform keys create` and `platform keys revoke` already cover them. (you)
+14. A gateway restart (for `gateway_db_password`, `routes_token` or `metrics_token`) cuts chats in progress for a few seconds. The control plane restarting pauses the CLI for a few seconds. (you: the restarts are acceptable for an admin-run rotation; keep a known-limits line)
+15. No lockout:
+    - The new value is written to `secrets/NAME.new` first, and replaces the file only once the change has worked.
+    - If it fails, the old value stays in use, the `.new` file is deleted, and the command exits with 1 and the reason.
+    - If a rotation was interrupted, the next `rotate` or `up` finishes or undoes it. For a database password, it keeps whichever value the database accepts. (you)
+16. Each rotation is recorded in the audit log as `secrets.rotate`, with user `local:<your OS user>`, role `local`, and the secret's name as the target. The value is never recorded. (suggestion: same as reset-admin)
+
+*Non-root and read-only*
+
+17. Every service runs as a non-root user:
+    - gateway, control plane and migrate: 10001;
+    - Postgres: 999;
+    - Prometheus: 65534;
+    - Grafana: 472.
+
+    Only the one-shot `secrets` runs as root (rule 7). (you; standard: CIS Docker Benchmark 4.1)
+18. Every service has a read-only root filesystem. Each one writes only to its data volume (Postgres, Prometheus) and to small in-memory folders: `/tmp` everywhere, plus `/var/run/postgresql` for Postgres and `/var/lib/grafana` for Grafana, which rebuilds it at every start anyway. (you; standard: CIS 5.12)
+19. Every service also gets `no-new-privileges` and drops all Linux capabilities. The only exception is `secrets` (rule 7). (suggestion; standard: CIS 5.3 and 5.25)
+20. llama.cpp and fake-engine model containers run as uid 10001, with a read-only root filesystem, an in-memory `/tmp`, `no-new-privileges` and no capabilities. If that user can't read the model files, the deploy fails with `model files are not readable by the model server's user (uid 10001); run chmod -R a+rX <folder>`. (suggestion)
+21. vLLM model containers stay as they are, with the known-limits line "vLLM model containers still run as root; untested without a GPU". No untested changes. (you)
+
+*Scripts, docs, limits and checks*
+
+22. `monitoring.sh` and the docs read secrets from the files. `smoke.sh` and `examples/chat.py` need no change. No new images and no new metrics. (you)
+23. Known limits:
+    - Mark fixed: "secrets in `.env` and environment variables", and step 3's "`docker inspect` shows the tokens".
+    - New: each service's secrets also sit in a Docker volume, readable by anyone who can run Docker.
+    - New: anyone who can run Docker can reset the database passwords (Docker access already means root).
+    - New: the restarts in rule 14. (suggestion)
+24. Tests:
+    - **Unit tests:** the apps read their secrets from files, errors never show a value, and the CLI's new option.
+    - **`dev.sh` with stand-ins:** `init`; the upgrade, including an interrupted run and conflicting values; the permission check; `rotate` (its order, failure keeps the old value, nothing printed).
+    - **A config check:** no secret in any service's environment; each service's user, read-only root and capabilities; which secrets each service gets.
+    - **Real-Docker tests:** the user and read-only root of model containers. (you)
+25. Printed hints from `./dev.sh up`:
+    - First admin: `platform admin init --admin-token-file secrets/admin_token`. This is a new option; `PLATFORM_ADMIN_TOKEN` still works.
+    - Grafana password: `cat secrets/grafana_admin_password`.
+
+    (you; suggestion: a file option, so the token never sits in an environment variable)
+26. The live check:
+    - Your real upgrade with `./dev.sh up`.
+    - No secret in `docker inspect` of any container.
+    - Each container's user and read-only root (a write to `/` fails), and each service can read only its own secrets.
+    - Every secret rotated once, each followed by a check that what uses it still works.
+    - Then `smoke.sh`, `monitoring.sh` once, a short rollout and rollback, the audit entries, and a check that no secret appears in any log. (you)
+
+27. On an upgrade from an `.env` made before Phase 5 step 2 (no `CONTROLPLANE_DB_PASSWORD` line), `./dev.sh up` adds a random `secrets/controlplane_db_password`, as step 2 did, because that database user does not exist yet; the migrate service creates it with this password. (you: approved while building, when it turned out rule 4 would otherwise stop such an install)
+
+Added by the user when approving: a config check (also in CI) fails if `secrets/` is not ignored by git, and the live check confirms `git status` shows nothing from `secrets/` after the upgrade. (you)
+
+### What changed
+**Secrets are files now.** The seven secrets live in a `secrets/` folder next to `.env`, one value per file (the folder can only be opened by you: mode 700; each file can only be read by you: mode 600). git ignores the folder. `.env` keeps only settings such as `MODELS_DIR`.
+
+| Before (line in `.env`) | Now (file) |
+|---|---|
+| `POSTGRES_PASSWORD` | `secrets/postgres_password` |
+| `GATEWAY_DB_PASSWORD` | `secrets/gateway_db_password` |
+| `CONTROLPLANE_DB_PASSWORD` | `secrets/controlplane_db_password` |
+| `ADMIN_TOKEN` | `secrets/admin_token` |
+| `ROUTES_TOKEN` | `secrets/routes_token` |
+| `METRICS_TOKEN` | `secrets/metrics_token` |
+| `GRAFANA_ADMIN_PASSWORD` | `secrets/grafana_admin_password` |
+
+**Upgrading is one command.** On an install whose secrets are still in `.env`, `./dev.sh up` moves each value, unchanged, into its file, checks the files, and only then removes the lines from `.env`. It prints `Moved 7 secrets from .env to secrets/ (values unchanged)`. Because the values do not change, logins, API keys, data and Grafana keep working. If a value is in both places and they differ, it stops and changes nothing. An install so old that `.env` has no `CONTROLPLANE_DB_PASSWORD` (from before step 2) gets a random one, as before, because its database user does not exist yet.
+
+**Each service gets only its own secrets.** A new one-shot helper, the `secrets` service, runs before everything else at each `./dev.sh up`. It copies each service's secrets into a small Docker volume of that service's own, as files only that service's user can read, and the service reads them from `/run/secrets`. For example, the gateway cannot read the admin token. No secret is in any container's environment, so `docker inspect` shows none. If a file is missing or empty, the helper stops with `missing secrets/NAME; run ./dev.sh up`, and the services that need it do not start.
+
+**`./dev.sh up` checks the folder.** If `secrets/` or a file in it can be read by other users, it stops, for example: `secrets/admin_token can be read by other users; run chmod 600 secrets/admin_token`. A missing token or Grafana password is made up at random (`Added a random secrets/routes_token (read it with: cat secrets/routes_token)`). A missing database password is never made up, because the database still has the old one: `secrets/NAME is missing; restore it, or set a new one with ./dev.sh rotate NAME`.
+
+**Rotating a secret.** `./dev.sh rotate NAME` gives one secret a new random value and restarts only what uses it, for example:
+
+```
+$ ./dev.sh rotate routes_token
+Rotated routes_token; restarted gateway and controlplane
+```
+
+`./dev.sh rotate all` does all seven: database passwords first, Grafana last. A database password is changed in the database first, from inside the Postgres container. Postgres is given only a scrambled form of it (a "SCRAM hash", the form Postgres itself stores), so the new password never appears on a command line or in a log. If that step fails, nothing changes. The new value waits in `secrets/NAME.new` until everything has worked. If a rotation is cut off half way, the next `up` or `rotate` finishes or undoes it, keeping whichever database password the database accepts. Each rotation is written to the audit log as `secrets.rotate`, with your login name on this machine, never the value.
+
+**Containers are locked down.** Every service runs as a normal user instead of root: the gateway, the control plane and migrate as 10001, Postgres as 999, Prometheus as 65534 and Grafana as 472. Each has a read-only root filesystem (it can write only to its data volume and small in-memory folders such as `/tmp`). Each also drops all Linux "capabilities" (special root powers) and cannot gain new ones. llama.cpp and fake-engine model containers run the same way, as 10001. If that user cannot read a model's files, the deploy fails with `model files are not readable by the model server's user (uid 10001); run chmod -R a+rX <path>`. vLLM containers are unchanged.
+
+**New printed hints.** `./dev.sh up` now prints:
+
+```
+platform admin init --admin-token-file secrets/admin_token
+```
+
+and, for Grafana, `password: cat secrets/grafana_admin_password`. The one-line terminal setup (`export PLATFORM_URL=...; alias platform=...`) is unchanged. `PLATFORM_ADMIN_TOKEN` still works for `platform admin init`.
+
+### Files changed
+- `dev.sh`: `init` writes `secrets/`; `up` moves secrets out of an old `.env`, checks the folder's permissions, adds missing tokens, finishes interrupted rotations, removes the old `prometheus-token` container and volume, and prints the new hints; the new `rotate` command.
+- `deploy/compose/compose.yaml`: the `secrets` service replaces `prometheus-token`; every service reads its secrets from files in its own volume, runs as a normal user with a read-only root, no capabilities and `no-new-privileges`.
+- `.gitignore`: ignores `secrets/`.
+- `.env.example`: settings only, with a list of the secret files.
+- `gateway/src/gateway/core/secret_files.py`, `controlplane/src/controlplane/core/secret_files.py`: read a secret from the file named by a `*_FILE` setting, and add the database password to the database address.
+- `gateway/src/gateway/core/config.py`, `controlplane/src/controlplane/core/config.py`: use those secret files.
+- `controlplane/migrations/versions/0001_initial.py`, `controlplane/migrations/versions/0009_audit_log.py`: read the gateway's and the control plane's database passwords from files.
+- `controlplane/src/controlplane/core/scram.py`: makes the SCRAM hash that `rotate` gives Postgres.
+- `controlplane/src/controlplane/core/db_login.py`: tells `dev.sh` which password the database accepts after an interrupted rotation.
+- `controlplane/src/controlplane/features/audit/rotation.py`: writes the `secrets.rotate` audit entry.
+- `controlplane/src/controlplane/runtime/driver.py`, `runtime/engines.py`, `runtime/docker_driver.py`: model containers can be started as a given user, read-only, with no capabilities; llama.cpp and the fake engine use it, vLLM does not.
+- `controlplane/src/controlplane/features/deployments/reconciler.py`, `controlplane/src/controlplane/main.py`: the check that model files are readable before a model container starts.
+- `cli/src/platform_cli/core/config.py`, `cli/src/platform_cli/features/users/commands.py`: the `--admin-token-file` option of `platform admin init`.
+- `gateway/tests/test_secret_files.py`, `controlplane/tests/core/test_secret_files.py`, `controlplane/tests/core/test_rotation_support.py`, `controlplane/tests/runtime/test_hardening.py`, `controlplane/tests/integration/test_docker_driver.py`, `cli/tests/features/users/test_admin_token_file.py`: tests for the rules above.
+- `tests/e2e/secrets-config.sh` (new): checks `init`, the upgrade, the permission check, `rotate` and its recovery with stand-ins for Docker, and that git ignores `secrets/`.
+- `tests/e2e/hardening-config.sh` (new): checks the Compose file (users, read-only roots, which secrets each service gets) and runs the `secrets` service for real on throwaway volumes.
+- `tests/e2e/dev-up-no-build.sh`, `monitoring-config.sh`, `users-config.sh`, `audit-config.sh`, `endpoints-config.sh`: their checks of secrets in `.env` now check the files instead.
+- `tests/e2e/monitoring.sh`: reads the metrics token and the Grafana password from `secrets/`.
+- `.github/workflows/ci.yaml`: runs the two new checks.
+- `docs/known-limits.md`: marks "secrets in `.env`" and "changing the control plane's database password" fixed; adds the limits on Docker access, the root `secrets` service, restarts during rotation, vLLM, model file permissions and read-only containers.
+- `docs/phase-1.md`, `docs/phase-2.md`: the new `platform admin init --admin-token-file` line.
+
+---
+
 ## Model containers cannot reach the internet (Phase 5, step 4)
 
 **Date and time:** 2026-12-23 13:09 IST

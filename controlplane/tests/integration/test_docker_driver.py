@@ -298,3 +298,44 @@ async def test_step4_rule7_a_missing_network_fails_the_start_and_names_it(
 
     assert str(raised.value) == f"network {missing} not found; run ./dev.sh up"
     assert not docker_client.containers.list(all=True, filters={"name": name})
+
+
+# ---- Phase 5 step 5 rule 20: model containers run as 10001, read-only, without privileges ----
+
+
+async def test_step5_rule20_a_hardened_model_container_runs_as_10001_and_cannot_write(
+    model_driver, models_network, docker_client, tmp_path
+) -> None:
+    from dataclasses import replace
+
+    deployment_id = str(uuid.uuid4())
+    name = f"offserve-model-test-{deployment_id[:8]}"
+    spec = replace(
+        _spec(tmp_path, name),
+        user="10001:10001",
+        read_only=True,
+        tmpfs=("/tmp",),
+        no_new_privileges=True,
+        cap_drop=("ALL",),
+    )
+    await model_driver.start(deployment_id, spec)
+    container = docker_client.containers.get(name)
+
+    def run(command: str) -> tuple[int, str]:
+        code, output = container.exec_run(["sh", "-c", command])
+        return code, output.decode().strip()
+
+    assert run("id -u")[1] == "10001"
+    assert run("touch /written-to-root")[0] != 0
+    assert run("touch /tmp/scratch && echo ok") == (0, "ok")
+    status = dict(
+        line.split(":\t", 1) for line in run("cat /proc/1/status")[1].splitlines() if ":\t" in line
+    )
+    assert status["NoNewPrivs"] == "1"
+    assert int(status["CapEff"], 16) == 0
+    inside = {"network_mode": f"container:{container.id}"}
+    for _ in range(20):
+        if _probe(docker_client, ["127.0.0.1:8000"], **inside) == {"127.0.0.1:8000": "open"}:
+            break
+        await asyncio.sleep(0.2)
+    assert _probe(docker_client, ["127.0.0.1:8000"], **inside) == {"127.0.0.1:8000": "open"}

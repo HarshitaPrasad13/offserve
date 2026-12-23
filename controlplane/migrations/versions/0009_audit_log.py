@@ -3,18 +3,20 @@
 The control plane used to connect as the database owner, which can change anything. From here
 it connects as offserve_controlplane: it may read and change the platform's tables, but only
 add to and read the audit log, and it cannot change any table's structure. This migration runs
-as the owner (the migrate service), so it creates that user with the password from .env.
+as the owner (the migrate service), so it creates that user with its password (from a secret
+file since Phase 5 step 5).
 
 Revision ID: 0009
 Revises: 0008
 """
 
-import os
 from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
+
+from controlplane.core.secret_files import secret_from_env
 
 revision: str = "0009"
 down_revision: str | None = "0008"
@@ -25,11 +27,13 @@ APP_ROLE = "offserve_controlplane"
 
 
 def upgrade() -> None:
-    password = os.environ.get("CONTROLPLANE_APP_DB_PASSWORD")
+    # From a file named by CONTROLPLANE_APP_DB_PASSWORD_FILE (secrets/controlplane_db_password
+    # since Phase 5 step 5), or from CONTROLPLANE_APP_DB_PASSWORD.
+    password = secret_from_env("CONTROLPLANE_APP_DB_PASSWORD")
     if not password:
         raise RuntimeError(
-            "CONTROLPLANE_APP_DB_PASSWORD is required (the control plane's database password, "
-            "CONTROLPLANE_DB_PASSWORD in .env)"
+            "CONTROLPLANE_APP_DB_PASSWORD_FILE is required (the control plane's database "
+            "password, secrets/controlplane_db_password)"
         )
     op.create_table(
         "audit_log",

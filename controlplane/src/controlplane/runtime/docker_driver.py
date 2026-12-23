@@ -66,6 +66,12 @@ class DockerDriver:
                 else None,
                 # vLLM's worker processes share memory through /dev/shm.
                 ipc_mode="host" if spec.gpu else None,
+                # Locked down when the adapter asks for it (Phase 5 step 5, rule 20).
+                user=spec.user,
+                read_only=spec.read_only,
+                tmpfs=dict.fromkeys(spec.tmpfs, "") or None,
+                security_opt=["no-new-privileges:true"] if spec.no_new_privileges else None,
+                cap_drop=list(spec.cap_drop) or None,
             )
         except ImageNotFound:
             raise StartFailed(

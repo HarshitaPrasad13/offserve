@@ -3,6 +3,8 @@
 # Phase 3 step 2 rules 1-3, 9-13 and 15; step 3 rules 1-13 and 15 (not 5's live part, not 14);
 # step 6 rules 10 and 12; step 7 rules 1-12, 14 and 15 (step 7 rule 1 replaces step 3 rule 7's
 # "one graph"; the step 7 mount of the whole folder replaces step 2 rule 3's single file).
+# Since Phase 5 step 5 the Grafana password is the file secrets/grafana_admin_password, not a
+# line in .env: step 3 rules 3 to 5 are checked on the file.
 # Needs Docker and the prom/prometheus image. Never prints a password.
 set -euo pipefail
 
@@ -30,9 +32,8 @@ check() {
 
 # The Compose file as Docker reads it, with dummy values for the required settings.
 CONFIG="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
-    GRAFANA_ADMIN_PASSWORD=dummy-for-checks docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
-    config --format json
+  MODELS_DIR=/tmp DOCKER_GID=0 docker compose -p offserve -f deploy/compose/compose.yaml \
+    --env-file /dev/null config --format json
 )"
 
 # service NAME FIELD-EXPRESSION: a value from one service in the Compose file, as JSON.
@@ -71,7 +72,7 @@ fi
 
 check "step 2 rule 9: data is kept in the promdata volume" \
   '[["promdata", "/prometheus"]]' \
-  "$(prom '[[v["source"], v["target"]] for v in s.get("volumes", []) if v["type"] == "volume" and v["source"] != "promsecrets"]')"
+  "$(prom '[[v["source"], v["target"]] for v in s.get("volumes", []) if v["type"] == "volume" and v["target"] != "/run/secrets"]')"
 
 check "step 2 rule 10: data older than 7 days is deleted, storage capped at 1 GB" \
   '[true, true]' \
@@ -107,18 +108,12 @@ check "step 3 rule 2: port 3000 is published on 127.0.0.1 only" \
   '[["127.0.0.1", "3000", 3000]]' \
   "$(graf '[[p.get("host_ip"), p.get("published"), p.get("target")] for p in s.get("ports", [])]')"
 
-check "step 3 rule 3: admin user and password come from .env" \
-  '["admin", "dummy-for-checks"]' \
-  "$(graf '[s.get("environment", {}).get("GF_SECURITY_ADMIN_USER"), s.get("environment", {}).get("GF_SECURITY_ADMIN_PASSWORD")]')"
-missing="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
-    docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
-    config 2>&1 >/dev/null || true
-)"
-case "$missing" in
-  *"set GRAFANA_ADMIN_PASSWORD in .env"*) pass "step 3 rule 3: Compose stops when the password is missing" ;;
-  *) fail "step 3 rule 3: Compose stops when the password is missing" ;;
-esac
+check "step 3 rule 3: admin user admin, password from secrets/grafana_admin_password" \
+  '["admin", "/run/secrets/grafana_admin_password", null]' \
+  "$(graf '[s.get("environment", {}).get("GF_SECURITY_ADMIN_USER"), s.get("environment", {}).get("GF_SECURITY_ADMIN_PASSWORD__FILE"), s.get("environment", {}).get("GF_SECURITY_ADMIN_PASSWORD")]')"
+# A missing password file stops the secrets service, and so Grafana (tests/e2e/hardening-config.sh).
+check "step 3 rule 3: Grafana starts only after its password is copied" '"service_completed_successfully"' \
+  "$(graf 's.get("depends_on", {}).get("secrets", {}).get("condition")')"
 
 # Rules 4 and 5 run a copy of dev.sh in a scratch folder, with docker and curl replaced by
 # stand-ins that do nothing, so nothing starts and the real .env is never touched.
@@ -128,50 +123,49 @@ printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/curl"
 chmod +x "$TMP/bin/docker" "$TMP/bin/curl"
 cp dev.sh "$TMP/run/dev.sh"
 devsh() { (cd "$TMP/run" && PATH="$TMP/bin:$PATH" HOME="$TMP" ./dev.sh "$@"); }
-# env_value NAME: a value from the scratch .env (only compared, never printed).
-env_value() { grep "^$1=" "$TMP/run/.env" | cut -d= -f2-; }
+PW_FILE="$TMP/run/secrets/grafana_admin_password"
+# password: the scratch Grafana password (only compared, never printed).
+password() { cat "$PW_FILE" 2>/dev/null || true; }
 
 devsh init >/dev/null 2>&1 || true
-init_pw="$(env_value GRAFANA_ADMIN_PASSWORD || true)"
+init_pw="$(password)"
 if [[ "$init_pw" =~ ^[0-9a-f]{32,}$ ]]; then
-  pass "step 3 rule 4: ./dev.sh init writes a random GRAFANA_ADMIN_PASSWORD"
+  pass "step 3 rule 4: ./dev.sh init writes a random secrets/grafana_admin_password"
 else
-  fail "step 3 rule 4: ./dev.sh init writes a random GRAFANA_ADMIN_PASSWORD"
+  fail "step 3 rule 4: ./dev.sh init writes a random secrets/grafana_admin_password"
 fi
+mv "$TMP/run/secrets" "$TMP/secrets.first"
 rm "$TMP/run/.env"
 devsh init >/dev/null 2>&1 || true
-if [[ -n "$init_pw" && "$(env_value GRAFANA_ADMIN_PASSWORD || true)" != "$init_pw" ]]; then
+if [[ -n "$init_pw" && "$(password)" != "$init_pw" ]]; then
   pass "step 3 rule 4: each ./dev.sh init makes a different password"
 else
   fail "step 3 rule 4: each ./dev.sh init makes a different password"
 fi
-if grep -q '^GRAFANA_ADMIN_PASSWORD=change-me' .env.example; then
-  pass "step 3 rule 4: .env.example has a placeholder password"
+if ! grep -q 'GRAFANA_ADMIN_PASSWORD' .env.example; then
+  pass "step 3 rule 4: .env.example has no Grafana password (it is a file in secrets/)"
 else
-  fail "step 3 rule 4: .env.example has a placeholder password"
+  fail "step 3 rule 4: .env.example has no Grafana password (it is a file in secrets/)"
 fi
 
-# Rule 5: an older .env without the password gets one from ./dev.sh up, not printed.
-grep -v '^GRAFANA_ADMIN_PASSWORD=' "$TMP/run/.env" >"$TMP/run/.env.old" || true
-mv "$TMP/run/.env.old" "$TMP/run/.env"
-chmod 600 "$TMP/run/.env"
+# Rule 5: an install without the password file gets one from ./dev.sh up, not printed.
+rm "$PW_FILE"
 up_out="$(devsh up 2>&1 || true)"
-up_pw="$(env_value GRAFANA_ADMIN_PASSWORD || true)"
+up_pw="$(password)"
 if [[ "$up_pw" =~ ^[0-9a-f]{32,}$ ]]; then
-  pass "step 3 rule 5: ./dev.sh up adds a missing GRAFANA_ADMIN_PASSWORD"
+  pass "step 3 rule 5: ./dev.sh up adds a missing secrets/grafana_admin_password"
 else
-  fail "step 3 rule 5: ./dev.sh up adds a missing GRAFANA_ADMIN_PASSWORD"
+  fail "step 3 rule 5: ./dev.sh up adds a missing secrets/grafana_admin_password"
 fi
-if [[ "$up_out" == *"Added a random GRAFANA_ADMIN_PASSWORD to .env"* ]] &&
+if [[ "$up_out" == *"Added a random secrets/grafana_admin_password"* ]] &&
   [[ -z "$up_pw" || "$up_out" != *"$up_pw"* ]]; then
   pass "step 3 rule 5: ./dev.sh up says so without printing the password"
 else
   fail "step 3 rule 5: ./dev.sh up says so without printing the password"
 fi
-check "step 3 rule 5: .env stays readable by its owner only" "600" "$(stat -c %a "$TMP/run/.env")"
+check "step 3 rule 5: the password file is readable by its owner only" "600" "$(stat -c %a "$PW_FILE" 2>/dev/null || echo none)"
 devsh up >/dev/null 2>&1 || true
-if [[ -n "$up_pw" && "$(env_value GRAFANA_ADMIN_PASSWORD)" == "$up_pw" ]] &&
-  [[ "$(grep -c '^GRAFANA_ADMIN_PASSWORD=' "$TMP/run/.env")" == "1" ]]; then
+if [[ -n "$up_pw" && "$(password)" == "$up_pw" ]]; then
   pass "step 3 rule 5: a second ./dev.sh up keeps the same password"
 else
   fail "step 3 rule 5: a second ./dev.sh up keeps the same password"
@@ -263,9 +257,9 @@ fi
 
 check "step 3 rules 8 and 9: no internet calls, no anonymous access, no sign-up" \
   '{"GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES": "false", "GF_ANALYTICS_CHECK_FOR_UPDATES": "false", "GF_ANALYTICS_FEEDBACK_LINKS_ENABLED": "false", "GF_ANALYTICS_REPORTING_ENABLED": "false", "GF_AUTH_ANONYMOUS_ENABLED": "false", "GF_NEWS_NEWS_FEED_ENABLED": "false", "GF_PLUGINS_PLUGIN_ADMIN_ENABLED": "false", "GF_PLUGINS_PREINSTALL_DISABLED": "true", "GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED": "true", "GF_SECURITY_DISABLE_GRAVATAR": "true", "GF_SNAPSHOTS_EXTERNAL_ENABLED": "false", "GF_USERS_ALLOW_SIGN_UP": "false"}' \
-  "$(graf '{k: v for k, v in sorted(s.get("environment", {}).items()) if k.startswith("GF_") and not k.startswith("GF_SECURITY_ADMIN")}')"
+  "$(graf '{k: v for k, v in sorted(s.get("environment", {}).items()) if k.startswith("GF_") and not k.startswith(("GF_SECURITY_ADMIN", "GF_LOG_MODE"))}')"
 
-check "step 3 rule 10: no data volume" '[]' \
+check "step 3 rule 10: no data volume (only its secrets volume)" '["/run/secrets"]' \
   "$(graf '[v["target"] for v in s.get("volumes", []) if v["type"] != "bind"]')"
 
 check "step 3 rule 11: memory is capped at 384 MiB" '"402653184"' \

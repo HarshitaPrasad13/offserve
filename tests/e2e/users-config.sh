@@ -31,9 +31,14 @@ EOF
 printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/curl"
 chmod +x "$TMP/bin/docker" "$TMP/bin/curl"
 cp dev.sh "$TMP/run/dev.sh"
-printf 'POSTGRES_PASSWORD=x\nGATEWAY_DB_PASSWORD=x\nADMIN_TOKEN=%s\nMODELS_DIR=%s\nCONTROLPLANE_PORT=8099\n' \
-  "$(printf 'a%.0s' {1..32})" "$TMP" >"$TMP/run/.env"
+printf 'MODELS_DIR=%s\nCONTROLPLANE_PORT=8099\n' "$TMP" >"$TMP/run/.env"
 chmod 600 "$TMP/run/.env"
+# The secrets are files since Phase 5 step 5; the admin token is a's, to check it is never printed.
+mkdir -m 700 "$TMP/run/secrets"
+for name in postgres_password gateway_db_password controlplane_db_password admin_token routes_token \
+  metrics_token grafana_admin_password; do
+  (umask 077; printf 'a%.0s' {1..48} >"$TMP/run/secrets/$name")
+done
 
 # devsh INPUT ARGS...: runs the scratch dev.sh with INPUT on stdin; sets OUT, ERR and CODE.
 devsh() {
@@ -76,6 +81,7 @@ else # a fresh checkout (CI) has no .env; a dummy one is enough to reach the log
   mkdir "$TMP/copy"
   cp -r cli tests "$TMP/copy/"
   cp "$TMP/run/.env" "$TMP/copy/.env"
+  cp -r "$TMP/run/secrets" "$TMP/copy/"
   XDG_CONFIG_HOME="$TMP/config" "$TMP/copy/tests/e2e/smoke.sh" >"$TMP/smoke" 2>&1 || code=$?
 fi
 if [[ "$code" == 1 ]] && grep -q 'run platform login first' "$TMP/smoke" &&

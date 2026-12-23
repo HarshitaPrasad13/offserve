@@ -31,11 +31,23 @@ def login_url() -> str:
     return _url_from_environment() or DEFAULT_URL
 
 
-def setup_settings() -> Settings:
-    """For `platform admin init` only: the ADMIN_TOKEN from .env."""
-    token = os.environ.get("PLATFORM_ADMIN_TOKEN", "").strip()
+def setup_settings(token_file: Path | None = None) -> Settings:
+    """For `platform admin init` only: the admin token, from `token_file` (secrets/admin_token
+    since Phase 5 step 5) or else from PLATFORM_ADMIN_TOKEN."""
+    if token_file is not None:
+        try:
+            token = token_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            token = ""
+        if not token:
+            raise CliError(f"cannot read the admin token from {token_file}")
+    else:
+        token = os.environ.get("PLATFORM_ADMIN_TOKEN", "").strip()
     if not token:
-        raise CliError("PLATFORM_ADMIN_TOKEN is not set (use the ADMIN_TOKEN value from .env)")
+        raise CliError(
+            "PLATFORM_ADMIN_TOKEN is not set; give the token file instead: "
+            "platform admin init --admin-token-file secrets/admin_token"
+        )
     return Settings(url=login_url(), token=token)
 
 

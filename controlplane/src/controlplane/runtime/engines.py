@@ -51,6 +51,18 @@ class EngineAdapter(Protocol):
     busy_metrics: tuple[str, ...]
 
 
+# Model servers that work this way run as this user, with a read-only root (Phase 5 step 5,
+# rule 20). It is the same uid as the control plane's, which checks the files before a start.
+MODEL_USER_ID = 10001
+HARDENED = {
+    "user": f"{MODEL_USER_ID}:{MODEL_USER_ID}",
+    "read_only": True,
+    "tmpfs": ("/tmp",),
+    "no_new_privileges": True,
+    "cap_drop": ("ALL",),
+}
+
+
 def container_name(model_name: str, version: str) -> str:
     """Readable in `docker ps` (rule 62)."""
     return f"offserve-model-{model_name}-{version}"
@@ -77,6 +89,7 @@ class _HttpServerAdapter:
 
 
 class VllmAdapter(_HttpServerAdapter):
+    # Not locked down like the others: untested without a GPU (Phase 5 step 5, rule 21).
     engine = Engine.VLLM
     port = 8000
     busy_metrics = ("vllm:num_requests_running", "vllm:num_requests_waiting")
@@ -143,6 +156,7 @@ class LlamaCppAdapter(_HttpServerAdapter):
             mounts=(Mount(source=plan.host_model_path, target=model_file),),
             network_alias=network_alias(plan.deployment_id),
             gpu=False,
+            **HARDENED,
         )
 
 
@@ -170,6 +184,7 @@ class FakeAdapter(_HttpServerAdapter):
             mounts=(Mount(source=plan.host_model_path, target=model_file),),
             network_alias=network_alias(plan.deployment_id),
             gpu=False,
+            **HARDENED,
         )
 
 

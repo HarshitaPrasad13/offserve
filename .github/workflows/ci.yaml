@@ -75,6 +75,13 @@ jobs:
         run: tests/e2e/endpoints-config.sh
       - name: "Egress block: networks, ports and known limits (Phase 5 step 4 rules 1 to 5, 9 and 10)"
         run: tests/e2e/egress-config.sh
+      - name: "Secret files: init, the .env upgrade, rotate, recovery, and git ignores secrets/ (Phase 5 step 5)"
+        run: tests/e2e/secrets-config.sh
+      # The check runs the secrets service with images already here only (--pull never).
+      - name: "Load the Prometheus image for the secrets service check"
+        run: docker pull prom/prometheus:v3.17.0
+      - name: "Locked-down containers: users, read-only roots, per-service secrets, known limits (Phase 5 step 5)"
+        run: tests/e2e/hardening-config.sh
       - name: "Metrics rule 11: known limits mark the gateway log flooding as fixed"
         run: grep -q 'Fixed in Phase 3' docs/known-limits.md
       - name: "Metrics rule 12: the gateway runs one worker, and known limits say metrics need it"

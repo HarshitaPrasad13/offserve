@@ -2,9 +2,9 @@
 # Checks the scripts, Compose file, Prometheus config and docs of the internal tokens (Phase 5
 # step 3): rules 1, 4, 5, 7, 10, 11, 12 (the file part), 15, 17, 18 and 19. Runs a copy of
 # dev.sh with stand-ins for docker and curl, so nothing starts and the real .env is never
-# touched. `docker compose ... config` goes to the real Docker (no network), and the token
-# writer is run once in a throwaway volume with the Prometheus image already on this machine.
-# Never prints a token.
+# touched. `docker compose ... config` goes to the real Docker (no network). Since Phase 5 step 5
+# the tokens are files in secrets/, and the secrets service (run for real by
+# tests/e2e/hardening-config.sh) replaces the prometheus-token writer. Never prints a token.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -15,8 +15,7 @@ PROM_YML="deploy/compose/prometheus/prometheus.yml"
 SECRET_PATH="/run/secrets/metrics_token"
 FAILED=0
 TMP="$(mktemp -d)"
-VOLUME="offserve-check-promsecrets-$$"
-trap '"$REAL_DOCKER" volume rm -f "$VOLUME" >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"' EXIT
 
 pass() { echo "PASS  $1"; }
 fail() {
@@ -52,58 +51,55 @@ devsh() {
   (cd "$TMP/run" && PATH="$TMP/bin:$PATH" ./dev.sh "$@") >"$TMP/out" 2>&1 || CODE=$?
   OUT="$(cat "$TMP/out")"
 }
-value() { grep "^$1=" "$TMP/run/.env" | cut -d= -f2- || true; }
+value() { cat "$TMP/run/secrets/$1" 2>/dev/null || true; }
 
-# ---- rules 1 and 17: an old .env gets both tokens from ./dev.sh up, once ----
+# ---- rules 1 and 17: an old install gets both tokens from ./dev.sh up, once ----
+# Since Phase 5 step 5 the tokens are files in secrets/ (an old .env's secrets move there).
 old_env
 devsh up
-for name in ROUTES_TOKEN METRICS_TOKEN; do
-  token="$(value "$name" || true)"
-  if [[ "$CODE" == 0 && "$token" =~ ^[0-9a-f]{48}$ && "$(grep -c "^$name=" "$TMP/run/.env")" == 1 ]]; then
-    pass "rules 1 and 17: up adds a random $name to an old .env"
+for name in routes_token metrics_token; do
+  token="$(value "$name")"
+  if [[ "$CODE" == 0 && "$token" =~ ^[0-9a-f]{48}$ && "$(stat -c %a "$TMP/run/secrets/$name")" == 600 ]]; then
+    pass "rules 1 and 17: up adds a random secrets/$name to an old install"
   else
-    fail "rules 1 and 17: up adds a random $name to an old .env (exit $CODE)"
+    fail "rules 1 and 17: up adds a random secrets/$name to an old install (exit $CODE)"
   fi
-  if [[ "$OUT" == *"Added a random $name to .env"* && -n "$token" && "$OUT" != *"$token"* ]]; then
+  if [[ "$OUT" == *"Added a random secrets/$name"* && -n "$token" && "$OUT" != *"$token"* ]]; then
     pass "rule 1: up says it added $name, without printing it"
   else
     fail "rule 1: up says it added $name, without printing it"
   fi
 done
-if [[ "$(value ROUTES_TOKEN)" != "$(value METRICS_TOKEN)" ]]; then
+if [[ "$(value routes_token)" != "$(value metrics_token)" ]]; then
   pass "rule 1: the two tokens are different"
 else
   fail "rule 1: the two tokens are different"
 fi
-if [[ "$(stat -c %a "$TMP/run/.env")" == 600 ]] && grep -q '^ADMIN_TOKEN=aaaa' "$TMP/run/.env"; then
-  pass "rule 17: .env keeps mode 600 and its other values"
+if [[ "$(stat -c %a "$TMP/run/.env")" == 600 && "$(value admin_token)" == aaaa* ]]; then
+  pass "rule 17: .env keeps mode 600; the other secrets keep their values"
 else
-  fail "rule 17: .env keeps mode 600 and its other values"
+  fail "rule 17: .env keeps mode 600; the other secrets keep their values"
 fi
-before="$(value ROUTES_TOKEN) $(value METRICS_TOKEN)"
+before="$(value routes_token) $(value metrics_token)"
 devsh up
-if [[ "$(value ROUTES_TOKEN) $(value METRICS_TOKEN)" == "$before" && "$OUT" != *"Added a random"* ]]; then
+if [[ "$(value routes_token) $(value metrics_token)" == "$before" && "$OUT" != *"Added a random"* ]]; then
   pass "rule 1: a second up keeps the same tokens"
 else
   fail "rule 1: a second up keeps the same tokens"
 fi
-rm "$TMP/run/.env"
+rm -r "$TMP/run/.env" "$TMP/run/secrets"
 devsh init
-if [[ "$CODE" == 0 && "$(value ROUTES_TOKEN || true)" =~ ^[0-9a-f]{48}$ &&
-  "$(value METRICS_TOKEN || true)" =~ ^[0-9a-f]{48}$ && "$OUT" != *"$(value METRICS_TOKEN)"* ]]; then
+if [[ "$CODE" == 0 && "$(value routes_token)" =~ ^[0-9a-f]{48}$ &&
+  "$(value metrics_token)" =~ ^[0-9a-f]{48}$ && "$OUT" != *"$(value metrics_token)"* ]]; then
   pass "rule 1: init writes both tokens, without printing them"
 else
   fail "rule 1: init writes both tokens, without printing them (exit $CODE)"
 fi
 
 # ---- rules 4, 5, 7, 11 and 18: the Compose file ----
-config() {
-  env -i PATH="$PATH" HOME="$HOME" POSTGRES_PASSWORD=pgpw GATEWAY_DB_PASSWORD=gw ADMIN_TOKEN=x \
-    CONTROLPLANE_DB_PASSWORD=cp MODELS_DIR=/tmp DOCKER_GID=0 GRAFANA_ADMIN_PASSWORD=g "$@" \
-    "$REAL_DOCKER" compose -p offserve -f "$ROOT/deploy/compose/compose.yaml" --env-file /dev/null \
-    config --format json 2>&1
-}
-JSON="$(config ROUTES_TOKEN=routes-token-value METRICS_TOKEN=metrics-token-value || true)"
+JSON="$(env -i PATH="$PATH" HOME="$HOME" MODELS_DIR=/tmp DOCKER_GID=0 \
+  "$REAL_DOCKER" compose -p offserve -f "$ROOT/deploy/compose/compose.yaml" --env-file /dev/null \
+  config --format json 2>&1 || true)"
 # service NAME EXPRESSION: a value from one service, as JSON.
 service() {
   python3 -c '
@@ -116,99 +112,38 @@ except Exception as exc:
 }
 env_of() { service "$1" "[s.get(\"environment\", {}).get(k) for k in $2]"; }
 
-check "rule 5: the gateway gets ROUTES_TOKEN" '["routes-token-value"]' \
-  "$(env_of gateway '["GATEWAY_ROUTES_TOKEN"]')"
-check "rule 5: the control plane gets ROUTES_TOKEN" '["routes-token-value"]' \
-  "$(env_of controlplane '["CONTROLPLANE_ROUTES_TOKEN"]')"
-check "rule 7: the gateway gets METRICS_TOKEN" '["metrics-token-value"]' \
-  "$(env_of gateway '["GATEWAY_METRICS_TOKEN"]')"
-check "rules 7 and 13: the control plane gets METRICS_TOKEN" '["metrics-token-value"]' \
-  "$(env_of controlplane '["CONTROLPLANE_METRICS_TOKEN"]')"
-for name in ROUTES_TOKEN METRICS_TOKEN; do
-  other="ROUTES_TOKEN=r"
-  [[ "$name" == ROUTES_TOKEN ]] && other="METRICS_TOKEN=m"
-  if [[ "$(config "$other")" == *"set $name in .env (./dev.sh up adds it)"* ]]; then
-    pass "rule 4: Compose stops with a clear message when $name is missing"
-  else
-    fail "rule 4: Compose stops with a clear message when $name is missing"
-  fi
+check "rule 5: the gateway reads the routes token from its file" '["/run/secrets/routes_token"]' \
+  "$(env_of gateway '["GATEWAY_ROUTES_TOKEN_FILE"]')"
+check "rule 5: the control plane reads the routes token from its file" '["/run/secrets/routes_token"]' \
+  "$(env_of controlplane '["CONTROLPLANE_ROUTES_TOKEN_FILE"]')"
+check "rule 7: the gateway reads the metrics token from its file" '["/run/secrets/metrics_token"]' \
+  "$(env_of gateway '["GATEWAY_METRICS_TOKEN_FILE"]')"
+check "rules 7 and 13: the control plane reads the metrics token from its file" '["/run/secrets/metrics_token"]' \
+  "$(env_of controlplane '["CONTROLPLANE_METRICS_TOKEN_FILE"]')"
+# A missing token file stops the secrets service with "missing secrets/NAME; run ./dev.sh up"
+# (tests/e2e/hardening-config.sh), and every service waits for it.
+for name in gateway controlplane prometheus; do
+  check "rule 4: $name starts only after its token files are copied" '"service_completed_successfully"' \
+    "$(service "$name" 's.get("depends_on", {}).get("secrets", {}).get("condition")')"
 done
 
-check "rule 11: prometheus-token uses the Prometheus image already used" "\"$PROM_IMAGE\"" \
-  "$(service prometheus-token 's.get("image")')"
-check "rule 11: prometheus-token runs once, as root" '["0", "no"]' \
-  "$(service prometheus-token '[str(s.get("user")), s.get("restart")]')"
-check "rule 11: prometheus-token writes only into the promsecrets volume (no host file)" \
-  '[["volume", "promsecrets", false]]' \
-  "$(service prometheus-token '[[v["type"], v.get("source"), v.get("read_only", False)] for v in s.get("volumes", [])]')"
-check "rule 11: prometheus-token gets METRICS_TOKEN as an environment variable" \
-  '["metrics-token-value"]' "$(env_of prometheus-token '["METRICS_TOKEN"]')"
-check "rule 11: prometheus-token has no network" '"none"' \
-  "$(service prometheus-token 's.get("network_mode")')"
-check "rule 11: Prometheus mounts the token volume read-only at /run/secrets" \
-  '[["promsecrets", "/run/secrets", true]]' \
-  "$(service prometheus '[[v.get("source"), v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v.get("source") == "promsecrets"]')"
-check "rule 11: Prometheus starts only after the token is written" \
-  '"service_completed_successfully"' \
-  "$(service prometheus 's.get("depends_on", {}).get("prometheus-token", {}).get("condition")')"
-check "rule 11: Prometheus itself does not get the token as an environment variable" '[]' \
-  "$(service prometheus '[k for k, v in s.get("environment", {}).items() if "metrics-token-value" in str(v)]')"
-if [[ "$JSON" == *'"promsecrets"'* && "$(service prometheus-token 's.get("command")')" != *"metrics-token-value"* &&
-  "$(service prometheus-token 's.get("entrypoint")')" != *"metrics-token-value"* ]]; then
-  pass "rules 3 and 11: the token is not part of the writer's command line"
-else
-  fail "rules 3 and 11: the token is not part of the writer's command line"
-fi
+# Rule 11's prometheus-token service became the secrets service (Phase 5 step 5), which gives
+# every service its own copies; tests/e2e/hardening-config.sh runs it for real.
+check "rule 11: the old prometheus-token service is gone" '{}' "$(service prometheus-token 's')"
+check "rule 11: the secrets service uses the Prometheus image already used" "\"$PROM_IMAGE\"" \
+  "$(service secrets 's.get("image")')"
+check "rule 11: the secrets service runs once, as root, with no network" '["0", "no", "none"]' \
+  "$(service secrets '[str(s.get("user")), s.get("restart"), s.get("network_mode")]')"
+check "rule 11: Prometheus mounts its own secrets volume read-only at /run/secrets" \
+  '[["secrets-prometheus", "/run/secrets", true]]' \
+  "$(service prometheus '[[v.get("source"), v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["target"] == "/run/secrets"]')"
+check "rule 11: Prometheus itself gets no token in its environment" '[]' \
+  "$(service prometheus 'sorted(s.get("environment") or {})')"
 
-images="$(env -i PATH="$PATH" HOME="$HOME" POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x \
-  CONTROLPLANE_DB_PASSWORD=x MODELS_DIR=/tmp DOCKER_GID=0 GRAFANA_ADMIN_PASSWORD=g ROUTES_TOKEN=r \
-  METRICS_TOKEN=m "$REAL_DOCKER" compose -p offserve -f "$ROOT/deploy/compose/compose.yaml" \
-  --env-file /dev/null config --images 2>/dev/null | grep -v '^offserve-' | sort -u | paste -sd' ' || true)"
+images="$(env -i PATH="$PATH" HOME="$HOME" MODELS_DIR=/tmp DOCKER_GID=0 "$REAL_DOCKER" compose \
+  -p offserve -f "$ROOT/deploy/compose/compose.yaml" --env-file /dev/null config --images 2>/dev/null |
+  grep -v '^offserve-' | sort -u | paste -sd' ' || true)"
 check "rule 18: no new images" "grafana/grafana:13.4.0 postgres:17.11-bookworm $PROM_IMAGE" "$images"
-
-# ---- rules 11 and 12: the token writer, run for real in a throwaway volume ----
-# The writer's own entrypoint and command from the Compose file, run as Compose would run them
-# (`config` prints "$$" escaped; Compose passes it on as "$").
-mapfile -t writer < <(python3 -c '
-import json, sys
-s = json.loads(sys.argv[1])["services"]["prometheus-token"]
-for part in (s.get("entrypoint") or []) + (s.get("command") or []): print(part.replace("$$", "$"))' "$JSON" 2>/dev/null || true)
-target="$(service prometheus-token '[v["target"] for v in s.get("volumes", [])][0]' | tr -d '"')"
-write_token() {
-  ((${#writer[@]} > 0)) && [[ -n "$target" ]] || return 1
-  "$REAL_DOCKER" run --rm --pull never --network none --user 0 -e METRICS_TOKEN="$1" \
-    -v "$VOLUME:$target" --entrypoint "${writer[0]}" "$PROM_IMAGE" "${writer[@]:1}" >/dev/null 2>&1
-}
-# read_as USER COMMAND: run COMMAND in the Prometheus image with the volume mounted as Prometheus does.
-read_as() {
-  "$REAL_DOCKER" run --rm --pull never --network none --user "$1" \
-    -v "$VOLUME:/run/secrets:ro" --entrypoint /bin/sh "$PROM_IMAGE" -c "$2" 2>/dev/null || true
-}
-first_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-second_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-if ((${#writer[@]} > 0)) && [[ -n "$target" ]] && write_token "$first_token"; then
-  pass "rule 11: the token writer runs and exits 0"
-else
-  fail "rule 11: the token writer runs and exits 0"
-fi
-check "rule 11: the file belongs to nobody (65534) with mode 400" "65534:65534 400" \
-  "$(read_as 65534 "stat -c '%u:%g %a' $SECRET_PATH")"
-if [[ "$(read_as 65534 "cat $SECRET_PATH")" == "$first_token" ]]; then
-  pass "rule 11: Prometheus's user reads exactly the token (no newline)"
-else
-  fail "rule 11: Prometheus's user reads exactly the token (no newline)"
-fi
-if [[ -z "$(read_as 1000 "cat $SECRET_PATH")" ]]; then
-  pass "rule 11: another user cannot read the file"
-else
-  fail "rule 11: another user cannot read the file"
-fi
-write_token "$second_token" || true
-if [[ "$(read_as 65534 "cat $SECRET_PATH")" == "$second_token" ]]; then
-  pass "rule 12: running the writer again (the next ./dev.sh up) puts in a changed token"
-else
-  fail "rule 12: running the writer again (the next ./dev.sh up) puts in a changed token"
-fi
 
 # ---- rule 10: prometheus.yml names only the file ----
 jobs="$(grep -c 'job_name:' "$PROM_YML" || true)"
@@ -221,26 +156,24 @@ if grep -qE '^ *(credentials|bearer_token|password):' "$PROM_YML"; then
 else
   pass "rule 10: prometheus.yml holds no token, password or credentials value"
 fi
-# Against this machine's real tokens too, if there is an .env (values are never printed).
+# Against this machine's real tokens too, if there are any (values are never printed).
 leaked=0
-if [[ -f .env ]]; then
-  for name in ROUTES_TOKEN METRICS_TOKEN ADMIN_TOKEN; do
-    token="$(grep "^$name=" .env | cut -d= -f2- || true)"
-    if [[ -n "$token" ]] && grep -rqF -- "$token" deploy/compose/prometheus; then leaked=1; fi
-  done
-fi
+for name in routes_token metrics_token admin_token; do
+  token="$(cat "secrets/$name" 2>/dev/null || true)"
+  if [[ -n "$token" ]] && grep -rqF -- "$token" deploy/compose/prometheus; then leaked=1; fi
+done
 if ((leaked)); then
-  fail "rule 10: no token from .env is in the Prometheus config folder"
+  fail "rule 10: no token from secrets/ is in the Prometheus config folder"
 else
-  pass "rule 10: no token from .env is in the Prometheus config folder"
+  pass "rule 10: no token from secrets/ is in the Prometheus config folder"
 fi
 
-# ---- rule 15: monitoring.sh sends METRICS_TOKEN from .env, in a header file, not on the command line ----
-if grep -q "^METRICS_TOKEN=\|'\^METRICS_TOKEN='" tests/e2e/monitoring.sh &&
+# ---- rule 15: monitoring.sh sends the metrics token from secrets/, in a header file, not on the command line ----
+if grep -q 'secrets/metrics_token' tests/e2e/monitoring.sh &&
   grep -q -- '-H @' tests/e2e/monitoring.sh && ! grep -qE 'Bearer \$' tests/e2e/monitoring.sh; then
-  pass "rule 15: monitoring.sh reads METRICS_TOKEN from .env and sends it from a file"
+  pass "rule 15: monitoring.sh reads secrets/metrics_token and sends it from a file"
 else
-  fail "rule 15: monitoring.sh reads METRICS_TOKEN from .env and sends it from a file"
+  fail "rule 15: monitoring.sh reads secrets/metrics_token and sends it from a file"
 fi
 
 # ---- rule 19: known limits ----

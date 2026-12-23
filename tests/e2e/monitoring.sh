@@ -6,10 +6,10 @@
 # Phase 5 step 3 rules 7, 12 and 15 (they replace step 6 rule 1's open /metrics).
 # Step 5 needs one streamed chat since the gateway started: run tests/e2e/smoke.sh first.
 # It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
-# It reads the Grafana password and METRICS_TOKEN from .env but never prints them. The token is
-# sent from a header file (mode 600, deleted at the end), never on a command line. It makes one failed Grafana login
-# (admin/admin); Grafana locks a user after 5 failed logins in 5 minutes, so do not run it
-# more than 4 times in a row.
+# It reads the Grafana password and the metrics token from secrets/ (Phase 5 step 5) but never
+# prints them. The token is sent from a header file (mode 600, deleted at the end), never on a
+# command line. It makes one failed Grafana login (admin/admin); Grafana locks a user after 5
+# failed logins in 5 minutes, so do not run it more than 4 times in a row.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -32,9 +32,9 @@ trap cleanup EXIT
 METRICS_HEADER="$TMP/metrics-header"
 (
   umask 077
-  printf 'Authorization: Bearer %s\n' "$(grep '^METRICS_TOKEN=' .env 2>/dev/null | cut -d= -f2- || true)" >"$METRICS_HEADER"
+  printf 'Authorization: Bearer %s\n' "$(cat secrets/metrics_token 2>/dev/null || true)" >"$METRICS_HEADER"
 )
-# mcurl ARGS...: curl with METRICS_TOKEN.
+# mcurl ARGS...: curl with the metrics token.
 mcurl() { curl -H @"$METRICS_HEADER" "$@"; }
 
 pass() { echo "PASS  $1"; }
@@ -186,7 +186,7 @@ check "step 7 rule 11: firing alerts can be listed (the ALERTS series)" "success
 if [[ -z "$(container grafana)" ]]; then
   fail "step 3: no grafana container; run ./dev.sh up first"
 else
-  GRAFANA_PW="$(grep '^GRAFANA_ADMIN_PASSWORD=' .env | cut -d= -f2- || true)"
+  GRAFANA_PW="$(cat secrets/grafana_admin_password 2>/dev/null || true)"
   # Logs in as admin without the password ever being on a command line.
   gcurl() { curl -s --max-time 10 --netrc-file <(printf 'machine 127.0.0.1 login admin password %s\n' "$GRAFANA_PW") "$@"; }
   # json EXPRESSION: evaluates EXPRESSION on the JSON read from stdin (as "d").
@@ -200,9 +200,9 @@ else
     "$(docker inspect -f '{{.State.Health.Status}}' "$(container grafana)")"
 
   if [[ -n "$GRAFANA_PW" ]]; then
-    pass "step 3 rule 5: .env has a GRAFANA_ADMIN_PASSWORD"
+    pass "step 3 rule 5: secrets/grafana_admin_password is there"
   else
-    fail "step 3 rule 5: .env has a GRAFANA_ADMIN_PASSWORD"
+    fail "step 3 rule 5: secrets/grafana_admin_password is there"
   fi
   if [[ -n "$GRAFANA_PW" ]] && ! git grep -qF -- "$GRAFANA_PW"; then
     pass "step 3 rule 4: the real password is in no committed file"
@@ -210,7 +210,7 @@ else
     fail "step 3 rule 4: the real password is in no committed file"
   fi
 
-  check "step 3 rule 3: admin logs in with the .env password" "200" \
+  check "step 3 rule 3: admin logs in with the password from secrets/" "200" \
     "$(gcurl -o /dev/null -w '%{http_code}' "$GRAFANA/api/user")"
   check "step 3 rule 3: admin/admin is refused" "401" \
     "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -u admin:admin "$GRAFANA/api/user")"

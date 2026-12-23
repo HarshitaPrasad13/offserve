@@ -1,5 +1,10 @@
 from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+from controlplane.core.secret_files import SecretFiles
+
+# Settings that may come from files named by CONTROLPLANE_<NAME>_FILE (Phase 5 step 5).
+SECRET_SETTINGS = ("admin_token", "routes_token", "metrics_token")
 
 
 class DatabaseSettings(BaseSettings):
@@ -9,6 +14,21 @@ class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CONTROLPLANE_", hide_input_in_errors=True)
 
     database_url: str
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # Secret files win over plain environment variables. Only the fields this class has:
+        # DatabaseSettings never reads the token files.
+        names = tuple(name for name in SECRET_SETTINGS if name in settings_cls.model_fields)
+        files = SecretFiles(settings_cls, "CONTROLPLANE_", names)
+        return init_settings, files, env_settings, dotenv_settings, file_secret_settings
 
 
 class Settings(DatabaseSettings):

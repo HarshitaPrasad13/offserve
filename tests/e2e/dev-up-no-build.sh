@@ -51,11 +51,17 @@ cp dev.sh "$TMP/run/dev.sh"
 # The Compose file's build folders are found next to it, as in the real project.
 ln -s "$ROOT/deploy" "$ROOT/gateway" "$ROOT/controlplane" "$TMP/run/"
 
-# fresh_env: a scratch .env with dummy values, without a Grafana password (rule 2).
+# fresh_env: a scratch .env (settings) and secrets/ with dummy values, without a Grafana
+# password (rule 2). Secrets are files since Phase 5 step 5.
 fresh_env() {
-  printf 'POSTGRES_PASSWORD=x\nGATEWAY_DB_PASSWORD=x\nADMIN_TOKEN=%s\nMODELS_DIR=%s\n' \
-    "$(printf 'a%.0s' {1..32})" "$TMP" >"$TMP/run/.env"
+  printf 'MODELS_DIR=%s\n' "$TMP" >"$TMP/run/.env"
   chmod 600 "$TMP/run/.env"
+  rm -rf "$TMP/run/secrets"
+  mkdir -m 700 "$TMP/run/secrets"
+  for name in postgres_password gateway_db_password controlplane_db_password admin_token \
+    routes_token metrics_token; do
+    (umask 077; printf 'dummy-%s-%s' "$name" "$(printf 'a%.0s' {1..32})" >"$TMP/run/secrets/$name")
+  done
 }
 
 # devsh ARGS...: runs the scratch dev.sh; sets OUT, ERR and CODE, and fills docker.log.
@@ -116,7 +122,7 @@ else
   fail "rule 8: all six images are checked (not checked: ${missing_checks[*]})"
 fi
 
-if [[ "$OUT" == *"Added a random GRAFANA_ADMIN_PASSWORD to .env"* && "$OUT" == *"offserve is up."* &&
+if [[ "$OUT" == *"Added a random secrets/grafana_admin_password"* && "$OUT" == *"offserve is up."* &&
   "$OUT" == *"Grafana:              http://127.0.0.1:3000"* ]]; then
   pass "rule 2: same password step, wait and addresses as ./dev.sh up"
 else
@@ -151,8 +157,8 @@ check_reload "plain ./dev.sh up"
 # ---- unknown option ----
 fresh_env
 devsh up --fast
-if [[ "$CODE" == 1 && "$ERR" == *"Usage: ./dev.sh <command>"* && ! -s "$TMP/docker.log" ]] &&
-  ! grep -q GRAFANA_ADMIN_PASSWORD "$TMP/run/.env"; then
+if [[ "$CODE" == 1 && "$ERR" == *"Usage: ./dev.sh <command>"* && ! -s "$TMP/docker.log" &&
+  ! -e "$TMP/run/secrets/grafana_admin_password" ]]; then
   pass "rule 5: unknown option prints usage to stderr, exit 1, nothing starts"
 else
   fail "rule 5: unknown option prints usage to stderr, exit 1, nothing starts (exit $CODE)"
