@@ -6,6 +6,84 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Offline bundle build (Phase 6, step 2)
+
+**Date and time:** 2026-12-23 20:36 IST
+
+### What the user wanted
+A site with no internet at all must be able to receive offserve as one file and install it. The
+user wanted a command that packs everything needed into one archive: every pinned image, the three
+models (so rollouts and the eval gate can be shown at the site), the eval datasets, the compose
+files, the scripts, the CLI with all its Python packages, the Trivy scanner and its database, and a
+list of SHA-256 checksums of every file. The bundle must never contain secrets, certificates,
+`.env`, CLI logins, reports, scratch files or private keys.
+
+### Agreed rules
+1. `./dev.sh bundle --version X.Y.Z` writes `offserve-X.Y.Z.tar` to `~/offserve-bundles/`, or to `--out DIR`. A missing or malformed version (anything not like `1.0.0` or `1.0.0-rc.1`) stops with exit 2. (you: `./dev.sh bundle`; standard: SemVer 2.0.0; suggestion: a bundle kept outside the repo can never be committed)
+2. It never overwrites: if that file already exists, it stops with exit 2 and asks you to remove it or pick another version. (you: ask before deleting)
+3. `--plan` writes nothing. It prints every item with its size, the expected bundle size and the free space at the output folder. (you: size and free space before building)
+4. Before writing anything it checks there's at least twice the expected size plus 2 GB free. Otherwise it stops and shows both numbers. (suggestion: staging folder plus archive)
+5. It never downloads anything and never pulls an image. Anything missing stops it with the exact command that fetches it, for example `docker pull NAME@DIGEST` or `./dev.sh bundle --fetch-wheels`. (you: ask before downloads)
+6. Everything that goes in is listed in a checked-in file, `bundle/inventory.toml`: each image with its tag and digest, each model file with name:version, size, SHA-256 and licence, and the CLI's wheels as pinned in `cli/uv.lock`. The builder reads only this list. If anything on this machine differs from it, it stops and names the item. (standard: build-plan step 7.1)
+7. Images: postgres, prometheus, grafana, llama.cpp, python, and our gateway, controlplane and migrate, all in one gzip-compressed `docker save` archive. Third-party images are pinned by registry digest; ours by image ID, tagged `offserve-*:X.Y.Z` in the bundle. vLLM is left out, and `bundle.json` says so. Changed by the user: the build stops (exit 2) if our three images were not built from the current commit, and the message says to commit and run `./dev.sh up` first. (you)
+8. Models: the three GGUF files for `qwen3-0.6b-gguf` versions 1, 2 and 3, plus `models.json` (name, version, file, size, SHA-256, licence). The fake model and `qwen3-0.6b-gguf-b` are left out. (you)
+9. Files: every git-tracked file at the current commit, taken with `git archive HEAD`, never the working folder. Changed by the user: the build stops (exit 2) if tracked files have uncommitted changes, with a message to commit and run `./dev.sh up` first. `--allow-dirty` overrides this check and rule 7's, for testing only, and `bundle.json` then records `"dirty": true`. The live-check bundle must not use it. (you; suggestion: git-ignored secrets and scratch files can't be in HEAD)
+10. CLI: the 15 dependency wheels from `cli/uv.lock`, each SHA-256-checked against the lock, plus a ready-to-run `bin/platform`, a Python zip app that needs only `python3` 3.12. (you; standard: hashes from the lock file; suggestion: Ubuntu 24.04 ships python3.12 but not pip or venv)
+11. `./dev.sh bundle --fetch-wheels` needs internet. It downloads those 15 wheels once into `~/.cache/offserve-bundle/wheels/`, keeps only those whose SHA-256 matches the lock, and changes nothing else. (suggestion)
+12. Trivy is in by default: its image (by digest) and its database, with the database date in `bundle.json` and printed at the end. `--no-trivy` leaves both out. A database older than 7 days gives a warning, not a stop. (you)
+13. `MANIFEST`, in `sha256sum` format, lists every file in the bundle with its SHA-256, and `sha256sum -c MANIFEST` passes inside the unpacked bundle. `bundle.json` records the version, git commit, build time, every file's size, every image's tag, digest and ID, the models and the Trivy date. (you; standard: GNU coreutils `sha256sum` format)
+14. A forbidden-content check runs before packing. It stops with exit 1 and writes nothing if any staged path is in `secrets/`, `certs/` or `reports/`; a `.env` file (only `.env.example` is allowed); CLI credentials (`credentials.json`, `.offserve-test/`, `*.pw`); a scratch file (`.venv`, `__pycache__`, `.ruff_cache`, `.pytest_cache`, `.trivy-cache`, `*.partial`); or any file containing a private-key marker, or named `*.key`. It names the file. (you)
+15. A Trivy secret scan runs offline over the staged files and inside every image before packing. Any finding stops the build and names the file and the rule. Changed by the user: the only allowed finding is `/etc/ssl/private/ssl-cert-snakeoil.key` in the postgres image, matched by its SHA-256 as well, and listed in `bundle.json`; anything else stops the build. (you)
+16. The outer archive is a plain `.tar`. It's written as `NAME.tar.partial` and renamed only once complete. A failure or Ctrl-C removes the partial file and the staging folder. (suggestion: never leave a half-written bundle that looks whole)
+17. At the end it prints the bundle path, size and SHA-256, and the Trivy database date. It prints no secret. (suggestion)
+18. Tests: `tests/e2e/bundle-config.sh` runs offline and in CI, builds a tiny bundle from stand-ins and checks rules 1 to 17; the live check builds the real bundle and runs `sha256sum -c`. (suggestion)
+19. `./dev.sh up` and every existing feature work as before. The bundle starts no services and adds no metrics. (you)
+
+### What changed
+There is a new command that packs offserve into one file for a site without internet:
+
+```
+./dev.sh bundle --fetch-wheels                    # once, with internet: the CLI's Python packages
+./dev.sh bundle --version 1.0.0-rc.1 --plan       # what would go in, its size, the free space
+./dev.sh bundle --version 1.0.0-rc.1              # builds ~/offserve-bundles/offserve-1.0.0-rc.1.tar
+./dev.sh bundle --version 1.0.0-rc.1 --no-trivy   # the same without the scanner (about 220 MB less)
+```
+
+The bundle is a plain tar archive (one file that holds many files) of about 2.8 GB. Inside it:
+the container images (the packaged programs Docker runs) in one compressed archive, the three
+model files, every file of the project at the current commit, the admin CLI as one program that
+needs only Python 3.12, the scanner and its database, `bundle.json` (a description of everything
+inside) and `MANIFEST` (a SHA-256 checksum, a fingerprint, of every file, so a changed or damaged
+file can be found with `sha256sum -c MANIFEST`).
+
+What may go in is written down in `bundle/inventory.toml`, with an exact fingerprint (digest or
+SHA-256) for every image and model. If anything on the machine differs, the build stops and says
+what. It also stops if the project has uncommitted changes, or if our own images were built from
+an older commit: `./dev.sh up` now labels each of our images with the commit it was built from.
+So the order is: commit, `./dev.sh up`, then `./dev.sh bundle`. The build never downloads anything;
+only `--fetch-wheels` uses the internet, and it keeps a package only if its fingerprint matches the
+lock file.
+
+Before packing, two safety checks run: one refuses any file that looks like a secret, a certificate,
+a report, a login, a scratch file or a private key, and Trivy's secret scan looks through all the
+files and inside every image. The one allowed finding is Debian's placeholder key in the Postgres
+image, checked by its exact fingerprint. The archive is written under a temporary name and renamed
+only when complete, so a stopped build never leaves something that looks like a finished bundle.
+
+A trial build on this laptop (with `--allow-dirty`, before this change was committed) took 4 min
+51 s and gave a 2.8 GB bundle whose 342 files all matched `MANIFEST`; its `bin/platform` ran on
+Python 3.12 with nothing installed.
+
+### Files changed
+- `bundle/build.py`: the new bundle builder (checks, packing, forbidden-content check, secret scan, manifest).
+- `bundle/inventory.toml`: the list of everything the bundle carries, with digests, sizes and SHA-256 hashes, and the one allowed secret.
+- `dev.sh`: the new `bundle` command and its help lines; `./dev.sh up` now passes the current commit to the image build.
+- `deploy/compose/compose.yaml`: our three images get the label `offserve.git-commit` when they are built.
+- `tests/e2e/bundle-config.sh`: checks rules 1 to 19 offline, with stand-ins for Docker and Trivy.
+- `.github/workflows/ci.yaml`: runs the new check in CI.
+- `docs/known-limits.md`: new limits (rebuild after each commit, version tags left on the machine, no vLLM, the CLI needs Python 3.12, the size is an estimate).
+- `docs/inventory.md`: the bundle's measured sizes and build time.
+
 ## The chat example's test passes on newer Python too
 
 **Date and time:** 2026-12-23 19:36 IST

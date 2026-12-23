@@ -71,14 +71,34 @@ Usage: ./dev.sh <command>
                   (offline; exits 1 if something blocks)
   scan --update-db
                   download the scanner and its vulnerability database first (internet)
+  bundle --version X.Y.Z [--out DIR] [--plan] [--no-trivy] [--allow-dirty]
+                  build the offline bundle offserve-X.Y.Z.tar (in ~/offserve-bundles) from
+                  the current commit; never downloads; --plan only shows what goes in
+  bundle --fetch-wheels
+                  download the CLI's Python wheels once (internet), checked against cli/uv.lock
 
 Secrets (files in secrets/): ${SECRETS[*]}
 EOF
 }
 
 compose() {
-  DOCKER_GID="${DOCKER_GID:-$(docker_socket_group)}" \
+  DOCKER_GID="${DOCKER_GID:-$(docker_socket_group)}" OFFSERVE_GIT_COMMIT="$(git_commit_stamp)" \
     docker compose -p offserve -f deploy/compose/compose.yaml --env-file .env "$@"
+}
+
+# The commit our images are built from (Phase 6 step 2), stamped on them as the label
+# offserve.git-commit: ./dev.sh bundle packs them only if it is the current commit. "-dirty"
+# when the gateway/ or controlplane/ folders (the images' sources) have uncommitted changes.
+git_commit_stamp() {
+  local commit
+  commit="$(git rev-parse HEAD 2>/dev/null)" || {
+    echo unknown
+    return
+  }
+  if [[ -n "$(git status --porcelain --untracked-files=all -- gateway controlplane 2>/dev/null)" ]]; then
+    commit="$commit-dirty"
+  fi
+  echo "$commit"
 }
 
 # The group that owns the Docker socket as containers see it. The control plane runs as a
@@ -981,6 +1001,7 @@ case "${1:-}" in
   rotate) shift; cmd_rotate "$@" ;;
   certs) cmd_certs ;;
   scan) shift; cmd_scan "$@" ;;
+  bundle) shift; exec python3 bundle/build.py "$@" ;;
   -h | --help | help | "") usage ;;
   *)
     usage >&2

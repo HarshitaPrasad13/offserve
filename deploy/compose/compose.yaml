@@ -133,7 +133,11 @@ services:
     restart: unless-stopped
 
   migrate:
-    build: ../../controlplane
+    build:
+      context: ../../controlplane
+      # The commit it was built from (./dev.sh sets it; Phase 6 step 2): ./dev.sh bundle checks it.
+      labels:
+        offserve.git-commit: ${OFFSERVE_GIT_COMMIT:-unknown}
     command: ["alembic", "upgrade", "head"]
     user: "10001:10001"
     networks: [backend]
@@ -159,7 +163,11 @@ services:
     restart: "no"
 
   controlplane:
-    build: ../../controlplane
+    build:
+      context: ../../controlplane
+      # The commit it was built from (./dev.sh sets it; Phase 6 step 2): ./dev.sh bundle checks it.
+      labels:
+        offserve.git-commit: ${OFFSERVE_GIT_COMMIT:-unknown}
     # HTTPS only, with its own certificate and key (Phase 5 step 6).
     command:
       - uvicorn
@@ -238,7 +246,11 @@ services:
     restart: unless-stopped
 
   gateway:
-    build: ../../gateway
+    build:
+      context: ../../gateway
+      # The commit it was built from (./dev.sh sets it; Phase 6 step 2): ./dev.sh bundle checks it.
+      labels:
+        offserve.git-commit: ${OFFSERVE_GIT_COMMIT:-unknown}
     # HTTPS only, with its own certificate and key (Phase 5 step 6). One worker, no access log,
     # as in its image.
     command:

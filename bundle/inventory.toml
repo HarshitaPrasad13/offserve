@@ -1,0 +1,94 @@
+# Everything the offline bundle carries (Phase 6 step 2; build-plan step 7.1). ./dev.sh bundle
+# reads only this list, and stops if anything on this machine differs from it: an image with
+# another digest, a model file with another SHA-256, a wheel that differs from cli/uv.lock.
+# Changing a pinned version means changing it here (and in the place that uses it) in one commit.
+
+# ---- images from registries, pinned by digest (the digest Docker shows in RepoDigests) ----
+[[image]]
+ref = "postgres:17.11-bookworm"
+digest = "sha256:665dc7b37ac52a17e298511414c21d23ffa4e6a6ef6225b3e5d59c7afb35e994"
+used_for = "the platform's database"
+
+[[image]]
+ref = "prom/prometheus:v3.17.0"
+digest = "sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c"
+used_for = "Prometheus, and the secrets service's small shell"
+
+[[image]]
+ref = "grafana/grafana:13.4.0"
+digest = "sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2"
+used_for = "Grafana dashboards"
+
+[[image]]
+ref = "ghcr.io/ggml-org/llama.cpp:server-b11977"
+digest = "sha256:01c2bc28d51291536df2ccebe5c6af1cdec9ea9b2bd98ac59556408caf96d3f8"
+used_for = "runs GGUF models on the CPU"
+
+[[image]]
+ref = "python:3.12.16-slim-bookworm"
+digest = "sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+used_for = "the fake engine (rollout tests) and the zero-outbound test's watcher"
+
+# ---- our own images, built by ./dev.sh up from the current commit (label offserve.git-commit) ----
+[[own_image]]
+name = "offserve-gateway"
+
+[[own_image]]
+name = "offserve-controlplane"
+
+[[own_image]]
+name = "offserve-migrate"
+
+# ---- left out on purpose (bundle.json lists them) ----
+[[excluded_image]]
+ref = "vllm/vllm-openai:v0.33.0"
+reason = "needs an NVIDIA GPU; not on the machine that builds the bundle"
+
+# ---- model files, relative to MODELS_DIR in .env ----
+[[model]]
+name = "qwen3-0.6b-gguf"
+version = 1
+file = "qwen3-0.6b-gguf/Qwen3-0.6B-Q8_0.gguf"
+size = 639446688
+sha256 = "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+license = "apache-2.0"
+source = "Hugging Face Qwen/Qwen3-0.6B-GGUF"
+
+[[model]]
+name = "qwen3-0.6b-gguf"
+version = 2
+file = "qwen3-0.6b-gguf/Qwen3-0.6B-Q4_K_M.gguf"
+size = 396705472
+sha256 = "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"
+license = "apache-2.0"
+source = "Hugging Face unsloth/Qwen3-0.6B-GGUF"
+
+[[model]]
+name = "qwen3-0.6b-gguf"
+version = 3
+file = "qwen3-0.6b-gguf/Qwen3-0.6B-Q2_K.gguf"
+size = 296238784
+sha256 = "26d035ea15c4a2853e8d20ffc56a76f6164e17dbb6c9e532c5766700c404519d"
+license = "apache-2.0"
+source = "Hugging Face unsloth/Qwen3-0.6B-GGUF"
+
+# ---- the CLI's dependencies: the runtime wheels pinned (with SHA-256) in this lock file ----
+[wheels]
+lock = "cli/uv.lock"
+project = "platform-cli"
+
+# ---- the scanner: used for the bundle's secret scan always; packed unless --no-trivy ----
+[trivy]
+image = "aquasec/trivy:0.77.0"
+digest = "sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+volume = "offserve_trivy-cache"
+# The database compressed, for the expected size only: 154.7 MB measured on 2026-12-23 (it is
+# 1.97 GB unpacked).
+db_estimate_bytes = 160000000
+
+# ---- the only secret the scan may find (rule 15): matched by image, path and SHA-256 ----
+[[secret_exception]]
+image = "postgres:17.11-bookworm"
+path = "/etc/ssl/private/ssl-cert-snakeoil.key"
+sha256 = "91959b964bdada2399583292b8940ce0ffa614440ac5b361c9d6efc9eeaea9e8"
+reason = "Debian's placeholder TLS key, made when the image was built and the same in every copy of it; Postgres here does not use TLS"

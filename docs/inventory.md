@@ -47,6 +47,25 @@ already fresh, 8 images on this machine plus the git files) took 1 min 34 s; its
 | `~/models/qwen3-0.6b-gguf/Qwen3-0.6B-Q4_K_M.gguf` (from Hugging Face `unsloth/Qwen3-0.6B-GGUF`, downloaded 2026-12-22 for Phase 4: version 2, the "good" new version) | 396,705,472 bytes (378.3 MiB) | `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` (matches the hash Hugging Face shows) |
 | `~/models/qwen3-0.6b-gguf/Qwen3-0.6B-Q2_K.gguf` (from Hugging Face `unsloth/Qwen3-0.6B-GGUF`, downloaded 2026-12-22 for Phase 4: version 3, the "bad" new version) | 296,238,784 bytes (282.5 MiB) | `26d035ea15c4a2853e8d20ffc56a76f6164e17dbb6c9e532c5766700c404519d` (matches the hash Hugging Face shows) |
 
+## The offline bundle (Phase 6 step 2)
+
+Measured on 2026-12-23 with a trial bundle (`--allow-dirty`, all three models, Trivy included).
+What goes in is listed in `bundle/inventory.toml`.
+
+| What | Size in the bundle |
+| --- | --- |
+| `images/images.tar.gz`: postgres, prometheus, grafana, llama.cpp, python, gateway, controlplane, migrate (5.9 GB on disk) | 1,242.5 MB |
+| The three model files (`qwen3-0.6b-gguf` versions 1, 2 and 3) | 1,332.4 MB |
+| `trivy/trivy-db.tar.gz` (the 1.97 GB database) | 154.7 MB |
+| `trivy/trivy-image.tar.gz` | 66.8 MB |
+| `bin/platform` (the CLI as a zip app) and 15 wheels (2.4 MB) | 11.3 MB |
+| Repository files at the commit (318 files) | 1.9 MB |
+| **Whole bundle** | **2.8 GB (2,809,937,920 bytes)** |
+
+Building it took 4 min 51 s (the secret scan of 9 images, then saving and compressing them).
+The CLI's wheels were downloaded once with `./dev.sh bundle --fetch-wheels` (15 files, 2.4 MB, from
+files.pythonhosted.org) into `~/.cache/offserve-bundle/wheels/`.
+
 ## Measured numbers
 
 All on the hardware above, with the model deployed with the default `--max-model-len` 2048.
