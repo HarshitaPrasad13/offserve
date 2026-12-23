@@ -24,18 +24,38 @@ fail() {
 
 KEY="sk-os-madeupkeyforthechatexample0123456789"
 
-# A throwaway CA and a certificate for 127.0.0.1, and another CA nobody trusts here.
+# A throwaway CA and a certificate for 127.0.0.1, and another CA nobody trusts here. Every
+# extension is written out here (no distro openssl.cnf defaults), so the certificates pass the
+# strict checks of Python 3.13+ with any OpenSSL: the CA has keyUsage keyCertSign (RFC 5280)
+# and the server certificate an authority key identifier.
 (
   umask 077
   cd "$TMP"
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -subj /CN=test-ca \
-    -days 2 -addext basicConstraints=critical,CA:TRUE -out ca.crt 2>/dev/null
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout other.key -subj /CN=other \
-    -days 2 -out other.crt 2>/dev/null
-  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout server.key -subj /CN=gw \
-    -out server.csr 2>/dev/null
-  printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' >ext
-  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -days 2 -extfile ext -out server.crt 2>/dev/null
+  cat >ca.cnf <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = ca
+[dn]
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+  cat >server.ext <<'EOF'
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+EOF
+  openssl req -x509 -config ca.cnf -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key \
+    -subj /CN=test-ca -days 2 -out ca.crt 2>/dev/null
+  openssl req -x509 -config ca.cnf -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout other.key \
+    -subj /CN=other -days 2 -out other.crt 2>/dev/null
+  openssl req -new -config ca.cnf -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout server.key \
+    -subj /CN=gw -out server.csr 2>/dev/null
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -days 2 -extfile server.ext -out server.crt 2>/dev/null
 )
 
 # The stand-in gateway. $TMP/models holds what /v1/models answers: model names, one per
@@ -95,6 +115,27 @@ python3 "$TMP/gateway.py" "$TMP" "$KEY" &
 SERVER_PID=$!
 for _ in $(seq 50); do [[ -s "$TMP/port" ]] && break; sleep 0.1; done
 URL="https://127.0.0.1:$(cat "$TMP/port")/v1"
+
+# ---- the stand-in's certificates pass strict checks ----
+# Python 3.13 and newer check certificates strictly by default (VERIFY_X509_STRICT), and uv may
+# run chat.py on any Python from 3.12 up. A client with strict checks turned on explicitly (any
+# Python) must trust the stand-in, or every check below fails for a reason that is not chat.py's.
+strict="$(python3 -c '
+import socket, ssl, sys
+context = ssl.create_default_context(cafile=sys.argv[1])
+context.verify_flags |= ssl.VERIFY_X509_STRICT
+try:
+    with socket.create_connection(("127.0.0.1", int(sys.argv[2])), timeout=5) as raw:
+        with context.wrap_socket(raw, server_hostname="127.0.0.1"):
+            print("trusted")
+except ssl.SSLCertVerificationError as exc:
+    print(exc.verify_message)' "$TMP/ca.crt" "$(cat "$TMP/port")" 2>&1)"
+if [[ "$strict" == trusted ]]; then
+  pass "the stand-in gateway's certificate passes strict checks (Python 3.13+ default)"
+else
+  fail "the stand-in gateway's certificate passes strict checks (Python 3.13+ default) (got: $strict)"
+fi
+: >"$TMP/requests"
 
 # chat [VAR=VALUE...]: runs the real chat.py against the stand-in; sets OUT and CODE.
 chat() {

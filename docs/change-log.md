@@ -6,6 +6,33 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## The chat example's test passes on newer Python too
+
+**Date and time:** 2026-12-23 19:36 IST
+
+### What the user wanted
+CI (the automatic checks GitHub runs on every push) failed at the step that tests
+`examples/chat.py`: almost every check said "the gateway's certificate is not trusted". The user
+wanted it fixed, in the test or CI only unless `chat.py` itself was wrong.
+
+### What changed
+Nothing changed in offserve itself, so this change had no rules list: `chat.py` and the real local
+CA made by `./dev.sh` were already right (the real certificates pass the strict check below).
+
+The test runs the real `chat.py` against a small stand-in gateway with a throwaway certificate
+authority (CA: the file that vouches for the gateway's certificate). Those throwaway certificates
+took some of their details from each machine's OpenSSL settings, and the CA was missing one field,
+"key usage", which says it may sign certificates. Python 3.13 and newer check certificates
+strictly by default and refuse such a CA. On this laptop `uv` ran `chat.py` on Python 3.12, which
+does not check that, so the test passed here; in CI it ran on a newer Python and failed.
+
+Now the test writes every certificate field itself, with no machine defaults, and it first checks
+that a client with Python's strict checks turned on trusts the stand-in gateway. If that ever
+breaks again, the test says so in one line instead of failing every other check.
+
+### Files changed
+- `tests/e2e/chat-example.sh`: the throwaway certificates now carry every field strict checks need, and a new first check proves a strict client trusts them.
+
 ## Zero-outbound test (Phase 6, step 1)
 
 **Date and time:** 2026-12-23 16:24 IST
