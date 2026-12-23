@@ -3,6 +3,7 @@
 
     ./dev.sh bundle --version X.Y.Z [--out DIR] [--plan] [--no-trivy] [--allow-dirty]
     ./dev.sh bundle --fetch-wheels
+    ./dev.sh bundle --fetch-cosign
 
 The bundle is one plain tar file, offserve-X.Y.Z.tar (in ~/offserve-bundles unless --out),
 holding one folder offserve-X.Y.Z/ with:
@@ -18,10 +19,11 @@ holding one folder offserve-X.Y.Z/ with:
 
 Everything that goes in is listed in bundle/inventory.toml; anything on this machine that differs
 from it stops the build. The build never downloads anything and never pulls an image; only
---fetch-wheels uses the internet. Before packing, it refuses secrets, certificates, reports,
-.env files, credentials, scratch files and private keys, and runs Trivy's secret scan (offline) on
-the files and on every image. The bundle is written as NAME.tar.partial and renamed when
-complete; a failure or Ctrl-C removes the partial file and the staging folder.
+--fetch-wheels and --fetch-cosign use the internet. Before packing, it refuses secrets,
+certificates, reports, .env files, credentials, scratch files and private keys, and runs Trivy's
+secret scan (offline) on the files and on every image. The bundle is written as
+NAME.tar.partial and renamed when complete; a failure or Ctrl-C removes the partial file and the
+staging folder. The bundle is signed afterwards, by ./dev.sh sign (bundle/sign.py).
 
 Exit codes: 0 done; 1 the build failed (forbidden content, a secret, a command failed);
 2 it did not start (bad arguments, something missing or different, uncommitted changes, too
@@ -74,6 +76,7 @@ FORBIDDEN_FOLDERS = {
     ".ruff_cache",
     ".pytest_cache",
     ".trivy-cache",
+    ".offserve-signing",
 }
 # Built from two parts, so this file does not itself contain the marker it looks for.
 PRIVATE_KEY = b"PRIVATE" + b" KEY-----"
@@ -172,6 +175,41 @@ def cache_dir() -> Path:
     return Path(
         os.environ.get("OFFSERVE_BUNDLE_CACHE") or Path.home() / ".cache" / "offserve-bundle"
     )
+
+
+def cosign_file(inventory: dict) -> Path:
+    """Where the pinned cosign is kept: the cache folder, as cosign-VERSION."""
+    return cache_dir() / f"cosign-{inventory['cosign']['version'].removeprefix('v')}"
+
+
+def fetch_cosign(inventory: dict) -> int:
+    """Step 3 rule 1: download the pinned cosign once; keep it only if its SHA-256 matches."""
+    pin = inventory["cosign"]
+    target = cosign_file(inventory)
+    line = f"cosign {pin['version']} ({human(pin['size'])})"
+    if target.exists() and sha256_file(target) == pin["sha256"]:
+        say(f"{line}: already here, {target}")
+        return 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".download")
+    try:
+        with urllib.request.urlopen(pin["url"], timeout=60) as answer, open(partial, "wb") as out:
+            shutil.copyfileobj(answer, out)
+    except OSError as exc:
+        partial.unlink(missing_ok=True)
+        print(f"error: {line}: download failed: {exc}", file=sys.stderr)
+        return 1
+    if sha256_file(partial) != pin["sha256"]:
+        partial.unlink()
+        print(
+            f"error: {line}: its SHA-256 does not match bundle/inventory.toml; not kept",
+            file=sys.stderr,
+        )
+        return 1
+    partial.chmod(0o755)
+    partial.rename(target)
+    say(f"{line}: downloaded, SHA-256 checked, {target}")
+    return 0
 
 
 def fetch_wheels(inventory: dict) -> int:
@@ -498,6 +536,8 @@ def forbidden_reason(rel: Path, path: Path) -> str | None:
     ):
         if name.endswith(suffix):
             return why
+    if ".key.revoked-" in name:
+        return "a revoked key file"
     with open(path, "rb") as file:
         tail = b""
         while chunk := file.read(1 << 20):
@@ -877,6 +917,11 @@ def main() -> int:
         action="store_true",
         help="download the CLI's wheels once (internet), checked against cli/uv.lock",
     )
+    parser.add_argument(
+        "--fetch-cosign",
+        action="store_true",
+        help="download cosign, the signing tool, once (internet), checked against its SHA-256",
+    )
     args = parser.parse_args()
     cleanup: list[Path] = []
 
@@ -891,6 +936,8 @@ def main() -> int:
         inventory = tomllib.loads(INVENTORY.read_text())
         if args.fetch_wheels:
             return fetch_wheels(inventory)
+        if args.fetch_cosign:
+            return fetch_cosign(inventory)
         if not args.version:
             raise Stop(2, "give --version X.Y.Z, for example 1.0.0 or 1.0.0-rc.1")
         if not SEMVER.match(args.version):
@@ -931,6 +978,7 @@ def main() -> int:
             "Trivy database: "
             + (plan.db_updated[:10] if plan.db_updated else "left out (--no-trivy)")
         )
+        say(f"Next: sign it with ./dev.sh sign {bundle}")
         return 0
     except Stop as stop:
         print(f"error: {stop}", file=sys.stderr)

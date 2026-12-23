@@ -92,6 +92,8 @@ jobs:
         run: tests/e2e/zero-outbound-config.sh
       - name: "Offline bundle: inventory, refusals, contents, manifest, secret checks (Phase 6 step 2)"
         run: tests/e2e/bundle-config.sh
+      - name: "Bundle signing: key, sign, verifier refusals, rotation (Phase 6 step 3)"
+        run: tests/e2e/signing-config.sh
       - name: Install uv (examples/chat.py runs with it)
         run: |
           curl -LsSf https://astral.sh/uv/0.13.7/install.sh | sh

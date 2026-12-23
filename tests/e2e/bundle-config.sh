@@ -504,6 +504,8 @@ has "rule 17: it prints the bundle's path" "$OUTPUT" "^Bundle: $B$"
 has "rule 17: it prints the bundle's SHA-256" "$OUTPUT" "^SHA-256: $(sha "$B" 2>/dev/null || echo none)$"
 has "rule 17: it prints the bundle's size" "$OUTPUT" '^Size: [0-9.]+ [kMG]?B'
 has "rule 17: it prints the Trivy database date" "$OUTPUT" "^Trivy database: $(date -u -d '-1 day' +%Y-%m-%d)"
+check "step 3 rule 13: its last line says to sign it with ./dev.sh sign" \
+  "Next: sign it with ./dev.sh sign $B" "$(tail -n 1 <<<"$OUTPUT")"
 check "rule 16: no partial file or staging folder is left" 0 "$(leftovers)"
 
 # ---- rule 2: never overwrites ----
@@ -565,6 +567,9 @@ forbidden "a .key file" tls/server.key "key"
 # (The marker is built from two parts, so this test file does not contain it.)
 forbidden "a private key inside any file" docs/example.txt "-----BEGIN EC PRIVATE $(echo KEY)-----"
 forbidden "a scratch folder" cli/__pycache__/main.cpython-312.pyc "x"
+# Phase 6 step 3, rule 3: the signing key's folder and a revoked signing key are refused too.
+forbidden "step 3 rule 3: the signing key folder" .offserve-signing/cosign.pub "public"
+forbidden "step 3 rule 3: a revoked signing key" signing/cosign.key.revoked-2026-12-23 "old"
 
 # ---- rule 15: the Trivy secret scan ----
 printf 'token = "FAKE-SECRET-TOKEN"\n' >"$R/docs.md"

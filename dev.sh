@@ -76,6 +76,15 @@ Usage: ./dev.sh <command>
                   the current commit; never downloads; --plan only shows what goes in
   bundle --fetch-wheels
                   download the CLI's Python wheels once (internet), checked against cli/uv.lock
+  bundle --fetch-cosign
+                  download cosign, the signing tool, once (internet), checked against its SHA-256
+  signing-key init
+                  make the key that signs bundles (asks for its password), in ~/.offserve-signing
+  signing-key rotate
+                  replace a leaked or lost signing key; bundles it signed are refused from then on
+  sign BUNDLE [--resign]
+                  sign a bundle (asks for the key's password) and write its verifier,
+                  offserve-X.verify.sh, next to it; --resign replaces an existing signature
 
 Secrets (files in secrets/): ${SECRETS[*]}
 EOF
@@ -1002,6 +1011,8 @@ case "${1:-}" in
   certs) cmd_certs ;;
   scan) shift; cmd_scan "$@" ;;
   bundle) shift; exec python3 bundle/build.py "$@" ;;
+  signing-key) shift; exec python3 bundle/sign.py signing-key "$@" ;;
+  sign) shift; exec python3 bundle/sign.py sign "$@" ;;
   -h | --help | help | "") usage ;;
   *)
     usage >&2

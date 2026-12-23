@@ -65,7 +65,13 @@ What goes in is listed in `bundle/inventory.toml`.
 Building it took 4 min 51 s (the secret scan of 9 images, then saving and compressing them).
 The first real bundle, `offserve-1.0.0-rc.1.tar` (commit `da12d16`, not dirty), took 6 min 10 s and
 is 2,810,030,080 bytes, SHA-256 `69dcfb040268d196b5b8df920c8073a0f390a781613721d3409b4ccc2b308e82`;
-unpacked, its 345 files all pass `sha256sum -c MANIFEST`.
+unpacked, its 345 files all pass `sha256sum -c MANIFEST`. That was before signing: signed on
+2026-12-23 (Phase 6 step 3, key fingerprint `79cc736b…c7b9`), it is still 2,810,030,080 bytes (the
+signature fits in the tar's end padding), SHA-256
+`b41936650f7b6562d591dd1dfd4c220e8b376d0a38d00f8a02068e2c3fade7c1`. Its verifier,
+`offserve-1.0.0-rc.1.verify.sh`, has SHA-256
+`60b48f76ed11d5bd130fcf6f34ea09f74d3cd8320c0cc55cc6b2a7f6cfcd62bc` and checks the whole bundle in
+19 s.
 The CLI's wheels were downloaded once with `./dev.sh bundle --fetch-wheels` (15 files, 2.4 MB, from
 files.pythonhosted.org) into `~/.cache/offserve-bundle/wheels/`.
 

@@ -86,6 +86,17 @@ volume = "offserve_trivy-cache"
 # 1.97 GB unpacked).
 db_estimate_bytes = 160000000
 
+# ---- the signing tool (Phase 6 step 3): never in the bundle, only on the machine that signs ----
+# ./dev.sh bundle --fetch-cosign downloads it once (internet) to the cache folder as cosign-3.1.7;
+# ./dev.sh signing-key and ./dev.sh sign check this SHA-256 before every use, and run it in a
+# throwaway container of run_image (already used by the stack) with no network.
+[cosign]
+version = "v3.1.7"
+url = "https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64"
+sha256 = "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"
+size = 147611357
+run_image = "python:3.12.16-slim-bookworm"
+
 # ---- the only secret the scan may find (rule 15): matched by image, path and SHA-256 ----
 [[secret_exception]]
 image = "postgres:17.11-bookworm"

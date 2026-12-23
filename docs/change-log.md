@@ -6,6 +6,94 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Signing the offline bundle (Phase 6, step 3)
+
+**Date and time:** 2026-12-23 21:28 IST
+
+### What the user wanted
+A site with no internet must be able to tell, before installing, that the bundle it received is
+exactly the one we built, signed by us, and not changed on the way. The check must not trust
+anything inside the bundle itself. The user also wanted to know where the private key lives and
+how it is protected, what happens when a check fails, and what to do if the key leaks.
+
+### Agreed rules
+1. cosign v3.1.7 is pinned in `bundle/inventory.toml` with its SHA-256. `./dev.sh bundle --fetch-cosign` (internet) downloads it to `~/.cache/offserve-bundle/cosign-3.1.7` and keeps it only if the SHA-256 matches; every use re-checks the hash, and a wrong or missing file stops with that command. (you; standard: pin by hash; suggestion: not installed system-wide)
+2. `./dev.sh signing-key init` makes the key pair with `cosign generate-key-pair`: an ECDSA P-256 key, the private key encrypted by cosign with a password you type twice. It refuses if a key already exists. (standard: build-plan 7.2)
+3. The private key is `~/.offserve-signing/cosign.key`, folder mode 700, file mode 600, outside the repo; `.gitignore` and the bundle's forbidden-content check both refuse it. The password is never written to disk, `.env` or logs by any script; cosign asks for it each time, and it is kept in a password manager. Backup: the encrypted `cosign.key` on an offline USB stick, the password kept separately. On every use the script checks the modes and refuses a key file others can read. (you; standard: build-plan 7.2)
+4. The public key `bundle/signing-key.pub` is committed. `init` prints its fingerprint (the SHA-256 of the key in DER form), which is also recorded in a new `docs/signing.md`. (standard: build-plan 7.2)
+5. `./dev.sh sign BUNDLE` signs the bundle's MANIFEST and adds the signature to the tar as `offserve-X/MANIFEST.sigstore.json` (the file's SHA-256 changes), checks its own signature with the openssl method of rule 8, and prints the new SHA-256 and the key fingerprint. (suggestion: signing is separate, so the 6-minute build needn't wait for a password)
+6. cosign runs in a throwaway container with no network; the private key is mounted read-only; the password goes to cosign's prompt. Nothing about our bundles can reach Sigstore's public log (Rekor) or any other service. (suggestion: a private signature stays private, and signing must work offline)
+7. `./dev.sh sign` also writes `offserve-X.verify.sh` next to the bundle: a standalone script with the public key and the revoked-key list built in, which step 4's installer will reuse. `./dev.sh sign` also prints the SHA-256 of `offserve-X.verify.sh`, and `docs/signing.md` says the site admin must check both the key fingerprint and the verifier's SHA-256 through the separate channel before trusting the result. The verifier's first output line repeats the fingerprint it trusts, as in rule 8. (suggestion; the addition: you)
+8. The verifier trusts nothing inside the bundle: it runs no file from the bundle and reads the trusted key only from itself; it uses only the site's own `tar`, `openssl`, `sha256sum`, `base64` and `python3 -I`; it prints the fingerprint it trusts, so the admin can compare it with the one given separately. (you; standard: the trust anchor comes through a separate channel)
+9. Verification order, stopping at the first failure: (1) refuse an unsafe archive: absolute paths, `..`, links, device files, anything outside `offserve-X/`, the same name twice; (2) unpack into a private temporary folder (mode 700); (3) check the signature against MANIFEST with `openssl dgst -sha256 -verify`, and that the digest recorded in the signature file matches MANIFEST; (4) `sha256sum -c --strict MANIFEST`; (5) every file in the bundle is listed in MANIFEST and every listed file is present. (you; standard: archive-path safety)
+10. If verification fails, the verifier exits 1 with one line naming the reason: "not signed" / "signature does not match the offserve signing key (fingerprint …)" / "signed with a revoked key (fingerprint …, revoked on DATE)" / "changed files: …" (named) / "files not in MANIFEST: …" or "files missing: …" / "unsafe path: …". It deletes its temporary folder and changes nothing else on the machine. Success prints `Verified: offserve-X, signed by <fingerprint>, N files` and exits 0. (you)
+11. If the key leaks, `./dev.sh signing-key rotate` makes a new key pair (new password), moves the old public key to `bundle/revoked-keys/<date>-<fingerprint>.pub` (the verifier then refuses anything it signed), renames the old private key `cosign.key.revoked-<date>` (deleting it is up to you), and prints the new fingerprint. You re-sign the bundles you still want with `./dev.sh sign --resign`, and send sites the new verifier and fingerprint through the separate channel, telling them old copies are no longer trusted. A lost key is rotated the same way. `docs/signing.md` explains all of this. (you)
+12. Tests: `tests/e2e/signing-config.sh`, offline and in CI, with a throwaway key made by openssl (no cosign or password): rules 5 and 7 to 11, including one changed byte, another key, a revoked key, unsigned, unsafe, duplicate, extra and missing entries, and nothing left behind. The live check signs the real bundle with cosign and verifies it. (standard: build-plan 7.8; suggestion)
+13. `./dev.sh bundle` stays the same, except its last line now says to run `./dev.sh sign`. Nothing else changes for the stack. (you)
+14. The verifier unpacks into a private temporary folder next to the bundle, or in `--tmp DIR`, after checking there is room (this machine's `/tmp` is a 3.9 GB memory disk, too small for the bundle). When it cannot run at all (no bundle given or found, a tool missing, not enough space) it prints `Could not check: …` and exits 2; exit 1 always means "not verified". (you, agreed while building)
+
+### What changed
+Bundles can now be signed, and every signed bundle comes with a small checking script for the
+site. On the machine that builds bundles:
+
+```
+./dev.sh bundle --fetch-cosign       # once, with internet: the signing tool, cosign
+./dev.sh signing-key init            # once: make the key; cosign asks for a new password
+./dev.sh bundle --version 1.0.0      # as before; its last line now says to sign it
+./dev.sh sign ~/offserve-bundles/offserve-1.0.0.tar   # cosign asks for the password
+```
+
+`sign` adds the signature to the bundle and writes `offserve-1.0.0.verify.sh` next to it. It
+prints the bundle's new SHA-256 (a *hash*: a short code that changes if even one byte changes),
+the signing key's fingerprint (a short code for the key) and the verifier's SHA-256. At the site,
+after checking the fingerprint and the verifier's SHA-256 with us by phone or on paper:
+
+```
+$ bash offserve-1.0.0.verify.sh offserve-1.0.0.tar
+Trusted signing key: <fingerprint>
+Verified: offserve-1.0.0, signed by <fingerprint>, 345 files
+```
+
+A changed, added or missing file, a signature by anyone else, a key we have revoked, or an
+archive that tries to write outside its folder is refused with one line saying why, and nothing
+is installed or left behind. If the key ever leaks, `./dev.sh signing-key rotate` replaces it.
+The whole process, including where the key is kept and how to back it up, is in
+`docs/signing.md`. cosign runs with no network at all, so nothing about our bundles is sent to
+Sigstore's public signature log.
+
+Live check (2026-12-23): the user made the key and signed the real bundle
+`offserve-1.0.0-rc.1.tar` with cosign v3.1.7, typing the password themselves. Key fingerprint
+`79cc736b58dfc384ed7db5df78ba3c3c2651b1955a8f3c3ea62cde57ee82c7b9`; the key folder has mode 700
+and the key mode 600. The signed bundle's new SHA-256 is
+`b41936650f7b6562d591dd1dfd4c220e8b376d0a38d00f8a02068e2c3fade7c1`, and the verifier's is
+`60b48f76ed11d5bd130fcf6f34ea09f74d3cd8320c0cc55cc6b2a7f6cfcd62bc`. Run from an empty folder
+with nothing from the project, the verifier printed `Verified: offserve-1.0.0-rc.1, signed by
+79cc…c7b9, 345 files` in 19 seconds and left nothing behind. A copy built from the real signature
+with one byte of `bundle.json` changed was refused: `Not verified: changed files:
+offserve-1.0.0-rc.1/bundle.json`. The signature file holds no entry from the public log.
+
+One limit is written down rather than fixed: the key file sits on the development machine, where
+any program running as the user (development tools, an AI assistant) can read it, so only its
+password protects it. A production setup would sign on a dedicated offline machine or with a
+hardware key; `docs/signing.md` and the known limits say so.
+
+### Files changed
+- `bundle/signing-key.pub`: new; the public half of the signing key, which sites' verifiers trust.
+- `bundle/sign.py`: new; makes and rotates the signing key, signs a bundle, and writes its verifier.
+- `bundle/verify-template.sh`: new; the verifier sites run, before the key is written in.
+- `bundle/build.py`: downloads cosign (`--fetch-cosign`), refuses the signing key folder and revoked key files, and ends by pointing to `./dev.sh sign`.
+- `bundle/inventory.toml`: pins cosign v3.1.7 (address, size, SHA-256) and the image it runs in.
+- `dev.sh`: the new `signing-key` and `sign` commands and their help lines.
+- `.gitignore`: keeps signing key files out of git.
+- `docs/signing.md`: new; the key, signing, checking at the site, and rotation, in plain words, and what the key's protection does not cover.
+- `docs/inventory.md`: the signed 1.0.0-rc.1 bundle's new SHA-256 and its verifier's.
+- `docs/known-limits.md`: the key sits on the development machine, protected only by its password; signing needs a person; revocation reaches a site only with a new verifier; the verifier needs free space.
+- `tests/e2e/signing-config.sh`: new; checks all the rules offline with a stand-in for cosign.
+- `tests/e2e/bundle-config.sh`: checks the build's new last line and the new refused files.
+- `.github/workflows/ci.yaml`: runs the new signing test.
+
+---
+
 ## Offline bundle build (Phase 6, step 2)
 
 **Date and time:** 2026-12-23 20:36 IST

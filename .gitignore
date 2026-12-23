@@ -11,3 +11,7 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 *.egg-info/
+# The bundle signing key (Phase 6 step 3) lives in ~/.offserve-signing, never in the repo.
+.offserve-signing/
+cosign.key
+cosign.key.*
