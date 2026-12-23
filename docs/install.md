@@ -108,6 +108,12 @@ Back to the version before the last upgrade, with its database as it was before 
 
 Anything written after the upgrade (new users, keys, audit entries) is lost by a rollback.
 
+Give an admin (`--admin NAME`, and `--password-stdin` if you like) and the rollback also checks
+the audit chain and waits, up to 10 minutes as an upgrade does, until the models that were ready
+before the upgrade are ready again; only then does it say `Rolled back`. If one is not ready in
+time, it stops with exit code 1 and names it. Without `--admin` it says that the models were not
+checked: look at `platform status` yourself.
+
 ## Uninstall
 
 ```bash

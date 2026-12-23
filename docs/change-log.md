@@ -49,7 +49,7 @@ parts they must run themselves with Wi-Fi off.
 20. Then it loads the new images (with rule 10's check), adds the new model files, replaces the program files and changes only the version line in `.env`. It keeps `.env`, `secrets/`, `certs/` and the CA; `models/`, `backups/` and `reports/`; and every volume. (you)
 21. It runs `./dev.sh up --no-build`: `migrate` applies the new migrations, and deployed models start again by themselves. (standard)
 22. After the upgrade it checks: services are healthy; the admin can log in; `audit verify` passes over the whole chain, old entries plus the upgrade's; counts are the same or higher; every deployment that was running is running again. If any check fails, it exits 1 and prints the backup path and the rollback command. (you)
-23. `install.sh rollback DIR` restores the program files, the version and the database from the last backup. (suggestion: a failed upgrade needs a tested way back)
+23. `install.sh rollback DIR` restores the program files, the version and the database from the last backup. With `--admin`, it then waits until the models that were ready before the upgrade are ready again (the same time limit as an upgrade, 10 minutes), and only then says "Rolled back"; otherwise it exits 1 naming the models that are not ready. Without `--admin` it says clearly that the models were not checked. (suggestion: a failed upgrade needs a tested way back; the waiting: you, added after a rehearsal)
 
 **D. Uninstall:** `DIR/deploy/install/install.sh uninstall DIR`
 
@@ -61,7 +61,7 @@ parts they must run themselves with Wi-Fi off.
 
 27. The test install: DIR `~/offserve-test-install`, project offserve-t; ports 18000, 18080, 18090 and 18030, all on 127.0.0.1; its own secrets, CA and certs, and its own models copy; volumes, networks and model containers all named `offserve-t…`; images shared with your install, using the same image IDs; the CLI uses a temporary config, so your own `platform` login is untouched. (you)
 28. `tests/e2e/install-live.sh` first snapshots your install, then fails if anything differs at the end. The snapshot covers: container IDs and start times, and model containers; volumes, networks, and image tags with their IDs; the names and SHA-256 of the files in `~/offserve/secrets` and `certs`, compared in memory and never printed. (you)
-29. Live check steps: build and sign 1.0.0-rc.4 and rc.5 (both from the same commit; amended from rc.2 and rc.3, which were built before the rehearsal found a bug and were deleted); install rc.4 as offserve-t, with claude-temp8 as first admin, using `--password-stdin < ~/.offserve-test/claude-temp8.pw`; chat with the deployed model, and create a team and a key; upgrade to rc.5 and check that the data, the login, the key and the audit chain survived; roll back, then upgrade again; uninstall, then purge. Before the Wi-Fi-off run, Claude rehearses the whole sequence once with Wi-Fi on. (you)
+29. Live check steps: build and sign 1.0.0-rc.6 and rc.7 (both from the same commit; amended twice, from rc.2/rc.3 and then rc.4/rc.5, which were built before a rehearsal found a bug and were deleted); install rc.6 as offserve-t, with claude-temp8 as first admin, using `--password-stdin < ~/.offserve-test/claude-temp8.pw`; chat with the deployed model, and create a team and a key; upgrade to rc.7 and check that the data, the login, the key and the audit chain survived; roll back, then upgrade again; uninstall, then purge. Before the Wi-Fi-off run, Claude rehearses the whole sequence with Wi-Fi on, first with bundles built from the same commit and signed by a throwaway test key; only when that passes are the real bundles built for the user to sign. (you)
 30. **Wi-Fi off** (the user runs it): the install, the upgrade and the rollback, to prove none of them needs the internet. **Wi-Fi on** (Claude runs it): `zero-outbound.sh --dir ~/offserve-test-install` against offserve-t, which needs Wi-Fi on so an attempt could be seen; then uninstall and purge. (you)
 31. Tests: `tests/e2e/install-config.sh`, offline and in CI, with a stand-in docker: refusals, tag conflicts, separation, and nothing changed before the checks; control plane pytest for rule 1, on os-test-pg. (standard: build-plan 7.8)
 32. In known-limits, "a rebuild needs internet" and "datasets read from the repo folder" are marked fixed: installs need no build, and datasets arrive in the signed bundle. Known-limits also says that two release candidates from the same commit tests the upgrade path but not a real schema migration, and that a test bundle must never be built from an older commit. (you)
@@ -140,6 +140,19 @@ after an install was removed, its ports were briefly reported as "in use" becaus
 connections were still closing; the port check now treats such a port as free, as Docker does,
 and still refuses a port another program listens on.
 
+**Rehearsing before the user signs.** So that the user no longer signs bundles that are then
+thrown away, each rehearsal now starts with test bundles built from the same commit and signed
+by a throwaway test key (made with openssl in a temporary folder, never committed, deleted
+afterwards), checked by a verifier that trusts only that test key, and installed through the real
+verifier and installer. Only when the whole sequence passes are the real bundles built for the
+user to sign. The first such rehearsal (rc.6 and rc.7 from one commit) passed everything except
+one step: straight after a rollback the model was still starting, because a rollback, unlike an
+upgrade, did not wait for the models. Now, given an admin, it waits until the models that were
+ready before the upgrade are ready again (up to 10 minutes) before it says "Rolled back", or
+fails naming them; without an admin it says plainly that the models were not checked. For the
+offline tests the 10 minutes can be shortened with `OFFSERVE_READY_MINUTES` (a suggestion: a
+test-only setting, so the "not ready in time" case can be tested without waiting 10 minutes).
+
 ### Files changed
 - `controlplane/src/controlplane/runtime/docker_driver.py`: labels each model container with its install and acts only on its own install's containers (the rule 1 bug fix).
 - `controlplane/src/controlplane/runtime/engines.py`: model container names now start with the install's name.
@@ -150,16 +163,16 @@ and still refuses a port another program listens on.
 - `controlplane/tests/integration/test_docker_driver.py`: its test containers now belong to a test install of their own, so they can never touch a real one.
 - `deploy/compose/compose.yaml`: image names with a version tag, network names from the project name, ports and the gateway's address from `.env`, and the install's name for the control plane.
 - `dev.sh`: reads the project name, ports and version from `.env`; `down` removes only its own install's model containers; never builds when a bundle version is set; prints only `offserve is up.` when the installer runs it.
-- `deploy/install/install.sh`, `deploy/install/install.py`: new; the installer (install, upgrade, rollback, uninstall). After the rehearsals: accepts Docker Compose v2 or newer (this machine has v5.8.1), the purge message names every deleted volume, an upgrade stops the old version before replacing the program files, `./dev.sh up`'s developer setup text is hidden while it runs, installed program and model files get the usual modes (not the verifier's private ones), and a port whose connections are still closing counts as free.
+- `deploy/install/install.sh`, `deploy/install/install.py`: new; the installer (install, upgrade, rollback, uninstall). After the rehearsals: accepts Docker Compose v2 or newer (this machine has v5.8.1), the purge message names every deleted volume, an upgrade stops the old version before replacing the program files, `./dev.sh up`'s developer setup text is hidden while it runs, installed program and model files get the usual modes (not the verifier's private ones), and a port whose connections are still closing counts as free, and a rollback (given an admin) waits for the models that were ready before the upgrade.
 - `bundle/verify-template.sh`: the new `--install DIR` option, which runs the installer only after every check passed.
-- `tests/e2e/install-config.sh`: new offline test (also in CI) for keeping installs apart, every refusal, and nothing changed before the checks; now also checks that Compose v5 is accepted and v1 refused, that installed files get the usual modes after a real verifier hand-over, and that a port just freed counts as free.
-- `tests/e2e/install-live.sh`: new live check: a test install from rc.2, upgrade to rc.3, rollback, upgrade again, then uninstall and purge, comparing the user's own install before and after. It now stops cleanly when the test install's folder is missing, uses rc.4 and rc.5, checks that dev.sh's setup text is hidden, waits out the key refresh before its first chat, and checks the uninstall correctly.
+- `tests/e2e/install-config.sh`: new offline test (also in CI) for keeping installs apart, every refusal, and nothing changed before the checks; now also checks that Compose v5 is accepted and v1 refused, that installed files get the usual modes after a real verifier hand-over, that a port just freed counts as free, and (with a stand-in install folder, CLI and HTTPS server) that a rollback waits for its models, fails naming one that is not ready, and says when it did not check.
+- `tests/e2e/install-live.sh`: new live check: a test install from rc.2, upgrade to rc.3, rollback, upgrade again, then uninstall and purge, comparing the user's own install before and after. It now stops cleanly when the test install's folder is missing, uses rc.6 and rc.7, checks that a rollback waited for the model, checks that dev.sh's setup text is hidden, waits out the key refresh before its first chat, and checks the uninstall correctly.
 - `tests/e2e/zero-outbound.sh`: the new `--dir` option runs the zero-outbound check against another install.
 - `tests/e2e/monitoring-config.sh`: expects our image names with their `:latest` tag now.
 - `.github/workflows/ci.yaml`: runs the new installer test.
 - `.env.example`: explains the new optional settings.
-- `docs/install.md`: new; how a site installs, upgrades, rolls back and uninstalls (including that an upgrade stops offserve for a few minutes).
-- `docs/known-limits.md`: two limits marked fixed; new limits on the same-commit upgrade test (rc.4 to rc.5) and on images never being removed.
+- `docs/install.md`: new; how a site installs, upgrades, rolls back and uninstalls (including that an upgrade stops offserve for a few minutes, and that a rollback with an admin waits for the models).
+- `docs/known-limits.md`: two limits marked fixed; new limits on the same-commit upgrade test (rc.6 to rc.7) and on images never being removed.
 - `docs/signing.md`: records the verifier's new SHA-256, which changed because the verifier gained `--install`.
 
 ---

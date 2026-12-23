@@ -557,9 +557,18 @@ def set_env_version(folder: Path, version: str) -> None:
     env.write_text("\n".join(lines) + "\n")
 
 
-def wait_ready(cli: Cli, refs: set, minutes: int = 10) -> set:
-    """The refs still not ready after waiting (rule 22)."""
-    deadline = time.monotonic() + minutes * 60
+def ready_minutes() -> float:
+    """How long an upgrade or a rollback waits for models: 10 minutes. OFFSERVE_READY_MINUTES
+    changes it; it is meant for tests."""
+    try:
+        return float(os.environ.get("OFFSERVE_READY_MINUTES", "10"))
+    except ValueError:
+        return 10.0
+
+
+def wait_ready(cli: Cli, refs: set) -> set:
+    """The refs still not ready after waiting (rules 22 and 23)."""
+    deadline = time.monotonic() + ready_minutes() * 60
     while True:
         missing = refs - cli.ready()
         if not missing or time.monotonic() > deadline:
@@ -800,7 +809,12 @@ def upgrade(args, bundle: Bundle, inst: Install) -> int:
     try:
         say(f"Backing up the database and the program files to {backup}...")
         make_backup(inst, state, backup)
-        state.update(previous_version=old, last_backup=str(backup), upgrading_to=new)
+        state.update(
+            previous_version=old,
+            last_backup=str(backup),
+            upgrading_to=new,
+            ready_before=sorted(running),
+        )
         inst.save(state)
         step = "loading the images"
         load_images(bundle)
@@ -975,12 +989,28 @@ def rollback(args) -> int:
             raise Stop(1, f"not healthy after the rollback: {', '.join(down)}")
         if password is not None:
             cli = Cli(folder, restored["python"], restored["ports"]["controlplane"])
+            wanted = set(state.get("ready_before", []))
             try:
                 cli.login(args.admin, password)
                 entries = cli.audit()
+                say(f"Audit chain intact: {entries} entries.")
+                if wanted:
+                    say(f"Waiting until {', '.join(sorted(wanted))} is ready again...")
+                missing = wait_ready(cli, wanted)
             finally:
                 cli.close()
-            say(f"Audit chain intact: {entries} entries.")
+            if missing:
+                raise Stop(
+                    1,
+                    f"not ready {ready_minutes():g} minutes after the rollback: "
+                    f"{', '.join(sorted(missing))} (see platform status)",
+                )
+            say(f"Ready again: {', '.join(sorted(wanted)) or 'none (none was ready before)'}")
+        else:
+            say(
+                "Models were not checked (no --admin): run platform status to see that the "
+                "models deployed before the upgrade are ready again."
+            )
     except Stop as stop:
         raise Stop(1, f"the rollback failed: {stop}. The backup is untouched in {backup}") from None
     say(f"Rolled back {folder} to offserve {old}; the database is as it was before the upgrade.")

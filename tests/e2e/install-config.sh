@@ -236,7 +236,8 @@ FAKE_PROJECTS=offserve refused "rule 9: project offserve when your dev install r
   install --bundle "$T" --dir "$D" "${GOOD[@]}" --project offserve
 FAKE_PORTS="127.0.0.1:18080->8080/tcp" refused "rule 9: a port Docker already publishes" "18080" \
   install --bundle "$T" --dir "$D" "${GOOD[@]}"
-python3 -c 'import socket, time; s = socket.socket(); s.bind(("127.0.0.1", 18030)); s.listen(); time.sleep(30)' &
+# (SO_REUSEADDR, so a run straight after another, whose connections on 18030 are still closing, works.)
+python3 -c 'import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 18030)); s.listen(); time.sleep(30)' &
 LISTENER=$!
 sleep 0.5
 refused "rule 9: a port another program listens on" "18030" install --bundle "$T" --dir "$D" "${GOOD[@]}"
@@ -318,6 +319,95 @@ installer rollback "$D" --admin claude-temp8 --password-stdin
 check "rule 23: rollback with no upgrade to undo is refused (exit 2)" 2 "$CODE"
 has "rule 23: ... the message says there is no backup" "$OUTPUT" "no (earlier )?upgrade|no backup"
 rm -rf "$D"
+
+# ---- rule 23 (amended): a rollback waits for the models that were ready before the upgrade ----
+# A stand-in install folder that an upgrade from 9.9.9 to 9.9.10 left behind: its dev.sh and CLI
+# are stand-ins, and a small HTTPS server with a test CA answers its four health checks.
+RB="$TMP/rollback"
+# (Python 3.13 and newer check certificates strictly, so the test CA has the usual extensions.)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=test-ca \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$TMP/rb-ca.key" -out "$TMP/rb-ca.crt" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=localhost \
+  -keyout "$TMP/rb-tls.key" -out "$TMP/rb-tls.csr" 2>/dev/null
+openssl x509 -req -in "$TMP/rb-tls.csr" -CA "$TMP/rb-ca.crt" -CAkey "$TMP/rb-ca.key" -CAcreateserial -days 1 \
+  -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nauthorityKeyIdentifier=keyid\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n') \
+  -out "$TMP/rb-tls.crt" 2>/dev/null
+python3 - "$TMP/rb-tls.crt" "$TMP/rb-tls.key" <<'EOF' &
+import http.server, ssl, sys, threading
+class Ok(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *args): pass
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(sys.argv[1], sys.argv[2])
+servers = [http.server.ThreadingHTTPServer(("127.0.0.1", port), Ok) for port in (18100, 18101, 18102, 18103)]
+for server in servers:
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+threading.Event().wait(600)
+EOF
+HEALTH=$!
+# make_rollback_folder: a fresh copy of the folder (a rollback changes it).
+make_rollback_folder() {
+  chmod -R u+rwX "$RB" 2>/dev/null || true
+  rm -rf "$RB"
+  mkdir -p "$RB/bin" "$RB/certs" "$RB/backups/9.9.9-x"
+  printf '#!/bin/sh\nexit 0\n' >"$RB/dev.sh"
+  cat >"$RB/bin/platform" <<'EOF'
+#!/usr/bin/env python3
+"""Stand-in CLI: login works, the audit chain is intact, and `status` shows m:1 ready from the
+FAKE_READY_AFTER-th call on (never, if 0)."""
+import os, sys
+args = sys.argv[1:]
+if args[:2] == ["audit", "verify"]:
+    print("ok: 5 entries, chain intact, last hash abc")
+elif args[:1] == ["status"]:
+    counter = os.environ["FAKE_STATUS_COUNT"]
+    calls = int(open(counter).read() or 0) + 1 if os.path.exists(counter) else 1
+    open(counter, "w").write(str(calls))
+    after = int(os.environ.get("FAKE_READY_AFTER", "1"))
+    state = "ready" if after and calls >= after else "starting"
+    print("MODEL VERSION ENGINE STATE")
+    print(f"m 1 llama.cpp {state}")
+EOF
+  chmod +x "$RB/dev.sh" "$RB/bin/platform"
+  cp "$TMP/rb-ca.crt" "$RB/certs/ca.crt"
+  printf 'COMPOSE_PROJECT_NAME=offserve-t\nOFFSERVE_VERSION=9.9.10\n' >"$RB/.env"
+  local ports='{"gateway": 18100, "controlplane": 18101, "prometheus": 18102, "grafana": 18103}'
+  local common='"project": "offserve-t", "ports": '"$ports"', "python": "python3", "program_files": ["dev.sh", "bin/platform"], "status": "installed"'
+  printf '{"version": "9.9.9", %s, "history": []}\n' "$common" >"$RB/backups/9.9.9-x/.offserve-install.json"
+  printf 'COMPOSE_PROJECT_NAME=offserve-t\nOFFSERVE_VERSION=9.9.9\n' >"$RB/backups/9.9.9-x/.env"
+  printf 'dump\n' >"$RB/backups/9.9.9-x/db.dump"
+  tar -cf "$RB/backups/9.9.9-x/program.tar" -C "$RB" dev.sh bin/platform
+  printf '{"version": "9.9.10", "previous_version": "9.9.9", "last_backup": "%s", "ready_before": ["m:1"], %s, "history": []}\n' \
+    "$RB/backups/9.9.9-x" "$common" >"$RB/.offserve-install.json"
+  rm -f "$TMP/status-count"
+}
+# rollback_run ARGS...: install.sh rollback RB ARGS (password "pw" on stdin); OUTPUT, CODE.
+rollback_run() {
+  : >"$LOG"
+  CODE=0
+  OUTPUT="$(PATH="$TMP/bin:$PATH" FAKE_LOG="$LOG" FAKE_STATUS_COUNT="$TMP/status-count" \
+    bash "$T/repo/deploy/install/install.sh" rollback "$RB" "$@" 2>&1 <<<"pw")" || CODE=$?
+}
+make_rollback_folder
+FAKE_READY_AFTER=2 rollback_run --admin claude-temp8 --password-stdin
+check "rule 23: a rollback whose model comes back ends well (exit 0)" 0 "$CODE"
+has "rule 23: ... after waiting for the model that was ready before the upgrade" "$OUTPUT" '^Ready again: m:1$'
+check "rule 23: ... and says \"Rolled back\" only after that" "Ready again: m:1|Rolled back" \
+  "$(grep -E '^(Ready again|Rolled back)' <<<"$OUTPUT" | sed 's/^\(Rolled back\).*/\1/' | paste -sd'|')"
+check "rule 23: ... it asked for the status more than once (it waited)" yes \
+  "$([[ "$(cat "$TMP/status-count" 2>/dev/null || echo 0)" -ge 2 ]] && echo yes || echo no)"
+make_rollback_folder
+FAKE_READY_AFTER=0 OFFSERVE_READY_MINUTES=0.05 rollback_run --admin claude-temp8 --password-stdin
+check "rule 23: a model that is not ready in time fails the rollback (exit 1)" 1 "$CODE"
+has "rule 23: ... the message names the model" "$OUTPUT" 'not ready.*m:1'
+lacks "rule 23: ... and it never says \"Rolled back\"" "$OUTPUT" '^Rolled back'
+make_rollback_folder
+FAKE_READY_AFTER=0 rollback_run
+check "rule 23: a rollback without --admin ends (exit 0)" 0 "$CODE"
+has "rule 23: ... and says clearly that the models were not checked" "$OUTPUT" '[Mm]odels were not checked'
+kill "$HEALTH" 2>/dev/null || true
+wait "$HEALTH" 2>/dev/null || true
 
 # ---- rule 7: the verifier installs only a bundle that passed every check ----
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$TMP/sign.key" 2>/dev/null

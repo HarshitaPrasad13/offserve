@@ -5,15 +5,15 @@
 # networks. Two parts:
 #
 #   tests/e2e/install-live.sh offline   with Wi-Fi OFF (proves none of it needs the internet):
-#       snapshot of your install; install 1.0.0-rc.4 (claude-temp8 as first admin); chat with the
-#       deployed model with a new team's key; upgrade to 1.0.0-rc.5 and check that users, teams,
-#       the key, models and the audit chain were kept; roll back to rc.4 and check again; upgrade
-#       to rc.5 again; revoke the key; compare your install with the snapshot.
+#       snapshot of your install; install 1.0.0-rc.6 (claude-temp8 as first admin); chat with the
+#       deployed model with a new team's key; upgrade to 1.0.0-rc.7 and check that users, teams,
+#       the key, models and the audit chain were kept; roll back to rc.6 and check again; upgrade
+#       to rc.7 again; revoke the key; compare your install with the snapshot.
 #   tests/e2e/install-live.sh finish    with Wi-Fi ON: the zero-outbound test against offserve-t
 #       (it needs Wi-Fi on, so an attempt to go out could be seen), then uninstall (data kept),
 #       then uninstall --purge; compare your install with the snapshot again.
 #
-# Needs: the signed bundles and verifiers ~/offserve-bundles/offserve-1.0.0-rc.{4,5}.{tar,verify.sh};
+# Needs: the signed bundles and verifiers ~/offserve-bundles/offserve-1.0.0-rc.{6,7}.{tar,verify.sh};
 # ~/.offserve-test/claude-temp8.pw (never printed); a Python 3.12 (uv's is found offline); your
 # stack running with a control plane from the current commit (./dev.sh up), so that it already
 # keeps to its own model containers (rule 1).
@@ -34,8 +34,8 @@ PART="${1:-}"
 D="$HOME/offserve-test-install"
 P=offserve-t
 BUNDLES="$HOME/offserve-bundles"
-OLD=1.0.0-rc.4
-NEW=1.0.0-rc.5
+OLD=1.0.0-rc.6
+NEW=1.0.0-rc.7
 ADMIN=claude-temp8
 PW="$HOME/.offserve-test/$ADMIN.pw"
 SNAP="$HOME/.offserve-test/install-live-snapshot.json"
@@ -198,7 +198,7 @@ if [[ "$PART" == offline ]]; then
   chmod 600 "$SNAP"
   echo "Snapshot of your install taken ($SNAP)."
 
-  # ---- rules 7 to 16: install rc.4 ----
+  # ---- rules 7 to 16: install rc.6 ----
   echo "== install $OLD (this takes a few minutes) =="
   code=0
   bash "$BUNDLES/offserve-$OLD.verify.sh" --install "$D" "${PORTS[@]}" --python "$PY" --admin "$ADMIN" \
@@ -235,7 +235,7 @@ if [[ "$PART" == offline ]]; then
   data_checks "after the install"
   BEFORE_SECRETS="$(secrets_sum)"
 
-  # ---- rules 17 to 22: upgrade to rc.5 ----
+  # ---- rules 17 to 22: upgrade to rc.7 ----
   echo "== upgrade to $NEW =="
   code=0
   bash "$BUNDLES/offserve-$NEW.verify.sh" --install "$D" --admin "$ADMIN" --password-stdin \
@@ -261,6 +261,8 @@ if [[ "$PART" == offline ]]; then
   "$D/deploy/install/install.sh" rollback "$D" --admin "$ADMIN" --password-stdin <"$PW" >"$TMP/rollback.out" 2>&1 || code=$?
   sed 's/^/  | /' "$TMP/rollback.out"
   check "rule 23: the rollback ran (exit 0)" 0 "$code"
+  has "rule 23: it waited until the model ready before the upgrade was ready again" \
+    "$(cat "$TMP/rollback.out")" '^Ready again: qwen3-0\.6b-gguf:1$'
   check "rule 23: the install's version is $OLD again" "$OLD" "$(installed_version)"
   check "rule 23: the containers run the $OLD images" "offserve-gateway:$OLD" \
     "$(docker inspect --format '{{.Config.Image}}' "$(docker ps -q --filter label=com.docker.compose.project=$P --filter label=com.docker.compose.service=gateway)" 2>/dev/null)"
