@@ -88,6 +88,14 @@ jobs:
         run: tests/e2e/tls-config.sh
       - name: "Image and secret scan: what blocks, exceptions, offline runs, this CI job (Phase 5 step 6)"
         run: tests/e2e/scan-config.sh
+      - name: "Zero-outbound test: arguments, refusals, watcher and verdict on recorded inputs (Phase 6 step 1)"
+        run: tests/e2e/zero-outbound-config.sh
+      - name: Install uv (examples/chat.py runs with it)
+        run: |
+          curl -LsSf https://astral.sh/uv/0.13.7/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: "examples/chat.py picks its model: OFFSERVE_MODEL or the first ready one (chat.py rules 1 to 7)"
+        run: tests/e2e/chat-example.sh
       # The check runs the secrets service with images already here only (--pull never).
       - name: "Load the Prometheus image for the secrets service check"
         run: docker pull prom/prometheus:v3.17.0

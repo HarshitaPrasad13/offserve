@@ -6,6 +6,124 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Zero-outbound test (Phase 6, step 1)
+
+**Date and time:** 2026-12-23 16:24 IST
+
+### What the user wanted
+Phase 6 makes offserve installable at a site with no internet at all. Its main promise is that
+nothing in the platform tries to reach outside. The user wanted proof of that: with the whole
+stack running and in use (chats, streaming, deploy, eval, rollout, monitoring, scan), and with
+Wi-Fi on so that a program that phones home really could, show that no container makes or even
+tries a connection outside the stack's Docker networks over a set period.
+
+### Agreed rules
+1. `tests/e2e/zero-outbound.sh` runs against the running stack, prints one PASS or FAIL line per check, and exits 0 only if every check passes. (suggestion: same shape as `egress.sh`)
+2. It watches for a set period: 10 minutes by default, `--minutes N` to change it (at least 1), and it prints the start and end times. (you: a set period; suggestion: 10 minutes covers many 5-second loop passes and a full rollout)
+3. Watched: every container with an address in `offserve_default`, `offserve_backend` or `offserve_models`, including model containers started during the period. (you)
+4. Allowed: connections to addresses inside those three networks, and connections coming in through the published ports (8000, 8080, 9090, 3000). (you)
+5. Everything else counts as an outbound attempt, whether it got an answer or not: any other address, the Docker host (192.168.65.x), IPv4 or IPv6, TCP, UDP or ICMP. A name lookup that Docker forwards outside also counts as an attempt, and fails the test even though the container cannot be named. (you; suggestion for the Docker host and name lookups, because each is a way out)
+6. The watcher runs as a throwaway `python:3.12.16-slim-bookworm` container (already on this machine) on Docker's host network, with NET_ADMIN, to read the connection-tracking table, and NET_RAW, to read DNS questions leaving the VM, and nothing else. It reads the table every second, blocks nothing and is removed at the end. (suggestion: failed attempts stay in that table for 30 to 120 seconds, so reading every second misses none; NET_RAW is the only way to see lookups)
+7. During the period the script runs, in this order, then stays idle until the time is up: normal and streamed chats; a deploy and an undeploy; an eval run; a rollout of version 3, which the eval gate rolls back; monitoring reads (a Prometheus query, a Grafana dashboard, the gateway's `/metrics`); `platform audit verify`; `./dev.sh scan`, offline. (you)
+8. Proof that the watcher can see: during the period, a throwaway container on `offserve_default` tries one TCP connection to 192.0.2.1:443 and looks up one reserved name, `zero-outbound-probe.example`. If the watcher does not report the connection, the test fails with "watcher blind"; if it does not report the lookup, with "watcher blind (DNS)". Both probes are left out of the verdict. The watcher stores only time, name and type for lookups, never anything else from the packets. (suggestion and you; standard: RFC 5737 reserves 192.0.2.1 as an address that reaches nobody, RFC 2606 reserves `.example`)
+9. PASS prints `0 outbound attempts from N containers in M minutes`. FAIL lists each attempt with time, container name, protocol, destination address and port, never any content. For a forwarded lookup, it shows the time, the name and its type, and "container: unknown (Docker asks for every container)", with the containers that were running then. Both are also saved to `reports/zero-outbound-<time>.txt`, which git ignores. (suggestion)
+10. Containers that are not part of the stack are ignored, but they are counted in one line. (suggestion: other projects should not fail this test)
+11. Before starting, it checks Wi-Fi is on by looking up one outside name from Ubuntu, never from a container. If that fails, or the stack is not up, or no model is ready, it stops with exit 2 and a message saying what to do. (you: Wi-Fi on)
+12. It logs in as the temporary admin from `~/.offserve-test/` and prints no key, password or token. Any API key it creates is revoked at the end, even after a failure. (you)
+13. It leaves the stack as it found it: same models deployed, same traffic split, watcher and probe containers removed. It never removes images or volumes, and never runs `monitoring.sh`. (you)
+
+### What changed
+There is a new test that proves the running platform does not talk to the outside world:
+
+```
+tests/e2e/zero-outbound.sh                      # 10 minutes, the temporary admin in ~/.offserve-test/
+tests/e2e/zero-outbound.sh --minutes 20 --user claude-temp7
+```
+
+While it runs, a small helper container (the "watcher") sits inside the virtual machine that
+Docker Desktop uses to run containers. It reads two things there:
+
+- the kernel's **connection-tracking table**, a list Linux keeps of every network connection that
+  passes through, including attempts that never got an answer;
+- every **DNS question** leaving the machine (DNS turns a name like `example.org` into an
+  address; asking for one is the first step of almost any phone-home).
+
+It blocks nothing, so with Wi-Fi on, anything that tried to reach outside would really get through
+and would be recorded. During the period, the test uses every feature: a normal and a streamed
+chat, a deploy and an undeploy of version 2, an eval run, a rollout of the bad version 3 (which
+the eval gate rejects), Prometheus, Grafana and the gateway's numbers, the audit log check, and
+the offline image scan. To prove the watcher is not blind, a throwaway container deliberately
+connects to an address that reaches nobody (192.0.2.1) and looks up a name that cannot exist
+(`zero-outbound-probe.example`); the watcher must see both.
+
+At the end it prints, for example, `PASS  rule 9: 0 outbound attempts from 7 containers in 10
+minutes`, or one FAIL line per attempt, with the time, the container, the protocol and where it
+tried to go. The same lines are saved in `reports/zero-outbound-<time>.txt`. A name lookup is
+made by Docker on behalf of the container, so its line says the container is unknown and lists
+the containers that were running. The test uses its own login (yours stays as it is), revokes the
+API key it makes, and leaves the same models deployed as before.
+
+Measured on this laptop on 2026-12-23, with Wi-Fi on: `0 outbound attempts from 8 containers in
+10 minutes`, both probes seen, every feature step passed (the whole run takes about 10 minutes;
+the steps themselves about 4).
+
+`tests/e2e/zero-outbound-config.sh` checks the same rules without a running stack, on a recorded
+connection table and recorded DNS packets; it also runs in CI.
+
+### Files changed
+- `tests/e2e/zero-outbound.sh`: the new test: checks the stack and Wi-Fi, starts the watcher and the probes, uses every feature, then prints and saves the verdict and puts everything back.
+- `tests/e2e/zero_outbound.py`: the watcher (reads the connection table and DNS questions, stores only the fields the rules allow) and the report that turns what it saw into PASS or FAIL lines.
+- `tests/e2e/zero-outbound-config.sh`: checks the rules offline, with recorded inputs.
+- `.github/workflows/ci.yaml`: runs the offline check in CI.
+- `docs/known-limits.md`: two new limits: a looked-up name cannot be tied to one container, and the test only watches the containers, for a set period.
+
+## The chat example picks a model that is ready
+
+**Date and time:** 2026-12-23 15:53 IST
+
+### What the user wanted
+`examples/chat.py` always asked for a model named `qwen3-0.6b`, written into the script. The
+model actually deployed here is `qwen3-0.6b-gguf`, so the example failed with "model does not
+exist" (found during the Phase 5 step 6 live check). The user wanted the example to take the
+model from a setting, `OFFSERVE_MODEL`, and otherwise use the first model the gateway offers.
+
+### Agreed rules
+1. If `OFFSERVE_MODEL` is set, chat.py uses that model and does not ask the gateway for its list. (you)
+2. If it is not set, chat.py calls `GET /v1/models` (with the API key, over HTTPS, trusting the CA) and uses the first model. The gateway's list holds only models that are ready and that this key may use, sorted by name. (you)
+3. Its first line names the model it uses and why: `Model: qwen3-0.6b-gguf (first ready model; set OFFSERVE_MODEL to choose)`, or `Model: X (from OFFSERVE_MODEL)`. (suggestion: so a surprise choice is visible)
+4. An empty list exits with code 1 and sends no chat: `No model is ready for this key; deploy one (platform deploy MODEL:VERSION --wait) or set OFFSERVE_MODEL`. (suggestion)
+5. If the list cannot be read, chat.py exits with code 1 and a one-line reason: `Cannot list models at URL: invalid API key (401)`, or the connection or certificate error, with no traceback. (suggestion: matches the CLI's one-line errors)
+6. `OFFSERVE_MODEL` is documented in chat.py's opening notes. dev.sh's printed `OFFSERVE_API_KEY=<key> uv run examples/chat.py` line stays the same and now works with your deployed model. (suggestion)
+7. Tests: a new tests/e2e/chat-example.sh runs the real chat.py against a small local HTTPS stand-in gateway with a throwaway CA, offline, one check per rule. It is also added to CI's scripts job. (suggestion)
+
+### What changed
+The same command as before now works with whatever model is deployed:
+
+```bash
+OFFSERVE_API_KEY=<key> uv run examples/chat.py
+# Model: qwen3-0.6b-gguf (first ready model; set OFFSERVE_MODEL to choose)
+# Normal: Hello! How can I assist you today?
+# Stream: ...
+```
+
+To pick a model yourself, set it: `OFFSERVE_MODEL=qwen3-0.6b-gguf OFFSERVE_API_KEY=<key> uv run
+examples/chat.py`. Without the setting, the example asks the gateway which models this key may
+use and that are ready (the list is sorted by name) and takes the first.
+
+If no model is ready, it stops before sending anything and says how to deploy one. If the list
+cannot be read (a wrong or revoked key, nothing listening, an untrusted certificate), it stops
+with one line, for example `Cannot list models at https://localhost:8000/v1: invalid API key
+(401)`, instead of a long Python error.
+
+### Files changed
+- `examples/chat.py`: takes the model from `OFFSERVE_MODEL` or the gateway's list, says which
+  on its first line, and explains a failed list in one line.
+- `tests/e2e/chat-example.sh`: new; runs the real example against a small stand-in gateway on
+  this machine (HTTPS with a throwaway CA) and checks each rule.
+- `.github/workflows/ci.yaml`: installs uv in the scripts job and runs the new check.
+
+---
+
 ## HTTPS with a local CA, and the image and secret scan (Phase 5, step 6)
 
 **Date and time:** 2026-12-23 15:13 IST
