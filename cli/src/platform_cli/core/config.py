@@ -1,5 +1,12 @@
+"""Where the control plane is, and the login that `platform login` saved."""
+
+import contextlib
+import json
 import os
-from dataclasses import dataclass
+import stat
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:8080"
 
@@ -11,12 +18,70 @@ class CliError(Exception):
 @dataclass(frozen=True)
 class Settings:
     url: str
-    admin_token: str
+    # Empty for `platform login`, which has no token yet.
+    token: str = field(default="", repr=False)
 
 
-def load_settings() -> Settings:
+def _url_from_environment() -> str:
+    return os.environ.get("PLATFORM_URL", "").strip().rstrip("/")
+
+
+def login_url() -> str:
+    """The control plane that `platform login` and `platform admin init` talk to."""
+    return _url_from_environment() or DEFAULT_URL
+
+
+def setup_settings() -> Settings:
+    """For `platform admin init` only: the ADMIN_TOKEN from .env."""
     token = os.environ.get("PLATFORM_ADMIN_TOKEN", "").strip()
     if not token:
         raise CliError("PLATFORM_ADMIN_TOKEN is not set (use the ADMIN_TOKEN value from .env)")
-    url = os.environ.get("PLATFORM_URL", "").strip() or DEFAULT_URL
-    return Settings(url=url.rstrip("/"), admin_token=token)
+    return Settings(url=login_url(), token=token)
+
+
+def load_settings() -> Settings:
+    """The saved login. Its token is only ever sent to the address it came from."""
+    path = credentials_path()
+    try:
+        with path.open() as file:
+            if stat.S_IMODE(os.fstat(file.fileno()).st_mode) & 0o077:
+                raise CliError(f"other people can read {path}; run: chmod 600 '{path}'")
+            saved = json.load(file)
+        settings = Settings(url=saved["url"], token=saved["token"])
+    except FileNotFoundError:
+        raise CliError("not logged in; run platform login") from None
+    except OSError as exc:
+        raise CliError(f"cannot read {path}: {exc.strerror}") from None
+    except (ValueError, KeyError, TypeError):
+        raise CliError(f"{path} is damaged; run platform login again") from None
+    url = _url_from_environment() or settings.url
+    if url != settings.url:
+        raise CliError(f"not logged in to {url}; run platform login")
+    return settings
+
+
+def credentials_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME", "").strip() or Path.home() / ".config"
+    return Path(base) / "offserve" / "credentials.json"
+
+
+def save_login(url: str, token: str, username: str) -> None:
+    """Write a new file (mode 600 from the start) and move it over the old one."""
+    path = credentials_path()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".credentials-")
+        try:
+            with os.fdopen(handle, "w") as file:
+                json.dump({"url": url, "token": token, "username": username}, file)
+            os.replace(temporary, path)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
+            raise
+    except OSError as exc:
+        raise CliError(f"cannot save the login in {path}: {exc.strerror}") from None
+
+
+def delete_login() -> None:
+    credentials_path().unlink(missing_ok=True)

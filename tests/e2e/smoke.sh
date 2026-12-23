@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for the whole stack. Needs `./dev.sh up`, .env, and the
-# Qwen3-0.6B files in MODELS_DIR/qwen3-0.6b (it registers and deploys them if needed).
+# End-to-end smoke test for the whole stack. Needs `./dev.sh up`, .env, a saved login of an
+# admin (`platform login`; the test creates teams), and the Qwen3-0.6B files in MODELS_DIR/qwen3-0.6b (it registers and deploys them if needed).
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -15,10 +15,9 @@ if [[ ! -f .env ]]; then
   echo "No .env found. Run ./dev.sh init and ./dev.sh up first." >&2
   exit 1
 fi
-PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)"
 CONTROLPLANE_PORT="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
 PLATFORM_URL="http://127.0.0.1:${CONTROLPLANE_PORT:-8080}"
-export PLATFORM_ADMIN_TOKEN PLATFORM_URL
+export PLATFORM_URL
 
 pass() { echo "PASS  $1"; }
 fail() {
@@ -72,6 +71,13 @@ chat_body() {
   printf '{"model":"%s","messages":[{"role":"user","content":"Say hi."}],"max_tokens":%s,"stream":%s,"chat_template_kwargs":{"enable_thinking":false}}' \
     "$1" "$2" "$3"
 }
+
+# Uses your own saved login: no password or admin token is read by this script.
+if ! platform users list >/dev/null 2>"$TMP/login.err"; then
+  cat "$TMP/login.err" >&2
+  echo "run platform login first (as an admin)" >&2
+  exit 1
+fi
 
 suffix="$(openssl rand -hex 4)"
 

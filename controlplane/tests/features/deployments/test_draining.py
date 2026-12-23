@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from fakes.runtime import FakeBusy, FakeClock, FakeDriver
 from support import (
+    SESSION_TOKEN,
     deploy,
     deployment,
     register_cpu_model,
@@ -21,7 +22,6 @@ from support import (
 
 GPU, CPU = "qwen3-0.6b", "qwen3-0.6b-gguf"
 CPU_CONTAINER = "offserve-model-qwen3-0.6b-gguf-1"
-ADMIN_TOKEN = "test-admin-token-" + "x" * 32  # as in conftest.py
 
 
 async def _ready(client: AsyncClient, models_dir: Path, reconcile, name: str = CPU, **opts):
@@ -234,7 +234,7 @@ async def test_drain_rule6_the_limit_is_a_setting(
 ) -> None:
     app = make_app(drain_timeout_seconds=30)
     transport = ASGITransport(app=app)
-    headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+    headers = {"Authorization": f"Bearer {SESSION_TOKEN}"}
     async with AsyncClient(transport=transport, base_url="http://t", headers=headers) as client:
         reconcile = app.state.reconciler.tick
         await _ready(client, models_dir, reconcile)
@@ -257,7 +257,7 @@ async def test_drain_rule6_limit_0_stops_at_once(
 ) -> None:
     app = make_app(drain_timeout_seconds=0)
     transport = ASGITransport(app=app)
-    headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+    headers = {"Authorization": f"Bearer {SESSION_TOKEN}"}
     async with AsyncClient(transport=transport, base_url="http://t", headers=headers) as client:
         reconcile = app.state.reconciler.tick
         await _ready(client, models_dir, reconcile)

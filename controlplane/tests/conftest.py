@@ -16,7 +16,7 @@ from controlplane.main import create_app
 from fakes.gateway_metrics import FakeGatewayMetrics
 from fakes.model_server import FakeModelServer
 from fakes.runtime import FakeBusy, FakeClock, FakeDriver, FakeProbe
-from support import alembic
+from support import SESSION_TOKEN, alembic, seed_session
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 GATEWAY_DB_PASSWORD = "gateway-test-password"
@@ -24,6 +24,8 @@ ADMIN_TOKEN = "test-admin-token-" + "x" * 32
 HOST_MODELS_DIR = "/srv/models"
 ALL_TABLES = ", ".join(
     (
+        "user_sessions",
+        "users",
         "rollouts",
         "traffic_splits",
         "eval_case_results",
@@ -63,6 +65,8 @@ async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
     engine = create_async_engine(database_url)
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {ALL_TABLES}"))
+        # Most tests talk to the API as this logged-in admin; test_users.py starts without it.
+        await seed_session(conn, "tester", "admin", SESSION_TOKEN)
     yield engine
     await engine.dispose()
 
@@ -165,7 +169,7 @@ async def app(make_app: Callable[..., FastAPI]) -> AsyncIterator[FastAPI]:
 @pytest.fixture
 async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
     transport = ASGITransport(app=app)
-    headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+    headers = {"Authorization": f"Bearer {SESSION_TOKEN}"}
     async with AsyncClient(transport=transport, base_url="http://test", headers=headers) as c:
         yield c
 

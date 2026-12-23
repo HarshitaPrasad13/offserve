@@ -1,6 +1,7 @@
 import hashlib
 import secrets
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -58,12 +59,17 @@ async def list_keys(session: AsyncSession) -> list[ApiKey]:
     return list(result.scalars())
 
 
-async def revoke_key(session: AsyncSession, key_id: uuid.UUID) -> ApiKey | None:
-    """Revoke the key. Revoking again keeps the first revoked_at. Returns None if unknown."""
+async def revoke_key(
+    session: AsyncSession,
+    key_id: uuid.UUID,
+    may_use_team: Callable[[str], bool] = lambda team: True,
+) -> ApiKey | None:
+    """Revoke the key. Revoking again keeps the first revoked_at. Returns None if the key is
+    unknown or belongs to a team the caller may not use."""
     api_key = (
         await session.execute(select(ApiKey).where(ApiKey.id == key_id).with_for_update(of=ApiKey))
     ).scalar_one_or_none()
-    if api_key is None:
+    if api_key is None or not may_use_team(api_key.team.name):
         return None
     if api_key.revoked_at is None:
         api_key.revoked_at = datetime.now(UTC)

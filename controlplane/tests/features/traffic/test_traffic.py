@@ -9,11 +9,10 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from fakes.runtime import FakeClock
-from support import deploy, register_cpu_model, routes, undeploy
+from support import SESSION_TOKEN, deploy, register_cpu_model, routes, undeploy
 
 NAME = "qwen3-0.6b-gguf"
 TRAFFIC = f"/admin/traffic/{NAME}"
-ADMIN_TOKEN = "test-admin-token-" + "x" * 32  # as in conftest.py
 
 
 async def _ready(client: AsyncClient, models_dir: Path, reconcile, *versions: str) -> None:
@@ -249,7 +248,7 @@ async def test_split_rule15_the_split_survives_a_control_plane_restart(
     await _set(client, "2", 25, "1")
 
     restarted = make_app()
-    headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+    headers = {"Authorization": f"Bearer {SESSION_TOKEN}"}
     async with AsyncClient(
         transport=ASGITransport(app=restarted), base_url="http://test", headers=headers
     ) as after:

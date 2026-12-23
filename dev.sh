@@ -22,6 +22,8 @@ Usage: ./dev.sh <command>
   up --no-build   start from images already on this machine (no build, no internet)
   down            stop the stack and its model containers (data volume is kept)
   logs [service]  follow logs (all services, or one)
+  reset-admin NAME [--password-stdin]
+                  set a new password for an admin who forgot theirs
 EOF
 }
 
@@ -157,9 +159,13 @@ offserve is up.
                         password: grep GRAFANA_ADMIN_PASSWORD .env)
 
 Use the CLI:
-  export PLATFORM_URL="$controlplane_url"
-  export PLATFORM_ADMIN_TOKEN="\$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)"
-  alias platform='uv run --project cli platform'
+  export PLATFORM_URL="$controlplane_url"; alias platform='uv run --project cli platform'
+
+The first time only, create the first admin (asks for a username and a password):
+  PLATFORM_ADMIN_TOKEN="\$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)" platform admin init
+
+Log in (lasts 12 hours):
+  platform login
 
 Register a model from your models folder, then deploy it (models you deployed
 before start again by themselves):
@@ -194,11 +200,46 @@ cmd_logs() {
   compose logs -f "$@"
 }
 
+# For an admin who forgot their password. The new password goes to the control plane container
+# on stdin, never as an argument, and is changed straight in the database.
+cmd_reset_admin() {
+  local name="" from_stdin=0 password again
+  while (($#)); do
+    case "$1" in
+      --password-stdin) from_stdin=1 ;;
+      -*) name="" && break ;;
+      *) name="$1" ;;
+    esac
+    shift
+  done
+  if [[ -z "$name" ]]; then
+    usage >&2
+    exit 1
+  fi
+  require_env
+  if ((from_stdin)); then
+    IFS= read -r password || [[ -n "$password" ]] || true
+  else
+    read -rsp "New password for $name (15 to 128 characters): " password
+    echo >&2
+    read -rsp "Again: " again
+    echo >&2
+    if [[ "$password" != "$again" ]]; then
+      echo "error: the two passwords are different" >&2
+      exit 1
+    fi
+  fi
+  # DOCKER_GID is not needed to reach a running container; a dummy skips the lookup.
+  printf '%s\n' "$password" | DOCKER_GID=0 compose exec -T controlplane \
+    python -m controlplane.features.users.reset_admin "$name"
+}
+
 case "${1:-}" in
   init) cmd_init ;;
   up) shift; cmd_up "$@" ;;
   down) cmd_down ;;
   logs) shift; cmd_logs "$@" ;;
+  reset-admin) shift; cmd_reset_admin "$@" ;;
   -h | --help | help | "") usage ;;
   *)
     usage >&2

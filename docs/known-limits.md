@@ -1,4 +1,4 @@
-# Known limits (Phase 2 to Phase 4)
+# Known limits (Phase 2 to Phase 5)
 
 - **Docker only.** The stack runs with Docker Compose on one machine; there is no k3s setup yet (Phase 6).
 - **The control plane has full control of Docker.** It starts model containers through the Docker socket (`/var/run/docker.sock`), which can do anything Docker can. This is a development shortcut; the Kubernetes driver replaces it in Phase 6.
@@ -7,7 +7,13 @@
 - **A model started before Phase 4 is waited on for the whole drain time limit.** Draining asks llama.cpp's `/metrics` page how busy it is, which only exists for containers started with `--metrics` (every container started from Phase 4 on). A model container started earlier gives no answer, so its undeploy waits the full 60 s. Deploying it again (after an undeploy) fixes this.
 - **Draining is checked every 5 seconds.** The deployment loop looks at draining models on each pass, so a model with no requests left still stops 5 to 10 s after `platform undeploy`.
 - **The route list has no password.** The gateway reads `/internal/routes` from the control plane without a token. It holds only model names and internal addresses, and the control plane's port is published only on `127.0.0.1`. Phase 5 adds proper access control.
-- **One temporary admin token.** Anyone with `ADMIN_TOKEN` can manage every key and model. Every registered model is recorded as added by `admin`. Roles and named users come in Phase 5.
+- **Fixed in Phase 5: one shared admin token.** Everyone used to manage the platform with the same `ADMIN_TOKEN`. Now each person has their own user (`admin`, `deployer` or `user`), logs in with `platform login`, and every `/admin` endpoint checks their role. `ADMIN_TOKEN` is used only once, by `platform admin init`, to create the first admin. Models registered before Phase 5 still say they were added by `admin`; that username is reserved.
+- **`ADMIN_TOKEN` stays in `.env`.** After the first admin exists it opens nothing, but it is still a secret: anyone who has it before `platform admin init` has been run could create the first admin. Run `admin init` right after the first `./dev.sh up`.
+- **Logins and passwords travel as plain HTTP until HTTPS (Phase 5 step 4).** The control plane port is published on `127.0.0.1` only, so they stay on this machine.
+- **The failed-login limit lives in the control plane's memory.** After 5 wrong passwords for one username in 5 minutes, that username is refused (429) for the rest of the 5 minutes. A control plane restart clears the count. It counts per username, not per address, so someone could keep a known username locked out by guessing wrong on purpose.
+- **Each login check uses about 64 MiB for a moment.** Passwords are hashed with argon2id, which is slow and memory-hungry on purpose. At most two run at once, so a burst of logins adds up to about 128 MiB to the control plane briefly and waits in line.
+- **Users cannot be deleted or renamed, and a deployer has exactly one team.** A user who leaves is disabled (`platform users disable`), so their name stays meaningful in the records. To move a deployer to another team, create a new user.
+- **A login lasts 12 hours, with no "keep me logged in".** After 12 hours the CLI says `not logged in or session expired; run platform login`. Logins end at once on `logout`, `users disable`, a password change (other logins only) or `./dev.sh reset-admin`.
 - **The fit check uses settings, not the real GPU.** GPU memory is a setting (4 GB by default). It does not read the GPU itself, and it does not know about programs outside offserve that use GPU memory.
 - **Images are never downloaded.** Each engine image must be loaded once with `docker pull` before a deploy that uses it; otherwise the deploy fails with that command in the reason.
 - **Rate limits live in one gateway process.** Token buckets are kept in memory, so the gateway runs exactly one worker. Two gateway copies would each allow the full limit (double the rate), and a restart resets the buckets.

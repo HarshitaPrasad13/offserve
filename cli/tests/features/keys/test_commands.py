@@ -5,7 +5,7 @@ import httpx
 
 from platform_cli.core import client
 from platform_cli.main import app
-from support import TOKEN, runner
+from support import TOKEN, runner, save_login
 
 KEY_ID = "0b6f7c1e-6d1a-4b8e-9a51-2f3c4d5e6f70"
 ITEM = {
@@ -107,12 +107,11 @@ def test_validation_error_detail_list(cp):
     assert result.stderr == "error: request failed (422): String should match pattern\n"
 
 
-def test_connection_error(monkeypatch):
+def test_connection_error(monkeypatch, config_home):
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 
-    monkeypatch.setenv("PLATFORM_ADMIN_TOKEN", TOKEN)
-    monkeypatch.delenv("PLATFORM_URL", raising=False)
+    save_login(config_home, "http://127.0.0.1:8080")
     monkeypatch.setattr(
         client, "api_request", partial(client.api_request, transport=httpx.MockTransport(refuse))
     )
@@ -124,13 +123,3 @@ def test_connection_error(monkeypatch):
         "error: cannot reach the control plane at http://127.0.0.1:8080"
     )
     assert len(result.stderr.splitlines()) == 1
-
-
-def test_missing_admin_token(monkeypatch):
-    monkeypatch.delenv("PLATFORM_ADMIN_TOKEN", raising=False)
-
-    result = runner.invoke(app, ["keys", "list"])
-
-    assert result.exit_code == 1
-    assert "PLATFORM_ADMIN_TOKEN is not set" in result.stderr
-    assert TOKEN not in result.output

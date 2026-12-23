@@ -6,6 +6,7 @@ FastAPI uses for its own errors, so the CLI shows every error the same way.
 """
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from controlplane.core.engines import FakeEngineOff
@@ -15,6 +16,7 @@ from controlplane.features.registry import errors as registry_errors
 from controlplane.features.registry.inspection import InspectionError
 from controlplane.features.rollouts import errors as rollout_errors
 from controlplane.features.traffic import errors as traffic_errors
+from controlplane.features.users import errors as user_errors
 
 STATUS_FOR_ERROR: dict[type[Exception], int] = {
     # Rule 18: unknown names.
@@ -58,13 +60,31 @@ STATUS_FOR_ERROR: dict[type[Exception], int] = {
     rollout_errors.NoBaseline: status.HTTP_409_CONFLICT,
     rollout_errors.Finishing: status.HTTP_409_CONFLICT,
     rollout_errors.InProgress: status.HTTP_409_CONFLICT,
+    # Phase 5 users and login (users rules 3, 9, 10, 14, 17 and 18).
+    user_errors.AlreadyInitialised: status.HTTP_409_CONFLICT,
+    user_errors.UserExists: status.HTTP_409_CONFLICT,
+    user_errors.LastAdmin: status.HTTP_409_CONFLICT,
+    user_errors.UserNotFound: status.HTTP_404_NOT_FOUND,
+    user_errors.TeamNotFound: status.HTTP_404_NOT_FOUND,
+    user_errors.WrongLogin: status.HTTP_401_UNAUTHORIZED,
+    user_errors.TooManyFailures: status.HTTP_429_TOO_MANY_REQUESTS,
 }
 
 
 def install_error_handlers(app: FastAPI) -> None:
     async def handle(request: Request, exc: Exception) -> JSONResponse:
         code = next(s for cls, s in STATUS_FOR_ERROR.items() if isinstance(exc, cls))
-        return JSONResponse({"detail": str(exc)}, status_code=code)
+        headers = {}
+        if isinstance(exc, user_errors.TooManyFailures):
+            headers["Retry-After"] = str(exc.retry_after)
+        return JSONResponse({"detail": str(exc)}, status_code=code, headers=headers)
+
+    async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's own answer repeats what was sent ("input"), which could be a password.
+        detail = [{key: e[key] for key in ("type", "loc", "msg")} for e in exc.errors()]
+        return JSONResponse({"detail": detail}, status_code=status.HTTP_422_UNPROCESSABLE_CONTENT)
+
+    app.add_exception_handler(RequestValidationError, invalid)
 
     for error_class in STATUS_FOR_ERROR:
         app.add_exception_handler(error_class, handle)

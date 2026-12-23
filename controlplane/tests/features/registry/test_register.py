@@ -48,7 +48,7 @@ async def test_rule_04_add_registers_with_name_version_license_and_description(
     assert (body["name"], body["version"], body["license"]) == ("qwen3-0.6b", "1", "apache-2.0")
     assert body["description"] == "small chat"
     assert body["path"] == "qwen3-0.6b"
-    assert body["added_by"] == "admin"
+    assert body["added_by"] == "tester"  # Phase 5 step 1 rule 26
 
 
 async def test_rule_05_names_and_versions_must_use_safe_characters(

@@ -17,7 +17,10 @@ Needs Docker with GPU support, uv, and the model in `~/models/qwen3-0.6b` (see `
 ./dev.sh up            # builds, starts and waits until vLLM is loaded (a few minutes)
 
 # Create a team, then a key for it (the key is printed once, on stdout)
-export PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)"
+# The first time only: create the first admin. Then log in (lasts 12 hours).
+PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)" \
+  uv run --project cli platform admin init
+uv run --project cli platform login
 uv run --project cli platform teams create demo                 # default limit: burst 20, refill 2/s
 uv run --project cli platform keys create --team demo
 uv run --project cli platform keys list
@@ -27,7 +30,7 @@ uv run --project cli platform teams update demo --burst 50      # change the tea
 # Chat through the OpenAI SDK (one normal and one streamed answer)
 OFFSERVE_API_KEY=sk-os-... uv run examples/chat.py
 
-# End-to-end checks (auth, streaming, 404, revoke, rate limit)
+# End-to-end checks; uses your login (auth, streaming, 404, revoke, rate limit)
 tests/e2e/smoke.sh
 
 ./dev.sh logs gateway  # follow one service's logs

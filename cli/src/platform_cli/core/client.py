@@ -3,7 +3,7 @@ from typing import Any, NoReturn
 import httpx
 import typer
 
-from platform_cli.core.config import CliError, load_settings
+from platform_cli.core.config import CliError, Settings, load_settings
 
 TIMEOUT_SECONDS = 10.0
 # For requests that read whole model files (add, verify): connecting must still be quick, but
@@ -18,10 +18,13 @@ def call(
     *,
     params: dict[str, Any] | None = None,
     timeout: float | httpx.Timeout = TIMEOUT_SECONDS,
+    settings: Settings | None = None,
 ) -> Any:
     """Like api_request, but an error is printed as one line on stderr and exits with code 1."""
     try:
-        return api_request(method, path, json=json, params=params, timeout=timeout)
+        return api_request(
+            method, path, json=json, params=params, timeout=timeout, settings=settings
+        )
     except CliError as exc:
         fail(str(exc))
 
@@ -39,10 +42,13 @@ def api_request(
     params: dict[str, Any] | None = None,
     timeout: float | httpx.Timeout = TIMEOUT_SECONDS,
     transport: httpx.BaseTransport | None = None,
+    settings: Settings | None = None,
 ) -> Any:
-    """Call the control plane admin API and return the decoded JSON body."""
-    settings = load_settings()
-    headers = {"Authorization": f"Bearer {settings.admin_token}"}
+    """Call the control plane admin API and return the decoded JSON body.
+
+    Uses the saved login unless `settings` says otherwise (login itself, and admin init)."""
+    settings = settings or load_settings()
+    headers = {"Authorization": f"Bearer {settings.token}"} if settings.token else {}
     try:
         with httpx.Client(
             base_url=settings.url, headers=headers, timeout=timeout, transport=transport
@@ -52,7 +58,8 @@ def api_request(
         reason = str(exc) or type(exc).__name__
         raise CliError(f"cannot reach the control plane at {settings.url}: {reason}") from None
 
-    if response.is_error:
+    # A redirect is an error too: a password or token is never sent on to another address.
+    if not response.is_success:
         raise CliError(f"request failed ({response.status_code}): {_error_detail(response)}")
     try:
         return response.json()

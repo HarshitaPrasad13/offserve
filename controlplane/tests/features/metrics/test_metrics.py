@@ -16,7 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from controlplane.features.deployments.reconciler import RECONCILER_LOCK_ID
 from fakes.runtime import FakeClock, FakeDriver, FakeProbe
-from support import deploy, deployment, register_cpu_model, register_gpu_model, undeploy
+from support import (
+    SESSION_TOKEN,
+    deploy,
+    deployment,
+    register_cpu_model,
+    register_gpu_model,
+    undeploy,
+)
 
 DEPLOYMENTS = "controlplane_deployments"
 RESTARTS = "controlplane_restarts_total"
@@ -322,6 +329,8 @@ async def test_step6_rule8_no_ids_reasons_logs_paths_or_tokens(
         HOST_MODELS_DIR,
         str(models_dir),
         ADMIN_TOKEN,
+        SESSION_TOKEN,
+        "tester",
         'version="',
         'team="',
     ):

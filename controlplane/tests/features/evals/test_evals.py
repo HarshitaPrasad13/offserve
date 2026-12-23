@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from fakes.model_server import FakeModelServer
 from support import (
+    SESSION_TOKEN,
     case,
     deploy,
     latest_eval,
@@ -65,7 +66,7 @@ async def test_eval_rule1_the_repo_dataset_general_v1_is_valid_with_about_40_cas
     make_app: Callable[..., FastAPI], models_dir: Path
 ) -> None:
     app = make_app(evals_dir=str(REPO_EVALS))
-    headers = {"Authorization": f"Bearer {'test-admin-token-' + 'x' * 32}"}
+    headers = {"Authorization": f"Bearer {SESSION_TOKEN}"}
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://t", headers=headers
     ) as client:

@@ -20,10 +20,9 @@ from httpx import ASGITransport, AsyncClient
 
 import rollout_helpers
 from fakes.runtime import FakeClock, FakeDriver
-from support import deploy, register_cpu_model, routes, state_of, undeploy
+from support import SESSION_TOKEN, deploy, register_cpu_model, routes, state_of, undeploy
 
 NAME = "qwen3-0.6b-gguf"
-ADMIN_TOKEN = "test-admin-token-" + "x" * 32  # as in conftest.py
 STEP = 600  # the default step time: 10 minutes
 # The deployment's own reason after 3 failed starts with the fake Docker's error "boom".
 FAILED_START = "failed 3 times in 10 minutes; last: could not start the container: boom"
@@ -105,7 +104,7 @@ async def _to_complete(client: AsyncClient, reconcile, clock: FakeClock) -> None
 async def _restarted(make_app: Callable[..., FastAPI], **settings) -> AsyncIterator:
     """A new control plane on the same database: a client and its loop pass."""
     app = make_app(**settings)
-    headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+    headers = {"Authorization": f"Bearer {SESSION_TOKEN}"}
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test", headers=headers
     ) as client:

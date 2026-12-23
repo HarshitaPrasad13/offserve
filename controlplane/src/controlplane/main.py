@@ -9,7 +9,8 @@ from fastapi import Depends, FastAPI
 from controlplane.core.config import Settings
 from controlplane.core.db import create_engine, create_sessionmaker
 from controlplane.core.http_errors import install_error_handlers
-from controlplane.core.security import require_admin
+from controlplane.core.permissions import ADMIN_PREFIX
+from controlplane.core.security import require_permission
 from controlplane.features.deployments.reconciler import Clock, Reconciler, utc_now
 from controlplane.features.deployments.router import internal_router
 from controlplane.features.deployments.router import router as deployments_router
@@ -27,6 +28,9 @@ from controlplane.features.rollouts.gateway_metrics import GatewayMetrics, http_
 from controlplane.features.rollouts.router import router as rollouts_router
 from controlplane.features.teams.router import router as teams_router
 from controlplane.features.traffic.router import router as traffic_router
+from controlplane.features.users.passwords import LoginLimiter, Passwords
+from controlplane.features.users.router import open_router as login_router
+from controlplane.features.users.router import router as users_router
 from controlplane.runtime.driver import RuntimeDriver
 from controlplane.runtime.engines import build_adapters
 from controlplane.runtime.health import (
@@ -49,7 +53,7 @@ def create_app(
     """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe`, `eval_asker`,
     `clock` and `gateway_metrics` instead of Docker, HTTP and the real time."""
     # Settings() raises if CONTROLPLANE_ADMIN_TOKEN is missing or too short, so the app refuses
-    # to start without a usable admin token.
+    # to start without a safe token for creating the first admin (its only use).
     settings = settings or Settings()
     engine = create_engine(settings.database_url)
     sessionmaker = create_sessionmaker(engine)
@@ -113,6 +117,8 @@ def create_app(
     app.state.evals = evals
     app.state.clock = clock
     app.state.metrics = metrics
+    app.state.passwords = Passwords()
+    app.state.login_limiter = LoginLimiter()
     app.state.deploy_limits = DeployLimits.from_gb(
         gpu_memory_gb=settings.gpu_memory_gb,
         cpu_memory_gb=settings.cpu_memory_gb,
@@ -129,8 +135,10 @@ def create_app(
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
-    admin = [Depends(require_admin)]
+    app.include_router(login_router, prefix=ADMIN_PREFIX)
+    logged_in = [Depends(require_permission)]
     for router in (
+        users_router,
         teams_router,
         keys_router,
         registry_router,
@@ -139,7 +147,7 @@ def create_app(
         traffic_router,
         rollouts_router,
     ):
-        app.include_router(router, prefix="/admin", dependencies=admin)
+        app.include_router(router, prefix=ADMIN_PREFIX, dependencies=logged_in)
     app.include_router(internal_router)
     app.include_router(metrics_router)
     return app

@@ -6,6 +6,149 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Named users, login and roles (Phase 5, step 1)
+
+**Date and time:** 2026-12-23 11:20 IST
+
+### What the user wanted
+The platform should be safe for a real offline site. Until now everyone shared one admin
+password-like value (`ADMIN_TOKEN`), so there was no way to tell who did what or to give
+someone less power than full control. The user wanted named people, each with their own
+login and a role (admin, deployer or user), checked on every management request. The first
+admin should be created safely from the existing `ADMIN_TOKEN`, there should be commands to
+create, list and disable users, and an old install must keep starting. A forgotten admin
+password should be fixable from the machine itself. Every script and guide that used
+`ADMIN_TOKEN` should be updated, and `./dev.sh up` should print the new one-line terminal
+setup.
+
+### Agreed rules
+*First admin and upgrade*
+1. An old `.env` starts unchanged; teams, keys, models and deployments are kept, and API keys keep working. (you)
+2. `platform admin init` asks for a username and password and creates the first `admin`; it needs `ADMIN_TOKEN`, passed as `PLATFORM_ADMIN_TOKEN`. (you)
+3. If any user exists, it gets 409 `an admin already exists; use platform login`; of two simultaneous runs, only one succeeds. (you: build-plan)
+4. `ADMIN_TOKEN` works only for `admin init`; every other endpoint answers it with 401. (you: build-plan)
+
+*Login*
+
+5. `platform login` asks for username and password and gets a random token that expires after 12 hours; only its hash is stored. (you: build-plan)
+6. Passwords are stored as argon2id hashes, and never printed, logged or returned. (you: build-plan)
+7. Passwords have 15 to 128 characters; others get 422 without echoing the password. (standard: NIST SP 800-63B-4 for the minimum; suggestion: 128)
+8. Passwords come from a hidden prompt or `--password-stdin`, never an argument. This also applies to `users create`, `passwd` and `users reset-password`. (suggestion: arguments show in shell history; you: the other commands)
+9. A wrong password, unknown user or disabled user gets the same 401 `wrong username or password`. (standard: OWASP Authentication)
+10. After 5 failed logins for one username in 5 minutes, further tries get 429 with `Retry-After`; a control plane restart resets the count. (standard: OWASP; suggestion: the numbers)
+11. The CLI saves the token in `~/.config/offserve/credentials.json` with mode 600, refuses a file others can read, and sends the token only to the URL it came from. (you: file and mode; suggestion: the rest)
+12. A missing, unknown or expired token gets 401 `not logged in or session expired; run platform login`. (standard: HTTP 401)
+13. `platform logout` ends the session on the server and deletes the file. (suggestion: shared machines)
+
+*Users*
+
+14. `platform users create NAME --role ROLE [--team TEAM]` asks for a first password; a duplicate name gets 409, a bad role or name 422, an unknown team 404. (you; suggestion: the codes)
+15. `--team` is required for `deployer` and refused for other roles. (suggestion: only deployers are tied to a team)
+16. `platform users list` shows name, role, team, state and created time, never hashes. (you)
+17. `platform users disable NAME` ends that user's sessions at once; `users enable NAME` reverses it. (you: disable; suggestion: enable)
+18. Disabling the last active admin gets 409; users can't be deleted. (suggestion: no lockout, names stay traceable)
+19. `platform passwd` changes your own password, and an admin can run `platform users reset-password NAME`; both end that user's other sessions. (suggestion: the admin knows the first password)
+
+*Roles*
+
+20. `admin` may do everything; only admins manage users and create or change teams. (you: roles; suggestion: the split)
+21. `deployer` may use every model, deploy, logs, eval, traffic and rollout command, and list teams. (suggestion)
+22. A `deployer` may create, list and revoke keys only for their own team: creating for another team gets 403, revoking another team's key gets 404. (you: create; suggestion: list and revoke)
+23. `user` may only read models, deployment status, eval results, traffic and rollouts, not logs, keys or teams. (suggestion: logs may hold sensitive text)
+24. A forbidden action gets 403 `your role (user) may not do this` and changes nothing. (standard: HTTP 403)
+25. One permission table covers every `/admin` endpoint; a test tries every role on each and fails if one is missing from it. (you: build-plan)
+
+*Existing features*
+
+26. `ADDED BY` shows the real username for new models; old ones keep `admin`, so that username is refused. (suggestion: no mix-up)
+27. `./dev.sh up` prints the `admin init` and `login` lines instead of the permanent `PLATFORM_ADMIN_TOKEN` export, and prints the new one-line terminal setup. (you)
+28. `smoke.sh` uses your saved login, and stops with `run platform login first` without one. Every script and guide that used `PLATFORM_ADMIN_TOKEN` is updated. (suggestion: no password in scripts; you: update them all)
+29. `/healthz`, `/internal/routes` and `/metrics` stay as they are until step 3; no new metrics or images. (you)
+
+*Forgotten admin password*
+
+30. `./dev.sh reset-admin NAME` asks for a new password with a hidden prompt (or reads it with `--password-stdin`), changes it straight in the database through the control plane container, and ends that user's sessions. It is recorded in the audit log once step 2 exists. (you)
+31. It exits 1 with `error: ...` for an unknown user, a user who is not an admin, a disabled admin, or a password of the wrong length, and changes nothing. (suggestion)
+32. `./dev.sh help` lists it. (suggestion)
+
+### What changed
+Each person now has their own user and logs in. Before, everyone exported the same secret
+from `.env`:
+
+```
+export PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)"
+platform teams create demo
+```
+
+Now the terminal setup is one line (`./dev.sh up` prints it):
+
+```
+export PLATFORM_URL="http://127.0.0.1:8080"; alias platform='uv run --project cli platform'
+```
+
+The first time only, an admin is created with the `ADMIN_TOKEN` from `.env`. This works once,
+and the token opens nothing else afterwards:
+
+```
+PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)" platform admin init
+platform login            # asks for username and password; lasts 12 hours
+```
+
+A "token" here is a long random value the CLI receives at login and sends with each request.
+It is kept in `~/.config/offserve/credentials.json`, which only you can read (file mode 600).
+The control plane keeps only a fingerprint (hash) of it, and of each password a slow,
+deliberately expensive hash (argon2id), so a copy of the database gives away neither.
+
+Admins manage people with `platform users create / list / disable / enable / reset-password`.
+Anyone can change their own password with `platform passwd` or end their login with `platform
+logout`. A disabled user is logged out at once. Every management request now checks the
+person's role. An admin may do everything. A deployer may work with models, deployments,
+evals, traffic and rollouts, and with API keys of their own team only. A user may only look.
+Anything else gets 403 `your role (user) may not do this`. Five wrong passwords for one
+username within 5 minutes block that username for the rest of the 5 minutes (429).
+
+If the only admin forgets their password, someone on this machine can run `./dev.sh reset-admin
+NAME`. New models now show who added them (`added ... by harshita`); older ones still say
+`admin`.
+
+**Upgrading an existing install:** nothing to change in `.env`. One `./dev.sh up` (with
+internet, to install the password library) adds the user tables, and then `platform admin
+init` and `platform login` are needed once. A `PLATFORM_ADMIN_TOKEN` still exported in an old
+terminal no longer works for normal commands.
+
+Live check (as a temporary admin `claude-temp` with its own login folder, disabled
+afterwards): login and the mode-600 file worked; no token, a wrong token and the real
+`ADMIN_TOKEN` on `/admin/models` all got 401; a second `admin init` got 409; 5 wrong logins
+then 429 with `Retry-After: 300`; a new team and key chatted through the gateway (200), and the
+revoked key got 401; `./dev.sh reset-admin` ended the old login and only the new password
+worked; neither password nor any login token appeared in the control plane log; both users are
+stored as `$argon2id$` hashes. `tests/e2e/monitoring.sh` gave two failures that were there
+before this change: it still expects 7 deployment states, but Phase 4 added `draining` (8).
+`smoke.sh` was not run in full: it registers the `qwen3-0.6b` safetensors model, which needs a
+GPU and is not on this laptop. The same key, chat and revoke steps were checked by hand with
+the GGUF model.
+
+### Files changed
+- `controlplane/migrations/versions/0008_users.py`: new. Adds the `users` and `user_sessions` tables (the gateway's database user cannot read them).
+- `controlplane/src/controlplane/features/users/`: new. Users, login, logout, passwords, the failed-login limit, and the `reset_admin` command used by `./dev.sh reset-admin`.
+- `controlplane/src/controlplane/core/permissions.py`: new. The one table saying which role may use which endpoint.
+- `controlplane/src/controlplane/core/security.py`: checks the login and the role on every `/admin` request; `ADMIN_TOKEN` is now only for creating the first admin.
+- `controlplane/src/controlplane/main.py`, `core/http_errors.py`: wire in the new endpoints and checks; new error codes; error answers no longer repeat what was sent, so a password is never echoed.
+- `controlplane/src/controlplane/features/keys/router.py`, `keys/service.py`: deployers see, create and revoke keys of their own team only.
+- `controlplane/src/controlplane/features/registry/router.py`: records the real username as "added by".
+- `controlplane/pyproject.toml`, `controlplane/uv.lock`: the `argon2-cffi` password library.
+- `cli/src/platform_cli/features/users/`, `cli/src/platform_cli/core/passwords.py`: new. `admin init`, `login`, `logout`, `passwd` and `users ...`; passwords come from a hidden prompt or stdin only.
+- `cli/src/platform_cli/core/config.py`, `core/client.py`, `main.py`: use the saved login (mode 600, only sent to its own address) instead of `PLATFORM_ADMIN_TOKEN`; never follow a redirect.
+- `dev.sh`: prints the new one-line setup, `admin init` and `login`; adds `reset-admin`.
+- `.env.example`: says `ADMIN_TOKEN` is used once, for the first admin.
+- Scripts and guides that used `PLATFORM_ADMIN_TOKEN`: `tests/e2e/smoke.sh` (uses your login), `docs/phase-1.md` and `docs/phase-2.md` (new setup). Checked and needing no change: `tests/e2e/monitoring.sh`, `tests/e2e/rollouts-config.sh`, `tests/e2e/monitoring-config.sh` and `tests/e2e/dev-up-no-build.sh` (only a dummy `ADMIN_TOKEN` for reading the Compose file), and `examples/chat.py` (uses an API key). `docs/phase-1-and-2-verification.md` keeps the old line because it records a past run.
+- `tests/e2e/users-config.sh` (new) and `.github/workflows/ci.yaml`: checks for rules 27, 28 and 30 to 32, run in CI.
+- `controlplane/tests/features/users/test_users.py`, `cli/tests/features/users/test_commands.py`: new. Tests for rules 1 to 31, including every role on every endpoint.
+- `controlplane/tests/conftest.py`, `support.py` and the tests that built their own client (`test_draining.py`, `test_traffic.py`, `test_rollouts.py`, `test_evals.py`, `test_metrics.py`, `test_register.py`), `cli/tests/conftest.py`, `support.py`, `features/keys/test_commands.py`: existing tests now act as a logged-in admin instead of using `ADMIN_TOKEN`.
+- `docs/known-limits.md`: the shared admin token is marked fixed; new lines for `ADMIN_TOKEN` staying in `.env`, logins over plain HTTP until step 4, the in-memory failed-login limit, argon2's memory use, users that cannot be deleted, and the 12-hour login.
+
+---
+
 ## Eval gate and automatic rollback (Phase 4, step 5)
 
 **Date and time:** 2026-12-23 00:35 IST
