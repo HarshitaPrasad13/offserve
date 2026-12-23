@@ -769,6 +769,12 @@ cmd_up() {
     exit 1
   fi
 
+  # The installer prints its own setup lines (an install already has its admin and model), so
+  # it asks for none of these developer hints (Phase 6 step 4).
+  if [[ "${OFFSERVE_QUIET_UP:-}" == 1 ]]; then
+    echo "offserve is up."
+    return 0
+  fi
   cat <<EOF
 
 offserve is up.

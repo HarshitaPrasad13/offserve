@@ -89,7 +89,9 @@ changed. Then the installer:
    ready; it also checks the whole audit chain;
 2. makes a backup in `backups/<old version>-<date>/`: the database (`db.dump`), the old program
    files and settings (readable only by you);
-3. loads the new images and models, replaces the program files and starts the new version. Your
+3. loads the new images and models, stops the old version (offserve is down from here until the
+   new version is up, a few minutes; deployed models start again by themselves), replaces the
+   program files and starts the new version. Your
    `.env`, `secrets/`, `certs/`, `models/`, `backups/`, `reports/` and all data volumes are kept;
 4. checks again: healthy, the login works, the audit chain is intact, nothing is fewer than
    before, and the same models are ready again.

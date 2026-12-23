@@ -194,8 +194,13 @@ class Install:
         ]
 
     def dev(self, *args: str, what: str) -> None:
-        """./dev.sh in the install folder, its output shown as it comes."""
-        result = subprocess.run([str(self.folder / "dev.sh"), *args], cwd=self.folder)
+        """./dev.sh in the install folder, its output shown as it comes, without the
+        developer setup text after `up` (the installer prints its own)."""
+        result = subprocess.run(
+            [str(self.folder / "dev.sh"), *args],
+            cwd=self.folder,
+            env={**os.environ, "OFFSERVE_QUIET_UP": "1"},
+        )
         if result.returncode != 0:
             raise Stop(1, f"{what} failed (./dev.sh {' '.join(args)} exited {result.returncode})")
 
@@ -795,6 +800,10 @@ def upgrade(args, bundle: Bundle, inst: Install) -> int:
         load_trivy_db(bundle, state["project"])
         step = "copying the models"
         copy_models(bundle, folder)
+        # Stop first: running containers (Prometheus, Grafana) hold the old program files'
+        # folders, which are about to be deleted; deployed models start again by themselves.
+        step = "stopping the old version"
+        inst.dev("down", what="stopping the old version")
         step = "replacing the program files"
         remove_program(folder, state["program_files"])
         state["program_files"] = copy_program(bundle, folder)

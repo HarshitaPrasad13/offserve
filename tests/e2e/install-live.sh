@@ -5,15 +5,15 @@
 # networks. Two parts:
 #
 #   tests/e2e/install-live.sh offline   with Wi-Fi OFF (proves none of it needs the internet):
-#       snapshot of your install; install 1.0.0-rc.2 (claude-temp8 as first admin); chat with the
-#       deployed model with a new team's key; upgrade to 1.0.0-rc.3 and check that users, teams,
-#       the key, models and the audit chain were kept; roll back to rc.2 and check again; upgrade
-#       to rc.3 again; revoke the key; compare your install with the snapshot.
+#       snapshot of your install; install 1.0.0-rc.4 (claude-temp8 as first admin); chat with the
+#       deployed model with a new team's key; upgrade to 1.0.0-rc.5 and check that users, teams,
+#       the key, models and the audit chain were kept; roll back to rc.4 and check again; upgrade
+#       to rc.5 again; revoke the key; compare your install with the snapshot.
 #   tests/e2e/install-live.sh finish    with Wi-Fi ON: the zero-outbound test against offserve-t
 #       (it needs Wi-Fi on, so an attempt to go out could be seen), then uninstall (data kept),
 #       then uninstall --purge; compare your install with the snapshot again.
 #
-# Needs: the signed bundles and verifiers ~/offserve-bundles/offserve-1.0.0-rc.{2,3}.{tar,verify.sh};
+# Needs: the signed bundles and verifiers ~/offserve-bundles/offserve-1.0.0-rc.{4,5}.{tar,verify.sh};
 # ~/.offserve-test/claude-temp8.pw (never printed); a Python 3.12 (uv's is found offline); your
 # stack running with a control plane from the current commit (./dev.sh up), so that it already
 # keeps to its own model containers (rule 1).
@@ -34,8 +34,8 @@ PART="${1:-}"
 D="$HOME/offserve-test-install"
 P=offserve-t
 BUNDLES="$HOME/offserve-bundles"
-OLD=1.0.0-rc.2
-NEW=1.0.0-rc.3
+OLD=1.0.0-rc.4
+NEW=1.0.0-rc.5
 ADMIN=claude-temp8
 PW="$HOME/.offserve-test/$ADMIN.pw"
 SNAP="$HOME/.offserve-test/install-live-snapshot.json"
@@ -64,6 +64,9 @@ check() {
 }
 has() {
   if grep -qE -- "$3" <<<"$2"; then pass "$1"; else fail "$1 (no line matches: $3)"; fi
+}
+lacks() {
+  if grep -qE -- "$3" <<<"$2"; then fail "$1 (a line matches: $3)"; else pass "$1"; fi
 }
 export PLATFORM_URL=https://127.0.0.1:18080 PLATFORM_CA_FILE="$D/certs/ca.crt" XDG_CONFIG_HOME="$TMP/config"
 platform() {
@@ -149,10 +152,17 @@ user_check() { # NAME
 
 # ---- the test install's own state ----
 chat() { # prints the HTTP status of one short chat with the test team's key
-  command curl -s -o "$TMP/chat.json" -w '%{http_code}' --max-time 300 --cacert "$D/certs/ca.crt" \
-    -H @"$TMP/key-header" -H 'Content-Type: application/json' \
-    -d '{"model": "qwen3-0.6b-gguf", "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8}' \
-    https://localhost:18000/v1/chat/completions || echo 000
+  # A new key reaches the gateway within 5 s (its key refresh), so a 401 is retried for 15 s.
+  local code tries=0
+  while true; do
+    code="$(command curl -s -o "$TMP/chat.json" -w '%{http_code}' --max-time 300 --cacert "$D/certs/ca.crt" \
+      -H @"$TMP/key-header" -H 'Content-Type: application/json' \
+      -d '{"model": "qwen3-0.6b-gguf", "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8}' \
+      https://localhost:18000/v1/chat/completions || echo 000)"
+    if [[ "$code" != 401 ]] || ((++tries > 5)); then break; fi
+    sleep 3
+  done
+  echo "$code"
 }
 login() {
   platform login "$ADMIN" --password-stdin <"$PW" >/dev/null && LOGGED_IN=1
@@ -188,7 +198,7 @@ if [[ "$PART" == offline ]]; then
   chmod 600 "$SNAP"
   echo "Snapshot of your install taken ($SNAP)."
 
-  # ---- rules 7 to 16: install rc.2 ----
+  # ---- rules 7 to 16: install rc.4 ----
   echo "== install $OLD (this takes a few minutes) =="
   code=0
   bash "$BUNDLES/offserve-$OLD.verify.sh" --install "$D" "${PORTS[@]}" --python "$PY" --admin "$ADMIN" \
@@ -196,6 +206,7 @@ if [[ "$PART" == offline ]]; then
   sed 's/^/  | /' "$TMP/install.out"
   check "rule 7: the install verified and ran (exit 0)" 0 "$code"
   has "rule 15: it ends with the setup lines" "$(cat "$TMP/install.out")" "^Installed offserve $OLD in $D \\(project $P\\)"
+  lacks "rule 15: dev.sh's developer setup text is not shown" "$(cat "$TMP/install.out")" 'The first time only|platform admin init'
   has "rule 12: it printed the Trivy database's date" "$(cat "$TMP/install.out")" '^Trivy database: [0-9]{4}-[0-9]{2}-[0-9]{2}'
   check "rule 11: the install's version is $OLD" "$OLD" "$(installed_version)"
   check "rule 11: secrets/ is 700 and its files 600" "700 600" \
@@ -224,13 +235,14 @@ if [[ "$PART" == offline ]]; then
   data_checks "after the install"
   BEFORE_SECRETS="$(secrets_sum)"
 
-  # ---- rules 17 to 22: upgrade to rc.3 ----
+  # ---- rules 17 to 22: upgrade to rc.5 ----
   echo "== upgrade to $NEW =="
   code=0
   bash "$BUNDLES/offserve-$NEW.verify.sh" --install "$D" --admin "$ADMIN" --password-stdin \
     "$BUNDLES/offserve-$NEW.tar" <"$PW" >"$TMP/upgrade.out" 2>&1 || code=$?
   sed 's/^/  | /' "$TMP/upgrade.out"
   check "rule 20: the upgrade ran (exit 0)" 0 "$code"
+  lacks "rule 15: ... nor during the upgrade" "$(cat "$TMP/upgrade.out")" 'The first time only|platform admin init'
   has "rule 22: it says what was kept" "$(cat "$TMP/upgrade.out")" "^Upgraded offserve $OLD -> $NEW"
   check "rule 20: the install's version is $NEW" "$NEW" "$(installed_version)"
   check "rule 20: .env names the new images" "OFFSERVE_VERSION=$NEW" "$(grep '^OFFSERVE_VERSION=' "$D/.env")"
@@ -285,7 +297,7 @@ else
   "$D/deploy/install/install.sh" uninstall "$D" >"$TMP/uninstall.out" 2>&1 || code=$?
   sed 's/^/  | /' "$TMP/uninstall.out"
   check "rule 24: uninstall ran (exit 0)" 0 "$code"
-  check "rule 24: no container of offserve-t is left (models included)" 0 \
+  check "rule 24: no container of offserve-t is left (models included)" "0 0" \
     "$(docker ps -aq --filter label=com.docker.compose.project=$P | wc -l) $(docker ps -aq --filter label=offserve.install=$P | wc -l)"
   check "rule 24: its volumes and folder are kept" "yes yes" \
     "$(docker volume ls -q | grep -q "^${P}_pgdata$" && echo yes || echo no) $([[ -d "$D" ]] && echo yes || echo no)"
