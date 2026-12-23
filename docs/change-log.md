@@ -6,6 +6,97 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Model containers cannot reach the internet (Phase 5, step 4)
+
+**Date and time:** 2026-12-23 13:09 IST
+
+### What the user wanted
+For a real offline site, the containers that run the models must not be able to reach the internet, even when the machine itself is online. The user wanted this blocked and proven by a test that runs with Wi-Fi on, without breaking chats, rollouts, evals or monitoring. They first asked for the options for the four published ports (control plane 8080, Prometheus 9090, Grafana 3000, gateway 8000) and chose option A: block what publishes no port, and keep the four published services as they are. Option B, everything internal behind one forwarder container, is written down as the future fix.
+
+### Agreed rules
+*Networks*
+1. A new Docker network `offserve_models` is marked internal: containers on it can't reach the internet, look up outside names, or reach this machine. (you; standard: Docker internal networks)
+2. Every model container (vLLM, llama.cpp, fake engine) starts on `offserve_models` only, under its usual name. The gateway and control plane join that network too, so chats, health checks, draining, evals and rollouts reach models as before. (you)
+3. Postgres and migrate move to a second internal network, `offserve_backend`, which only the gateway and control plane also join. So Postgres has no internet, and model containers can't reach the database. (suggestion: same method, no cost)
+4. From a model container, only the gateway (needs an API key) and the control plane (needs a login or token) can be reached. Postgres, Prometheus and Grafana can't. (suggestion: follows from 2 and 3)
+5. The published ports don't change: gateway 8000 on all interfaces, and control plane 8080, Prometheus 9090 and Grafana 3000 on `127.0.0.1`. These four keep a normal network (option A). (you)
+
+*Keeping it that way*
+
+6. Every 5 seconds, the deployment loop checks each model container's networks. If one is also on another network (an older container, or one connected by hand), the loop moves it without a restart, so chats keep flowing. It connects the container to `offserve_models` under its usual name, then disconnects it from the others. It logs `model container NAME was on network X; moved to offserve_models`. (suggestion: covers the upgrade and keeps rule 2 true)
+7. If `offserve_models` doesn't exist, a deploy fails with a reason naming the network and `run ./dev.sh up`. It never starts on another network. (suggestion)
+
+*Upgrade and limits*
+
+8. An existing install upgrades with one `./dev.sh up`. Compose creates both networks and restarts Postgres, migrate, the gateway and the control plane (a few seconds; data is kept). The running `qwen3-0.6b-gguf:1` container is moved by rule 6 within about 5 seconds, without a restart. (you)
+9. `./dev.sh up`, `up --no-build`, `down` and `init` work as before. No new images and no new metrics. (you)
+10. Known limits:
+    - New line, marked fixed: "model containers could reach the internet".
+    - New limit: the four published services can still reach the internet. Option B (everything internal behind one forwarder) is the future fix. (you: the option B note)
+    - The Docker-socket line adds that the control plane could still start a container on any network. (suggestion)
+
+*Tests*
+
+11. Unit tests with a fake Docker cover rules 2, 6 and 7: model containers start only on the models network, a container found on another network is moved and the warning logged, and a missing network gives the deploy-failed reason. (you)
+12. The new `tests/e2e/egress-config.sh` checks without starting anything: both networks are internal, which service is on which network, the ports are unchanged, the control plane's model-network setting, and no new images. (you)
+13. The new `tests/e2e/egress.sh` is a live check:
+    - It first proves Wi-Fi is on: from the gateway's container, `1.1.1.1:443` and `example.com` must connect. If not, it stops with `FAIL: no internet here, so the block cannot be proven; turn Wi-Fi on`. (you)
+14. Then, for every running model container, `egress.sh` checks:
+    - It is on `offserve_models` only.
+    - From inside its network, these fail: `1.1.1.1:443`, `8.8.8.8:53`, looking up `example.com`, `host.docker.internal`, `postgres:5432`, `prometheus:9090` and `grafana:3000`.
+    - `gateway:8000/healthz` answers 200.
+
+    The probes run in a throwaway container that shares the model container's network, using the gateway image already here, so they work whatever tools the model image has. (you; suggestion: how)
+15. The full live check:
+    - `egress.sh`, then `smoke.sh` (chats) and `monitoring.sh` once.
+    - A real rollout from `:1` to `:2` with the eval gate (so evals run), 30-second steps, `--min-requests 5`, and chats in the background.
+    - `egress.sh` again while `:2` runs, so a newly started container is checked too.
+    - Connect `:2` to `offserve_default` by hand and see it moved back within 10 seconds.
+    - Roll back to `:1`. (you)
+
+### What changed
+Docker containers talk to each other over **Docker networks**. A network marked **internal** has no way out: a container on it can't reach the internet, can't look up outside names like `example.com`, and can't reach this machine. It can still talk to the other containers on the same network.
+
+The stack now has three networks:
+
+| Network | Internal | Who is on it |
+|---|---|---|
+| `offserve_models` | yes | every model container, the gateway, the control plane |
+| `offserve_backend` | yes | Postgres, migrate, the gateway, the control plane |
+| `offserve_default` | no | the gateway, the control plane, Prometheus, Grafana (the four with a published port) |
+
+So a model server, or any code shipped inside a model's files, can now reach only the gateway and the control plane. Before this change the running model container could reach the internet, `example.com`, port 8000 on this machine, Postgres, Prometheus and Grafana. Now each of those attempts fails. Postgres has no internet either. The published ports are unchanged.
+
+The deployment loop also checks every 5 seconds that each model container is on `offserve_models` and nowhere else. If one is found on another network, for example after `docker network connect` by hand, it is moved back without a restart. The control plane log then says, for example: `model container offserve-model-qwen3-0.6b-gguf-2 was on network offserve_default; moved to offserve_models`. If the `offserve_models` network is missing, a deploy fails with `network offserve_models not found; run ./dev.sh up` instead of starting somewhere else.
+
+**Upgrading** needs only `./dev.sh up`. On this laptop the running `qwen3-0.6b-gguf:1` container was moved onto the new network by the loop, without a restart; it kept running for 31 minutes through the upgrade.
+
+**Checking it.** Run `tests/e2e/egress.sh` on a running stack with Wi-Fi on. It first proves the internet is reachable from a normal network (otherwise it stops: the block can't be proven offline). Then it tries every forbidden place from inside each model container's network.
+
+**Live check (as temporary admin claude-temp4, since disabled).**
+- `egress.sh` passed every check for the moved container. Before the change, the same container failed 8 of them.
+- `smoke.sh` passed 9 of 9, and `monitoring.sh` passed every check.
+- A rollout from version 1 to 2 ran its eval gate and reached `complete`. While it ran, `egress.sh` passed for both containers (21 checks).
+- Version 2, connected to the normal network by hand, was moved back in under 2 seconds, without a restart.
+- A rollback returned to version 1, and its new container passed `egress.sh` too.
+- All 252 background chats got a 200. No secret appeared in any log or in the audit log, and the audit chain was intact.
+
+### Files changed
+- `deploy/compose/compose.yaml`: adds the internal `offserve_models` and `offserve_backend` networks, puts each service on its networks, and tells the control plane to start models on `offserve_models`.
+- `controlplane/src/controlplane/core/config.py`: the model network now defaults to `offserve_models`.
+- `controlplane/src/controlplane/runtime/driver.py`: the driver can now move a model container onto its own network only, and reports what it moved.
+- `controlplane/src/controlplane/runtime/docker_driver.py`: does that move with Docker (connect under the same name first, then disconnect), and gives a clear reason when the model network is missing.
+- `controlplane/src/controlplane/features/deployments/reconciler.py`: the deployment loop checks every model container's networks each pass and logs each move.
+- `docs/known-limits.md`: marks "model containers could reach the internet" fixed, adds that the four published services can still reach the internet (with option B as the future fix), and notes on the Docker-socket line that a container could still be started on any network.
+- `.github/workflows/ci.yaml`: runs the new `egress-config.sh`.
+- `tests/e2e/egress-config.sh`: new; checks the networks, ports, images and known limits without starting anything.
+- `tests/e2e/egress.sh`: new; the live proof on a running stack.
+- `controlplane/tests/runtime/test_egress.py`: new; the deployment loop's move and warning, and the default network setting.
+- `controlplane/tests/fakes/runtime.py`: the fake Docker now keeps each container's networks and can connect one by hand.
+- `controlplane/tests/integration/test_docker_driver.py`: new tests on real Docker. A container on an internal network can't reach the internet while a normal network can, and moves keep the container's name without a restart. A missing network gives the clear reason. These tests use their own label, so a running stack's control plane doesn't remove their containers.
+
+---
+
 ## Tokens for the internal endpoints (Phase 5, step 3)
 
 **Date and time:** 2026-12-23 12:37 IST

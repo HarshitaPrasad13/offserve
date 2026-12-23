@@ -73,6 +73,8 @@ jobs:
         run: tests/e2e/audit-config.sh
       - name: "Internal tokens: .env, Compose, Prometheus token file and known limits (Phase 5 step 3)"
         run: tests/e2e/endpoints-config.sh
+      - name: "Egress block: networks, ports and known limits (Phase 5 step 4 rules 1 to 5, 9 and 10)"
+        run: tests/e2e/egress-config.sh
       - name: "Metrics rule 11: known limits mark the gateway log flooding as fixed"
         run: grep -q 'Fixed in Phase 3' docs/known-limits.md
       - name: "Metrics rule 12: the gateway runs one worker, and known limits say metrics need it"

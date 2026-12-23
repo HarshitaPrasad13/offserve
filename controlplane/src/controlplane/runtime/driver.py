@@ -34,6 +34,15 @@ class ContainerStatus:
     exit_code: int | None
 
 
+@dataclass(frozen=True)
+class NetworkMove:
+    """A model container that was also on other networks and now is on its own only."""
+
+    container: str
+    left: tuple[str, ...]
+    network: str
+
+
 class StartFailed(Exception):
     """The container could not be started. The message says why, for the user."""
 
@@ -53,3 +62,7 @@ class RuntimeDriver(Protocol):
 
     async def managed_deployment_ids(self) -> set[str]:
         """Deployment IDs of every container this platform started (found by label)."""
+
+    async def isolate(self, deployment_id: str) -> NetworkMove | None:
+        """Make sure the deployment's container is on the model network only, under the same
+        name, without restarting it. Returns what was moved, or None if nothing was."""

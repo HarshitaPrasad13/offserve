@@ -40,7 +40,8 @@ class Settings(DatabaseSettings):
     # Docker runtime. host_models_dir is the same models folder as the Docker host sees it:
     # model containers are started by the host's Docker, so their mounts use host paths.
     host_models_dir: str = ""
-    docker_network: str = "offserve_default"
+    # The internal network model containers run on: no internet (Phase 5 step 4).
+    docker_network: str = "offserve_models"
     vllm_image: str = "vllm/vllm-openai:v0.33.0"
     llamacpp_image: str = "ghcr.io/ggml-org/llama.cpp:server-b11977"
     # The fake engine (Phase 4 step 5): a tiny test server for rollouts, never a real model.

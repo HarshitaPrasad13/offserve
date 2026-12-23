@@ -131,6 +131,7 @@ class Reconciler:
                 self._metrics.reconcile_errors.inc()
                 log.exception("reconcile failed", extra={"deployment_id": str(deployment_id)})
         await self._remove_orphans({str(i) for i in ids})
+        await self._keep_models_isolated()
 
     async def _reconcile_one(self, deployment_id: uuid.UUID) -> None:
         # The row stays locked while this step runs, so a deploy or undeploy arriving at the
@@ -279,6 +280,25 @@ class Reconciler:
         for orphan in await self._driver.managed_deployment_ids() - known_ids:
             with contextlib.suppress(Exception):
                 await self._driver.remove(orphan)
+
+    async def _keep_models_isolated(self) -> None:
+        """Every model container stays on the internal model network only (Phase 5 step 4
+        rule 6): one also found on another network, like a container started before step 4
+        or one connected by hand, is moved back without a restart."""
+        for deployment_id in await self._driver.managed_deployment_ids():
+            try:
+                moved = await self._driver.isolate(deployment_id)
+            except Exception:
+                self._metrics.reconcile_errors.inc()
+                log.exception("network check failed", extra={"deployment_id": deployment_id})
+                continue
+            for network in moved.left if moved else ():
+                log.warning(
+                    "model container %s was on network %s; moved to %s",
+                    moved.container,
+                    network,
+                    moved.network,
+                )
 
     def _plan(self, deployment: Deployment) -> ServerPlan:
         version = deployment.version

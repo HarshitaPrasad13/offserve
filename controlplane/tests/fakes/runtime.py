@@ -3,7 +3,10 @@
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from controlplane.runtime.driver import ContainerSpec, ContainerStatus, StartFailed
+from controlplane.runtime.driver import ContainerSpec, ContainerStatus, NetworkMove, StartFailed
+
+# The internal network model containers belong on (Phase 5 step 4).
+MODEL_NETWORK = "offserve_models"
 
 
 @dataclass
@@ -12,6 +15,7 @@ class FakeContainer:
     running: bool = True
     exit_code: int | None = None
     logs: str = ""
+    networks: list[str] = field(default_factory=lambda: [MODEL_NETWORK])
 
 
 @dataclass
@@ -55,6 +59,14 @@ class FakeDriver:
             raise RuntimeError("docker is not reachable")
         return set(self.containers)
 
+    async def isolate(self, deployment_id: str) -> NetworkMove | None:
+        container = self.containers.get(deployment_id)
+        if container is None or container.networks == [MODEL_NETWORK]:
+            return None
+        left = tuple(n for n in container.networks if n != MODEL_NETWORK)
+        container.networks = [MODEL_NETWORK]
+        return NetworkMove(container.spec.name, left, MODEL_NETWORK)
+
     # Test controls, by container name (what `docker ps` shows).
 
     def by_name(self, name: str) -> tuple[str, FakeContainer]:
@@ -68,6 +80,10 @@ class FakeDriver:
         _, container = self.by_name(name)
         container.running = False
         container.exit_code = exit_code
+
+    def connect_by_hand(self, name: str, network: str) -> None:
+        """Like `docker network connect NETWORK NAME`."""
+        self.by_name(name)[1].networks.append(network)
 
     def remove_by_hand(self, name: str) -> None:
         """Like `docker rm -f`: the container is gone."""

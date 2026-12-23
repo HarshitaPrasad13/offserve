@@ -12,7 +12,7 @@ from docker.errors import APIError, ImageNotFound, NotFound
 from docker.types import DeviceRequest, EndpointConfig
 from docker.types import Mount as DockerMount
 
-from controlplane.runtime.driver import ContainerSpec, ContainerStatus, StartFailed
+from controlplane.runtime.driver import ContainerSpec, ContainerStatus, NetworkMove, StartFailed
 
 MANAGED_LABEL = "offserve.managed"
 DEPLOYMENT_LABEL = "offserve.deployment-id"
@@ -20,6 +20,9 @@ STOP_TIMEOUT_SECONDS = 10
 
 
 class DockerDriver:
+    """`network` is the internal model network (Phase 5 step 4): model containers are put on
+    it, and only on it, so they cannot reach the internet, this machine or the database."""
+
     def __init__(self, network: str, client: docker.DockerClient | None = None) -> None:
         self._network = network
         self._client = client or docker.from_env()
@@ -38,6 +41,9 @@ class DockerDriver:
 
     async def managed_deployment_ids(self) -> set[str]:
         return await asyncio.to_thread(self._managed_deployment_ids)
+
+    async def isolate(self, deployment_id: str) -> NetworkMove | None:
+        return await asyncio.to_thread(self._isolate, deployment_id)
 
     def _start(self, deployment_id: str, spec: ContainerSpec) -> None:
         # create + start, never `run`: `run` downloads a missing image from the internet,
@@ -67,13 +73,45 @@ class DockerDriver:
                 f"docker pull {spec.image}"
             ) from None
         except APIError as exc:
-            raise StartFailed(_api_error_text(exc)) from None
+            raise StartFailed(self._start_error(exc)) from None
         try:
             container.start()
         except APIError as exc:
-            # For example: no GPU available. Do not leave a half-made container behind.
+            # For example: no GPU available, or no model network. Do not leave a half-made
+            # container behind.
             container.remove(force=True)
-            raise StartFailed(_api_error_text(exc)) from None
+            raise StartFailed(self._start_error(exc)) from None
+
+    def _start_error(self, exc: APIError) -> str:
+        text = _api_error_text(exc)
+        # Never fall back to another network: say what is missing (Phase 5 step 4 rule 7).
+        if f"network {self._network} not found" in text:
+            return f"network {self._network} not found; run ./dev.sh up"
+        return text
+
+    def _isolate(self, deployment_id: str) -> NetworkMove | None:
+        """Connect first, then disconnect, so the model's name always answers on the model
+        network and chats in progress are not cut off."""
+        for container in self._containers(deployment_id):
+            networks = container.attrs.get("NetworkSettings", {}).get("Networks") or {}
+            others = tuple(sorted(n for n in networks if n != self._network))
+            if not others:
+                return None
+            if self._network not in networks:
+                # The name the gateway uses (an alias), kept from the network it was on.
+                aliases = sorted(
+                    {
+                        alias
+                        for endpoint in networks.values()
+                        for alias in endpoint.get("Aliases") or ()
+                        if alias != container.name and not container.id.startswith(alias)
+                    }
+                )
+                self._client.networks.get(self._network).connect(container, aliases=aliases or None)
+            for name in others:
+                self._client.networks.get(name).disconnect(container)
+            return NetworkMove(container.name, others, self._network)
+        return None
 
     def _networking_config(self, spec: ContainerSpec) -> dict[str, EndpointConfig] | None:
         if not spec.network_alias:
