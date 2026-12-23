@@ -128,9 +128,9 @@ wait_for "step 6 rule 10: up{job=\"controlplane\"} is 1" 35 1 query 'up{job="con
 if [[ "$(query 'count(controlplane_deployments)')" == "none" ]]; then
   echo "SKIP  step 6 rules 2, 4 and 11: no deployments; deploy a model first"
 else
-  check "step 6 rules 2 and 4: each model shows all 7 states" "7" \
+  check "step 6 rules 2 and 4: each model shows all 8 states (draining included)" "8" \
     "$(query 'max(count by (model) (controlplane_deployments))')"
-  check "step 6 rule 11: deployments per state can be queried" "7" \
+  check "step 6 rule 11: deployments per state can be queried" "8" \
     "$(query 'count(sum by (state) (controlplane_deployments))')"
   # increase() needs two scrapes of a series, so this can take one more scrape interval.
   wait_for "step 6 rule 11: restarts per model can be queried" 40 1 \

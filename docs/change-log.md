@@ -6,6 +6,32 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Monitoring check expects 8 deployment states
+
+**Date and time:** 2026-12-23 11:25 IST
+
+### What the user wanted
+The live monitoring check (`tests/e2e/monitoring.sh`) failed two checks on a healthy stack.
+It still counted 7 deployment states, but Phase 4 added an eighth one, `draining` (a model
+that gets no new chats and finishes the ones in progress before it stops). The user wanted the
+check to match the platform again.
+
+### Agreed rules
+1. `tests/e2e/monitoring.sh` expects 8 deployment states, including `draining`. (you)
+
+### What changed
+The monitoring check now expects one count per deployment state, 8 in all, and passes on a
+healthy stack again. Before: `FAIL step 6 rules 2 and 4: each model shows all 7 states
+(expected 7, got 8)`. After: all checks pass. The offline config check now also compares the
+number the live check expects with the states the control plane really has. So the next time
+a state is added, it fails at once instead of only on a live run.
+
+### Files changed
+- `tests/e2e/monitoring.sh`: expects 8 states instead of 7 in its two state checks.
+- `tests/e2e/monitoring-config.sh`: new check that the expected number matches the control plane's list of states.
+
+---
+
 ## Named users, login and roles (Phase 5, step 1)
 
 **Date and time:** 2026-12-23 11:20 IST

@@ -354,6 +354,16 @@ for phrase in "stays silent" "low traffic" "load slowly"; do
   fi
 done
 
+# ---- Fix "monitoring.sh expects 8 states", rule 1: the live check expects one series per state ----
+states="$(grep -cE '^    [A-Z_]+ = "[a-z_]+"$' <(sed -n '/^class State/,/^class /p' controlplane/src/controlplane/features/deployments/states.py))"
+expected="$(grep -oE 'each model shows all [0-9]+ states[^"]*" "[0-9]+"' tests/e2e/monitoring.sh | grep -oE '"[0-9]+"$' | tr -d '"' || true)"
+per_state="$(grep -A1 'deployments per state can be queried' tests/e2e/monitoring.sh | grep -oE '"[0-9]+"' | tail -1 | tr -d '"' || true)"
+if [[ "$states" == 8 && "$expected" == "$states" && "$per_state" == "$states" ]]; then
+  pass "states rule 1: monitoring.sh expects all $states deployment states, draining included"
+else
+  fail "states rule 1: monitoring.sh expects all $states deployment states, draining included (expects ${expected:-?} and ${per_state:-?})"
+fi
+
 if ((FAILED)); then
   echo "Some checks failed."
   exit 1
