@@ -4,12 +4,15 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from controlplane.core.db import get_session
+from controlplane.core.security import require_internal_token
 from controlplane.features.metrics.service import CONTENT_TYPE, Metrics
 
 log = logging.getLogger("controlplane.metrics")
 
-# Read by Prometheus without a token: counts and model names only (docs/known-limits.md).
-router = APIRouter(tags=["metrics"])
+# Read by Prometheus with METRICS_TOKEN (Phase 5 step 3 rule 7): counts and model names only.
+router = APIRouter(
+    tags=["metrics"], dependencies=[Depends(require_internal_token("metrics_token"))]
+)
 
 
 @router.get("/metrics")

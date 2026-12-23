@@ -9,6 +9,7 @@ import uvicorn
 from prometheus_client.parser import text_string_to_metric_families
 
 from fakes.keys import MODEL
+from fakes.tokens import metrics_auth
 
 
 class ServerThread:
@@ -85,7 +86,7 @@ def samples(text: str) -> list:
 
 async def scrape(client) -> list:
     """GET /metrics the way Prometheus reads it."""
-    resp = await client.get("/metrics")
+    resp = await client.get("/metrics", headers=metrics_auth())
     assert resp.status_code == 200
     return samples(resp.text)
 

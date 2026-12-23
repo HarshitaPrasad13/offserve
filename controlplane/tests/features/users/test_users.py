@@ -604,9 +604,9 @@ async def test_users_rule26_init_refuses_the_username_admin(anon: AsyncClient) -
     assert (await init(anon, name="admin")).status_code == 422
 
 
-async def test_users_rule29_health_routes_and_metrics_stay_open(anon: AsyncClient) -> None:
-    for path in ("/healthz", "/internal/routes", "/metrics"):
-        assert (await anon.get(path)).status_code == 200, path
+async def test_users_rule29_health_stays_open(anon: AsyncClient) -> None:
+    """Phase 5 step 3 rules 5 and 7 now put tokens on the route list and /metrics."""
+    assert (await anon.get("/healthz")).status_code == 200
 
 
 async def test_users_the_gateway_role_cannot_read_users(

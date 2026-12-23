@@ -10,7 +10,7 @@ from controlplane.core.config import Settings
 from controlplane.core.db import create_engine, create_sessionmaker
 from controlplane.core.http_errors import install_error_handlers
 from controlplane.core.permissions import ADMIN_PREFIX
-from controlplane.core.security import require_permission
+from controlplane.core.security import require_internal_token, require_permission
 from controlplane.features.audit.middleware import AuditMiddleware
 from controlplane.features.audit.router import router as audit_router
 from controlplane.features.deployments.reconciler import Clock, Reconciler, utc_now
@@ -54,8 +54,8 @@ def create_app(
 ) -> FastAPI:
     """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe`, `eval_asker`,
     `clock` and `gateway_metrics` instead of Docker, HTTP and the real time."""
-    # Settings() raises if CONTROLPLANE_ADMIN_TOKEN is missing or too short, so the app refuses
-    # to start without a safe token for creating the first admin (its only use).
+    # Settings() raises if CONTROLPLANE_ADMIN_TOKEN, _ROUTES_TOKEN or _METRICS_TOKEN is missing
+    # or too short, so the app refuses to start without safe tokens.
     settings = settings or Settings()
     engine = create_engine(settings.database_url)
     sessionmaker = create_sessionmaker(engine)
@@ -70,7 +70,10 @@ def create_app(
         sessionmaker,
         clock,
         GateRuntime(settings.evals_dir, evals, settings.allow_fake_engine),
-        gateway_metrics or http_gateway_metrics(probe_client, settings.gateway_url),
+        gateway_metrics
+        or http_gateway_metrics(
+            probe_client, settings.gateway_url, settings.metrics_token.get_secret_value()
+        ),
     )
     reconciler = Reconciler(
         engine=engine,
@@ -110,7 +113,15 @@ def create_app(
             await probe_client.aclose()
             await engine.dispose()
 
-    app = FastAPI(title="offserve control plane", lifespan=lifespan)
+    # No /docs, /redoc or /openapi.json: they would describe every endpoint to anyone who
+    # can reach the port (Phase 5 step 3 rule 8).
+    app = FastAPI(
+        title="offserve control plane",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.settings = settings
     app.state.engine = engine
     app.state.sessionmaker = sessionmaker
@@ -152,7 +163,9 @@ def create_app(
         audit_router,
     ):
         app.include_router(router, prefix=ADMIN_PREFIX, dependencies=logged_in)
-    app.include_router(internal_router)
+    app.include_router(
+        internal_router, dependencies=[Depends(require_internal_token("routes_token"))]
+    )
     app.include_router(metrics_router)
     return app
 

@@ -6,6 +6,117 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Tokens for the internal endpoints (Phase 5, step 3)
+
+**Date and time:** 2026-12-23 12:37 IST
+
+### What the user wanted
+Some of the platform's pages could be read by anyone who could reach them. The gateway got the list of models from the control plane's `/internal/routes` with no password, and both `/metrics` pages (the numbers Prometheus collects) were open. The control plane also showed its API description at `/docs`, `/redoc` and `/openapi.json`. The user wanted those pages closed, with a token for the gateway's requests to the control plane and one for Prometheus's requests to both services. The only pages left open without a token would be chat, models and health. The token must never be written in `prometheus.yml` in git. Grafana, `monitoring.sh` and Phase 4 rollouts (which read the gateway's numbers) had to keep working, and an existing install had to upgrade with one `./dev.sh up`.
+
+### Agreed rules
+*Tokens*
+1. Two new random secrets in `.env`: `ROUTES_TOKEN` (for `/internal/routes`) and `METRICS_TOKEN` (for both `/metrics` pages). `./dev.sh init` writes them, `./dev.sh up` adds missing ones, and neither is ever printed. (you: tokens; suggestion: two tokens, so each opens only its own page)
+2. Each protected endpoint checks `Authorization: Bearer <token>` with a constant-time comparison. A missing or wrong token gets 401 `missing or wrong token`, without naming the token it expected. (standard: HTTP 401, OWASP)
+3. No token value ever appears in a log line, error message, metric label or audit row. (you)
+4. Compose refuses to start without them, with `set ROUTES_TOKEN in .env (./dev.sh up adds it)` (and the same for `METRICS_TOKEN`). (suggestion: same as the other secrets)
+
+*Endpoints*
+
+5. The control plane's `/internal/routes` needs `ROUTES_TOKEN`, and the gateway sends it on every 2-second refresh. (you)
+6. If the control plane refuses the gateway's token, the gateway keeps its last route list, as when the control plane is down, so chats keep working. It logs a warning, at most once a minute and never with the token: "control plane refused the routes token; using the last route list". (suggestion: a mistake shouldn't stop traffic; you: the warning)
+7. The gateway's `/metrics` and the control plane's `/metrics` need `METRICS_TOKEN`. (you)
+8. The control plane's `/docs`, `/redoc` and `/openapi.json` answer 404. (you)
+9. Only these stay open without a token:
+   - gateway: `/healthz`, `/v1/models` and `/v1/chat/completions` (these need an API key);
+   - control plane: `/healthz`, `/admin/login`, and `/admin/init` (needs `ADMIN_TOKEN`).
+
+   A test walks every route of both services and fails on any other open one. (you; suggestion: the test)
+
+*Prometheus*
+
+10. `prometheus.yml` in git names only a file path for both jobs: `authorization: {credentials_file: /run/secrets/metrics_token}`. A config check fails if any token value appears in it. (you; the path was changed from `/etc/prometheus/secrets/metrics_token` with your approval, because Docker cannot mount the token volume inside Prometheus's read-only config folder)
+11. A one-shot Compose service, `prometheus-token`, runs once before Prometheus starts, using the Prometheus image already on disk and no network. It writes `METRICS_TOKEN` into a small named volume, as a file owned by `nobody` with mode 400, and Prometheus mounts that volume read-only. No token file is created on the host. (suggestion: no new image; "no network" added with your approval)
+12. Prometheus reads that file on every scrape, so a changed token is used after the next `./dev.sh up` without a restart. Both targets stay `up`. (standard: Prometheus `credentials_file`)
+
+*Existing readers keep working*
+
+13. When the control plane reads the gateway's `/metrics` for the canary checks, it sends `METRICS_TOKEN`. If the gateway refuses it, the rollout neither advances nor rolls back on numbers (Phase 4 rule 18, unchanged), and the dead-canary check still works. (you)
+14. Grafana is unchanged: it reads only Prometheus, which stays without a login on `127.0.0.1:9090`. (you)
+15. `monitoring.sh` reads `METRICS_TOKEN` from `.env` into a variable, never printed, for its direct `/metrics` checks. The old check "the control plane's `/metrics` answers without the admin token" becomes "401 without `METRICS_TOKEN`, 200 with it", for both pages. (you)
+16. `smoke.sh`, `examples/chat.py` and the CLI need no change. (suggestion)
+
+*Upgrade, limits and checks*
+
+17. An existing install upgrades with one `./dev.sh up`: the tokens are added to `.env` and the token volume is filled, with nothing done by hand. (you)
+18. No new metrics and no new images. (you)
+19. In `docs/known-limits.md`:
+    - The route-list and both `/metrics` lines are marked fixed.
+    - New: the tokens are still plain environment variables, shown by `docker inspect` (including the one-shot container's) until step 5.
+    - New: one metrics token is shared by Prometheus and the control plane.
+    - New: Prometheus itself still has no login (`127.0.0.1` only). (suggestion)
+20. The live check:
+    - Calls each endpoint without and with its token.
+    - Checks that both Prometheus targets are `up`.
+    - Runs `monitoring.sh` once, which covers Grafana.
+    - Runs a short real rollout from `qwen3-0.6b-gguf:1` to `:2` (30-second steps, `--min-requests 5`, chats running in the background) to `complete`, then rolls back to `:1`. This proves the control plane still reads the gateway's numbers. It ends with the same model deployed as before. (you: confirm rollouts; suggestion: a real rollout)
+
+### What changed
+Three kinds of pages now need a **token** (a long random password that one program sends to another, in an `Authorization: Bearer ...` header):
+
+| Page | Before | Now |
+|---|---|---|
+| Control plane `/internal/routes` (the model list the gateway reads every 2 s) | open | needs `ROUTES_TOKEN` |
+| Gateway `/metrics` and control plane `/metrics` (numbers for Prometheus) | open | need `METRICS_TOKEN` |
+| Control plane `/docs`, `/redoc`, `/openapi.json` (API description) | open | gone (404) |
+
+Without the right token the answer is `401` with `missing or wrong token`. Each token opens only its own pages, and an API key or a login opens neither. For example:
+
+```
+curl http://127.0.0.1:8080/metrics                → 401 {"detail":"missing or wrong token"}
+curl -H @header-file http://127.0.0.1:8080/metrics → 200 (the numbers)
+```
+
+**Upgrading.** `./dev.sh up` adds a random `ROUTES_TOKEN` and `METRICS_TOKEN` to an older `.env`. It prints only "Added a random ROUTES_TOKEN to .env (read it with: grep ROUTES_TOKEN .env)", never the value. `./dev.sh init` writes both for a new install. Compose refuses to start if either is missing, and the gateway and control plane refuse to start if either is shorter than 32 characters.
+
+**Prometheus.** `prometheus.yml` names only a file, `/run/secrets/metrics_token`, never the token. A new one-shot container, `prometheus-token`, runs at each `./dev.sh up` before Prometheus starts. It uses the Prometheus image already on the machine and has no network. It copies `METRICS_TOKEN` from `.env` into a small Docker **volume** (storage that Docker manages, not a folder in the project), as a file that only Prometheus's user (`nobody`) can read. Prometheus mounts that volume read-only and reads the file at each scrape. No token file is left on the machine itself. Grafana is unchanged.
+
+**If the tokens don't match.** If the control plane refuses the gateway's `ROUTES_TOKEN`, chats keep working with the last list of models. The gateway log then shows `control plane refused the routes token; using the last route list`, at most once a minute. For rollouts, the control plane sends `METRICS_TOKEN` when it reads the gateway's numbers. If that is refused, the rollout waits instead of moving on, as when the gateway is down.
+
+**Tests and checks.** `tests/e2e/monitoring.sh` now reads `METRICS_TOKEN` from `.env` and sends it from a private header file, never on a command line. It checks that both `/metrics` pages answer 401 without the token and 200 with it. The new `tests/e2e/endpoints-config.sh` checks `.env`, Compose and `prometheus.yml`. It also runs the token writer for real in a throwaway volume.
+
+**Live check (on this laptop, as temporary admin claude-temp3, since disabled).** Every endpoint answered as in the table. Both Prometheus targets were `up`, and the token file was owned by `nobody` with mode 400 on a read-only mount. `smoke.sh` passed 9 of 9 and `monitoring.sh` passed every check. A real rollout of `qwen3-0.6b-gguf` from version 1 to 2 (30 s steps, at least 5 canary chats) reached `complete` in about 2 minutes, and a rollback returned to version 1. All 458 background chats got a 200. No token, key or password appeared in any container log or in the audit log, and the audit chain was intact.
+
+### Files changed
+- `gateway/src/gateway/core/config.py`: the gateway needs `GATEWAY_ROUTES_TOKEN` and `GATEWAY_METRICS_TOKEN` (32 characters or more) to start, and never shows a bad value in its error.
+- `gateway/src/gateway/core/tokens.py`: new; checks a `Bearer` token in constant time.
+- `gateway/src/gateway/features/metrics/router.py`: `/metrics` answers 401 without `METRICS_TOKEN`.
+- `gateway/src/gateway/features/routing/repository.py`: sends `ROUTES_TOKEN` when asking for the model list, and recognises a refused token.
+- `gateway/src/gateway/features/routing/service.py`: keeps the last model list when the token is refused, and logs the warning at most once a minute.
+- `gateway/src/gateway/main.py`: passes the token and a clock (replaceable in tests) to the route list.
+- `controlplane/src/controlplane/core/config.py`: the control plane needs `CONTROLPLANE_ROUTES_TOKEN` and `CONTROLPLANE_METRICS_TOKEN` to start.
+- `controlplane/src/controlplane/core/security.py`: the check for the internal tokens.
+- `controlplane/src/controlplane/features/metrics/router.py`: `/metrics` needs `METRICS_TOKEN`.
+- `controlplane/src/controlplane/features/rollouts/gateway_metrics.py`: sends `METRICS_TOKEN` when reading the gateway's numbers for rollouts.
+- `controlplane/src/controlplane/main.py`: `/internal/routes` needs `ROUTES_TOKEN`; `/docs`, `/redoc` and `/openapi.json` are turned off; the rollout reader gets the token.
+- `deploy/compose/compose.yaml`: passes both tokens to the gateway and the control plane; adds the one-shot `prometheus-token` service and its `promsecrets` volume, which Prometheus mounts read-only and waits for.
+- `deploy/compose/prometheus/prometheus.yml`: both scrape jobs read the token from `/run/secrets/metrics_token`.
+- `dev.sh`: `init` writes both tokens; `up` adds them to an older `.env`.
+- `.env.example`: shows the two new lines.
+- `docs/known-limits.md`: marks the open route list and both open `/metrics` pages as fixed, and adds three new limits: tokens visible with `docker inspect` until step 5, one shared metrics token, and Prometheus without a login.
+- `.github/workflows/ci.yaml`: runs the new `endpoints-config.sh`.
+- `tests/e2e/endpoints-config.sh`: new; checks rules 1, 4, 5, 7, 10 to 12, 15, 17, 18 and 19 without starting the stack.
+- `tests/e2e/monitoring.sh`: sends `METRICS_TOKEN` from a private header file; the open-metrics check became 401 without and 200 with the token, for both pages.
+- `tests/e2e/monitoring-config.sh`: dummy token values for Compose, a dummy token file for `promtool`, and the image and volume checks allow the new service and volume.
+- `tests/e2e/rollouts-config.sh`, `tests/e2e/audit-config.sh`: dummy token values for Compose; the image list counts each image once.
+- `gateway/tests/test_internal_tokens.py`, `gateway/tests/fakes/tokens.py`: new gateway tests for rules 2 to 7 and 9, and the fake tokens.
+- `gateway/tests/conftest.py`, `gateway/tests/support.py`, `gateway/tests/features/metrics/*.py`, `gateway/tests/features/routing/test_split.py`: the test gateway starts with both tokens, and tests read `/metrics` with the token.
+- `controlplane/tests/core/test_internal_tokens.py`: new control plane tests for rules 2 to 5, 7 to 9 and 13.
+- `controlplane/tests/conftest.py`, `controlplane/tests/support.py`, `controlplane/tests/core/test_config.py`: the test control plane starts with both tokens.
+- `controlplane/tests/features/metrics/test_metrics.py`, `controlplane/tests/features/deployments/test_draining.py`, `controlplane/tests/features/evals/test_evals.py`, `controlplane/tests/features/traffic/test_traffic.py`: read `/metrics` with the token.
+- `controlplane/tests/features/users/test_users.py`: the old "route list and `/metrics` stay open" test now checks only `/healthz`.
+
+---
+
 ## Audit log (Phase 5, step 2)
 
 **Date and time:** 2026-12-23 11:57 IST

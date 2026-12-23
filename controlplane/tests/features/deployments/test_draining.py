@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from fakes.runtime import FakeBusy, FakeClock, FakeDriver
 from support import (
+    METRICS_HEADERS,
     SESSION_TOKEN,
     deploy,
     deployment,
@@ -324,7 +325,7 @@ async def test_drain_rule8_container_exit_while_draining_is_not_a_crash(
     assert (item["state"], item["restarts"]) == ("stopped", 0)
     assert len(driver.starts) == starts_before
     assert driver.names() == []
-    metrics = (await client.get("/metrics", headers={"Authorization": ""})).text
+    metrics = (await client.get("/metrics", headers=METRICS_HEADERS)).text
     assert f'controlplane_restarts_total{{model="{CPU}"}} 0.0' in metrics
 
 
@@ -477,7 +478,7 @@ async def test_drain_rule14_deployments_gauge_shows_draining(
     await _ready(client, models_dir, reconcile)
     await undeploy(client, CPU, "1")
 
-    page = (await client.get("/metrics", headers={"Authorization": ""})).text
+    page = (await client.get("/metrics", headers=METRICS_HEADERS)).text
 
     lines = [line for line in page.splitlines() if line.startswith("controlplane_deployments{")]
     assert f'controlplane_deployments{{model="{CPU}",state="draining"}} 1.0' in lines

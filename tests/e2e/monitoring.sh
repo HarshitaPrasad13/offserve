@@ -2,10 +2,12 @@
 # Checks the running monitoring stack. Needs ./dev.sh up.
 # Phase 3 step 2 rules 2, 4-8 and 12; step 3 rules 2-9 and 12; step 4 rule 12; step 5 rule 12;
 # step 6 rules 1, 2, 4, 10, 11 and 14-17 (step 6 rule 10 replaces step 2 rules 4 and 8);
-# step 7 rules 1, 11, 13 and 16 (step 7 rule 1 replaces step 3 rule 7's single graph).
+# step 7 rules 1, 11, 13 and 16 (step 7 rule 1 replaces step 3 rule 7's single graph);
+# Phase 5 step 3 rules 7, 12 and 15 (they replace step 6 rule 1's open /metrics).
 # Step 5 needs one streamed chat since the gateway started: run tests/e2e/smoke.sh first.
 # It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
-# It reads the Grafana password from .env but never prints it. It makes one failed Grafana login
+# It reads the Grafana password and METRICS_TOKEN from .env but never prints them. The token is
+# sent from a header file (mode 600, deleted at the end), never on a command line. It makes one failed Grafana login
 # (admin/admin); Grafana locks a user after 5 failed logins in 5 minutes, so do not run it
 # more than 4 times in a row.
 set -euo pipefail
@@ -17,6 +19,23 @@ PROM="http://127.0.0.1:9090"
 CONTROLPLANE="http://127.0.0.1:$(grep '^CONTROLPLANE_PORT=' .env 2>/dev/null | cut -d= -f2- | grep . || echo 8080)"
 GRAFANA="http://127.0.0.1:3000"
 FAILED=0
+TMP="$(mktemp -d)"
+GATEWAY_ID=""
+# Deletes the header file; starts the gateway again if the script stopped while it was down.
+cleanup() {
+  rm -rf "$TMP"
+  if [[ -n "$GATEWAY_ID" ]]; then docker start "$GATEWAY_ID" >/dev/null; fi
+}
+trap cleanup EXIT
+
+# Phase 5 step 3 rule 15: the /metrics pages need METRICS_TOKEN.
+METRICS_HEADER="$TMP/metrics-header"
+(
+  umask 077
+  printf 'Authorization: Bearer %s\n' "$(grep '^METRICS_TOKEN=' .env 2>/dev/null | cut -d= -f2- || true)" >"$METRICS_HEADER"
+)
+# mcurl ARGS...: curl with METRICS_TOKEN.
+mcurl() { curl -H @"$METRICS_HEADER" "$@"; }
 
 pass() { echo "PASS  $1"; }
 fail() {
@@ -59,7 +78,7 @@ wait_for() {
 }
 
 gateway_counter() {
-  curl -fs --max-time 3 "$GATEWAY/metrics" | awk '$1 ~ /^gateway_requests_total[{ ]?/ { sum += $NF } END { print sum + 0 }'
+  mcurl -fs --max-time 3 "$GATEWAY/metrics" | awk '$1 ~ /^gateway_requests_total[{ ]?/ { sum += $NF } END { print sum + 0 }'
 }
 
 if [[ -z "$(container prometheus)" ]]; then
@@ -108,7 +127,7 @@ check "step 4 rule 12: client errors are collected" "1" \
 
 # Step 5 rule 12: the stream metrics reach Prometheus with no config change. They exist only
 # after a streamed chat (step 5 rule 11), which needs an API key; smoke.sh makes one.
-if curl -fs --max-time 3 "$GATEWAY/metrics" | grep -q '^gateway_tokens_per_second_count'; then
+if mcurl -fs --max-time 3 "$GATEWAY/metrics" | grep -q '^gateway_tokens_per_second_count'; then
   wait_for "step 5 rule 12: p95 time to first token per model can be queried" 40 1 \
     query 'clamp_max(count(histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_to_first_token_seconds_bucket[5m])))), 1)'
   check "step 5 rule 12: the time to first token histogram has 11 buckets" "11" \
@@ -122,8 +141,12 @@ else
 fi
 
 # ---- Step 6: control plane metrics ----
-check "step 6 rule 1: the control plane's /metrics answers without the admin token" "200" \
-  "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$CONTROLPLANE/metrics" || true)"
+for page in "$GATEWAY/metrics" "$CONTROLPLANE/metrics"; do
+  check "Phase 5 step 3 rule 15: $page without METRICS_TOKEN is 401" "401" \
+    "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$page" || true)"
+  check "Phase 5 step 3 rule 15: $page with METRICS_TOKEN is 200 (no admin token)" "200" \
+    "$(mcurl -s -o /dev/null -w '%{http_code}' --max-time 5 "$page" || true)"
+done
 wait_for "step 6 rule 10: up{job=\"controlplane\"} is 1" 35 1 query 'up{job="controlplane"}'
 if [[ "$(query 'count(controlplane_deployments)')" == "none" ]]; then
   echo "SKIP  step 6 rules 2, 4 and 11: no deployments; deploy a model first"
@@ -231,14 +254,13 @@ print(json.dumps({"from": "now-15m", "to": "now", "queries": queries}))' <<<"$da
 fi
 
 # Rule 7: gateway stopped -> DOWN (0), Prometheus keeps running; gateway back -> UP (1).
-gateway_id="$(container gateway)"
-docker stop "$gateway_id" >/dev/null
-trap 'docker start "$gateway_id" >/dev/null' EXIT
+GATEWAY_ID="$(container gateway)"
+docker stop "$GATEWAY_ID" >/dev/null
 wait_for "step 2 rule 7: gateway stopped, up{job=\"gateway\"} is 0" 40 0 query 'up{job="gateway"}'
 check "step 2 rule 7: Prometheus keeps running while the gateway is down" "200" \
   "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$PROM/-/ready" || true)"
-docker start "$gateway_id" >/dev/null
-trap - EXIT
+docker start "$GATEWAY_ID" >/dev/null
+GATEWAY_ID=""
 wait_for "step 2 rule 7: gateway back, up{job=\"gateway\"} is 1" 60 1 query 'up{job="gateway"}'
 
 if ((FAILED)); then

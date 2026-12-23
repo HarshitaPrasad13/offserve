@@ -11,6 +11,7 @@ import json
 import httpx
 
 from fakes.keys import KEY_QWEN, MODEL, auth, fake_key_loader
+from fakes.tokens import metrics_auth
 from gateway.main import create_app
 from support import (
     BODY,
@@ -59,7 +60,7 @@ async def disconnect_after_first_chunk(make_settings, routes) -> list:
                     break
             found = []
             for _ in range(50):
-                found = samples((await http.get("/metrics")).text)
+                found = samples((await http.get("/metrics", headers=metrics_auth())).text)
                 if value(found, REQUESTS, **LABELS):
                     break
                 await asyncio.sleep(0.1)
@@ -206,7 +207,7 @@ async def test_step5_rule9_no_secrets_in_metrics(client):
     secret = [{"role": "user", "content": "secret prompt"}]
     headers = auth() | {"X-Request-ID": "req-id-123"}
     await client.post(CHAT, headers=headers, json=stream_body(messages=secret, fake="paced"))
-    text = (await client.get("/metrics")).text
+    text = (await client.get("/metrics", headers=metrics_auth())).text
     key = auth()["Authorization"][len("Bearer ") :]
     for forbidden in ("secret prompt", "tok0", key, key[:12], "req-id-123"):
         assert forbidden not in text

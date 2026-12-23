@@ -10,6 +10,7 @@ import httpx
 
 from fakes.keys import KEY_QWEN, KEY_TINY, MODEL, auth, fake_key_loader
 from fakes.routes import FakeRoutes, not_ready, ready
+from fakes.tokens import metrics_auth
 from gateway.main import create_app
 from support import (
     BODY,
@@ -74,7 +75,7 @@ async def test_step4_rule2_stream_observed_once_when_it_ends(client):
 
 async def test_step4_rule2_metrics_and_healthz_not_timed(client):
     await client.get("/healthz")
-    await client.get("/metrics")
+    await client.get("/metrics", headers=metrics_auth())
     found = await scrape(client)
     assert not [s for s in found if s.name.startswith(DURATION)]
 
@@ -185,7 +186,7 @@ async def test_step4_rule6_client_disconnect_is_not_an_error(make_settings, rout
                     break  # hang up after the first chunk
             found = []
             for _ in range(50):  # the gateway notices the hang-up a moment later
-                found = samples((await http.get("/metrics")).text)
+                found = samples((await http.get("/metrics", headers=metrics_auth())).text)
                 if value(found, REQUESTS, team="alpha", model=MODEL):
                     break
                 await asyncio.sleep(0.1)
@@ -267,7 +268,7 @@ async def test_step4_rule9_no_secrets_in_label_values(client):
     headers = auth() | {"X-Request-ID": "req-id-123"}
     await client.post(CHAT, headers=headers, json=chat_body(messages=secret))
     await client.post(CHAT, headers=headers, json=chat_body(model="secret prompt"))
-    text = (await client.get("/metrics")).text
+    text = (await client.get("/metrics", headers=metrics_auth())).text
     key = auth()["Authorization"][len("Bearer ") :]
     for forbidden in (
         "secret prompt",

@@ -12,6 +12,9 @@ PROM_IMAGE="prom/prometheus:v3.17.0"
 GRAFANA_IMAGE="grafana/grafana:13.4.0"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# promtool checks that the token file named in prometheus.yml exists (Phase 5 step 3): a dummy.
+SECRETS="$TMP/secrets"
+mkdir -p "$SECRETS" && printf dummy >"$SECRETS/metrics_token" && chmod -R a+rX "$SECRETS"
 FAILED=0
 
 pass() { echo "PASS  $1"; }
@@ -27,7 +30,7 @@ check() {
 
 # The Compose file as Docker reads it, with dummy values for the required settings.
 CONFIG="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     GRAFANA_ADMIN_PASSWORD=dummy-for-checks docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
     config --format json
 )"
@@ -59,8 +62,8 @@ case "$(prom '[v["source"] for v in s.get("volumes", []) if v["type"] == "bind"]
   *) fail "step 2 rule 3: the mounted folder is deploy/compose/prometheus" ;;
 esac
 if [[ -f deploy/compose/prometheus/prometheus.yml ]] &&
-  docker run --rm -v "$PWD/deploy/compose/prometheus:/cfg:ro" --entrypoint promtool \
-    "$PROM_IMAGE" check config /cfg/prometheus.yml >/dev/null 2>&1; then
+  docker run --rm -v "$PWD/deploy/compose/prometheus:/cfg:ro" -v "$SECRETS:/run/secrets:ro" \
+    --entrypoint promtool "$PROM_IMAGE" check config /cfg/prometheus.yml >/dev/null 2>&1; then
   pass "step 2 rule 3: promtool accepts the config file"
 else
   fail "step 2 rule 3: promtool accepts the config file"
@@ -68,7 +71,7 @@ fi
 
 check "step 2 rule 9: data is kept in the promdata volume" \
   '[["promdata", "/prometheus"]]' \
-  "$(prom '[[v["source"], v["target"]] for v in s.get("volumes", []) if v["type"] == "volume"]')"
+  "$(prom '[[v["source"], v["target"]] for v in s.get("volumes", []) if v["type"] == "volume" and v["source"] != "promsecrets"]')"
 
 check "step 2 rule 10: data older than 7 days is deleted, storage capped at 1 GB" \
   '[true, true]' \
@@ -108,7 +111,7 @@ check "step 3 rule 3: admin user and password come from .env" \
   '["admin", "dummy-for-checks"]' \
   "$(graf '[s.get("environment", {}).get("GF_SECURITY_ADMIN_USER"), s.get("environment", {}).get("GF_SECURITY_ADMIN_PASSWORD")]')"
 missing="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
     config 2>&1 >/dev/null || true
 )"
@@ -295,11 +298,12 @@ check "step 6 rule 10: Prometheus scrapes the gateway and the control plane" \
 check "step 6 rule 10: every job uses the 15 s interval" "0" \
   "$(grep -c 'scrape_interval' deploy/compose/prometheus/prometheus.yml | awk '{print $1 - 1}')"
 # Rule 12: still the same six images; the new package goes into the existing control plane image.
+# (Two services may use one image: Phase 5 step 3's prometheus-token uses Prometheus's.)
 check "step 6 rule 12: no new images" \
   "grafana/grafana:13.4.0 offserve-controlplane offserve-gateway offserve-migrate postgres:17.11-bookworm prom/prometheus:v3.17.0" \
-  "$(POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  "$(POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     GRAFANA_ADMIN_PASSWORD=x docker compose -p offserve -f deploy/compose/compose.yaml \
-    --env-file /dev/null config --images | sort | paste -sd' ')"
+    --env-file /dev/null config --images | sort -u | paste -sd' ')"
 if grep -q '"prometheus-client' controlplane/pyproject.toml; then
   pass "step 6 rule 12: the control plane depends on prometheus-client"
 else

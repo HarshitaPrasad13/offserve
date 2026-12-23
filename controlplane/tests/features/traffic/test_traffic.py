@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from fakes.runtime import FakeClock
-from support import SESSION_TOKEN, deploy, register_cpu_model, routes, undeploy
+from support import METRICS_HEADERS, SESSION_TOKEN, deploy, register_cpu_model, routes, undeploy
 
 NAME = "qwen3-0.6b-gguf"
 TRAFFIC = f"/admin/traffic/{NAME}"
@@ -310,10 +310,10 @@ async def test_split_rule18_metrics_have_no_traffic_or_version_numbers(
     client: AsyncClient, models_dir: Path, reconcile
 ) -> None:
     await _ready(client, models_dir, reconcile, "1", "2")
-    before = (await client.get("/metrics")).text
+    before = (await client.get("/metrics", headers=METRICS_HEADERS)).text
     await _set(client, "2", 10, "1")
 
-    after = (await client.get("/metrics")).text
+    after = (await client.get("/metrics", headers=METRICS_HEADERS)).text
 
     names = {line.split("{")[0].split(" ")[0] for line in after.splitlines() if line[:1] != "#"}
     names_before = {

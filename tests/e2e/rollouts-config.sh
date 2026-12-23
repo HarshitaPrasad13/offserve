@@ -44,7 +44,7 @@ fi
 
 # The Compose file as Docker reads it, with dummy values for the required settings.
 CONFIG="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     GRAFANA_ADMIN_PASSWORD=dummy-for-checks docker compose -p offserve \
     -f deploy/compose/compose.yaml --env-file /dev/null config --format json
 )"
@@ -66,7 +66,7 @@ fi
 IMAGES="$(python3 -c '
 import json, sys
 services = json.loads(sys.argv[1])["services"]
-print(" ".join(sorted(s["image"] for s in services.values() if "image" in s and "build" not in s)))
+print(" ".join(sorted({s["image"] for s in services.values() if "image" in s and "build" not in s})))
 ' "$CONFIG")"
 EXPECTED_IMAGES="grafana/grafana:13.4.0 postgres:17.11-bookworm prom/prometheus:v3.17.0"
 if [[ "$IMAGES" == "$EXPECTED_IMAGES" ]]; then

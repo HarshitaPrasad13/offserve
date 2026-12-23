@@ -16,7 +16,7 @@ from controlplane.main import create_app
 from fakes.gateway_metrics import FakeGatewayMetrics
 from fakes.model_server import FakeModelServer
 from fakes.runtime import FakeBusy, FakeClock, FakeDriver, FakeProbe
-from support import SESSION_TOKEN, alembic, seed_session
+from support import METRICS_TOKEN, ROUTES_TOKEN, SESSION_TOKEN, alembic, seed_session
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 GATEWAY_DB_PASSWORD = "gateway-test-password"
@@ -146,6 +146,8 @@ def settings(app_database_url: str, models_dir: Path, evals_dir: Path) -> Settin
     return Settings(
         database_url=app_database_url,
         admin_token=ADMIN_TOKEN,
+        routes_token=ROUTES_TOKEN,
+        metrics_token=METRICS_TOKEN,
         models_dir=str(models_dir),
         evals_dir=str(evals_dir),
         host_models_dir=HOST_MODELS_DIR,

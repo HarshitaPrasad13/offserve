@@ -13,6 +13,12 @@ from fakes.model_files import write_gguf_model, write_safetensors_model
 
 # The login token of "tester", the admin that conftest.py stores before each test.
 SESSION_TOKEN = "test-session-token-" + "x" * 32
+# The two internal tokens the tests' control plane is started with (Phase 5 step 3).
+ROUTES_TOKEN = "test-routes-token-" + "r" * 32
+METRICS_TOKEN = "test-metrics-token-" + "m" * 32
+# Only the internal token: no session token, like the gateway and Prometheus.
+ROUTES_HEADERS = {"Authorization": f"Bearer {ROUTES_TOKEN}"}
+METRICS_HEADERS = {"Authorization": f"Bearer {METRICS_TOKEN}"}
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 
 
@@ -94,7 +100,7 @@ async def undeploy(client: AsyncClient, name: str, version: str) -> Response:
 
 
 async def routes(client: AsyncClient) -> list[dict]:
-    response = await client.get("/internal/routes", headers={"Authorization": ""})
+    response = await client.get("/internal/routes", headers=ROUTES_HEADERS)
     assert response.status_code == 200, response.text
     return response.json()["data"]
 

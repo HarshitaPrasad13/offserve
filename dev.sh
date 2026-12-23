@@ -60,6 +60,8 @@ POSTGRES_PASSWORD=$(openssl rand -hex 24)
 GATEWAY_DB_PASSWORD=$(openssl rand -hex 24)
 CONTROLPLANE_DB_PASSWORD=$(openssl rand -hex 24)
 ADMIN_TOKEN=$(openssl rand -hex 24)
+ROUTES_TOKEN=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
 GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)
 MODELS_DIR=$HOME/models
 EOF
@@ -69,7 +71,8 @@ EOF
 # .env files made by older versions lack newer secrets: add a random one for each. They are
 # never printed. GRAFANA_ADMIN_PASSWORD came with Grafana (Phase 3); CONTROLPLANE_DB_PASSWORD
 # with the control plane's own database user (Phase 5 step 2), which the migrate service then
-# creates with it on the existing database.
+# creates with it on the existing database. ROUTES_TOKEN and METRICS_TOKEN came with the
+# tokens for the route list and the /metrics pages (Phase 5 step 3).
 ensure_secret() {
   local name="$1"
   if grep -q "^$name=" .env; then
@@ -113,6 +116,8 @@ cmd_up() {
   require_env
   ensure_secret GRAFANA_ADMIN_PASSWORD
   ensure_secret CONTROLPLANE_DB_PASSWORD
+  ensure_secret ROUTES_TOKEN
+  ensure_secret METRICS_TOKEN
   if ((NO_BUILD)); then
     require_images
     compose up -d --no-build --pull never

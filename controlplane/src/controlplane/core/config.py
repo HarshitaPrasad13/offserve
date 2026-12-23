@@ -15,6 +15,10 @@ class Settings(DatabaseSettings):
     """Settings for the control plane API."""
 
     admin_token: SecretStr = Field(min_length=32)
+    # Internal tokens (Phase 5 step 3): the gateway sends ROUTES_TOKEN for /internal/routes;
+    # Prometheus sends METRICS_TOKEN for /metrics, and so does this app for the gateway's.
+    routes_token: SecretStr = Field(min_length=32)
+    metrics_token: SecretStr = Field(min_length=32)
     default_burst: int = Field(default=20, ge=1)
     default_refill_per_second: float = Field(default=2.0, gt=0, allow_inf_nan=False)
 

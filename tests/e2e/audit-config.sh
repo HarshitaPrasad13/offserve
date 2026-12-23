@@ -78,7 +78,7 @@ fi
 
 # ---- rule 11: the control plane connects as its own limited user ----
 config() {
-  env -i PATH="$PATH" HOME="$HOME" POSTGRES_PASSWORD=pgpw GATEWAY_DB_PASSWORD=gw ADMIN_TOKEN=x \
+  env -i PATH="$PATH" HOME="$HOME" POSTGRES_PASSWORD=pgpw GATEWAY_DB_PASSWORD=gw ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x \
     MODELS_DIR=/tmp DOCKER_GID=0 GRAFANA_ADMIN_PASSWORD=g "$@" \
     "$REAL_DOCKER" compose -p offserve -f "$ROOT/deploy/compose/compose.yaml" --env-file /dev/null \
     config --format json 2>&1

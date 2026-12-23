@@ -8,6 +8,7 @@ import json
 import logging
 
 from fakes.keys import KEY_TINY, auth
+from fakes.tokens import metrics_auth
 from support import BODY, CHAT, chat_body, stream_body
 
 COUNTER = "gateway_requests_total"
@@ -15,7 +16,7 @@ COUNTER = "gateway_requests_total"
 
 async def requests_total(client) -> float:
     """The counter summed over all its labels, read from the /metrics text like Prometheus."""
-    resp = await client.get("/metrics")
+    resp = await client.get("/metrics", headers=metrics_auth())
     assert resp.status_code == 200
     assert f"# TYPE {COUNTER} counter" in resp.text
     total = 0.0
@@ -26,13 +27,13 @@ async def requests_total(client) -> float:
 
 
 async def test_rule1_metrics_is_prometheus_text(client):
-    resp = await client.get("/metrics")
+    resp = await client.get("/metrics", headers=metrics_auth())
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/plain; version=0.0.4")
 
 
 async def test_rule2_counter_is_declared_as_counter(client):
-    resp = await client.get("/metrics")
+    resp = await client.get("/metrics", headers=metrics_auth())
     assert f"# TYPE {COUNTER} counter" in resp.text
 
 
@@ -72,7 +73,7 @@ async def test_rule3_streamed_chat_counts_once(client):
 async def test_rule4_metrics_and_healthz_not_counted(client):
     before = await requests_total(client)
     for _ in range(3):
-        await client.get("/metrics")
+        await client.get("/metrics", headers=metrics_auth())
         await client.get("/healthz")
     assert await requests_total(client) == before
 
@@ -85,9 +86,10 @@ async def test_rule6_counter_starts_at_zero_after_restart(make_client):
     assert await requests_total(restarted) == 0
 
 
-async def test_rule7_metrics_needs_no_api_key(client):
-    resp = await client.get("/metrics", headers={"Authorization": "Bearer wrong"})
-    assert resp.status_code == 200
+async def test_rule7_metrics_needs_no_api_key_only_the_metrics_token(client):
+    """Phase 5 step 3 rule 7 replaces "no key at all": the metrics token, still no API key."""
+    assert (await client.get("/metrics", headers=metrics_auth())).status_code == 200
+    assert (await client.get("/metrics", headers=auth())).status_code == 401
 
 
 async def test_rule8_no_prompts_answers_keys_or_ids(client):
@@ -96,7 +98,7 @@ async def test_rule8_no_prompts_answers_keys_or_ids(client):
         CHAT, headers=auth() | {"X-Request-ID": "req-id-123"}, json=chat_body(messages=secret)
     )
     assert chat.status_code == 200
-    text = (await client.get("/metrics")).text
+    text = (await client.get("/metrics", headers=metrics_auth())).text
     for forbidden in (
         "secret prompt",
         "hello",  # the fake model's answer
@@ -110,7 +112,7 @@ async def test_rule8_no_prompts_answers_keys_or_ids(client):
 
 async def test_rule9_metrics_requests_write_no_access_line(capsys, make_client):
     client = await make_client()  # created after capsys so the log handler writes into it
-    await client.get("/metrics")
+    await client.get("/metrics", headers=metrics_auth())
     await client.get("/healthz")
     out = capsys.readouterr().out
     lines = [json.loads(line) for line in out.splitlines() if line.startswith("{")]

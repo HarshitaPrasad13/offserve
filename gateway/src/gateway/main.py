@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 from fastapi import FastAPI
@@ -26,6 +27,7 @@ def create_app(
     key_loader: KeyLoader | None = None,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     route_loader: RouteLoader | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     settings = settings or Settings()
     setup_logging()
@@ -34,7 +36,9 @@ def create_app(
             raise RuntimeError("GATEWAY_DATABASE_URL is required")
         key_loader = postgres_key_loader(settings.database_url)
     if route_loader is None:
-        route_loader = controlplane_route_loader(settings.controlplane_url)
+        route_loader = controlplane_route_loader(
+            settings.controlplane_url, settings.routes_token.get_secret_value()
+        )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -60,7 +64,7 @@ def create_app(
     app.state.settings = settings
     app.state.key_cache = KeyCache(key_loader)
     app.state.rate_limiter = RateLimiter()
-    app.state.routes = RouteTable(route_loader)
+    app.state.routes = RouteTable(route_loader, clock)
     app.state.balancer = Balancer()
     app.state.metrics = Metrics()
 

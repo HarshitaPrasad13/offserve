@@ -13,6 +13,7 @@ import pytest
 from fakes import fake_vllm
 from fakes.keys import MODEL, auth
 from fakes.routes import FakeRoutes
+from fakes.tokens import ROUTES_TOKEN, metrics_auth
 from gateway.features.auth.models import KeyRecord
 from gateway.features.auth.service import hash_key
 from gateway.features.routing.models import ModelRoute, ReadyCopy
@@ -110,7 +111,9 @@ async def test_split_rule7_a_new_split_from_the_control_plane_is_followed_after_
         row = {"model": MODEL, "state": "ready", "ready": ready, "split": answer["split"]}
         return httpx.Response(200, json={"data": [row]})
 
-    loader = controlplane_route_loader("http://cp", transport=httpx.MockTransport(control_plane))
+    loader = controlplane_route_loader(
+        "http://cp", ROUTES_TOKEN, transport=httpx.MockTransport(control_plane)
+    )
     client = await gateway(loader, routes_refresh_seconds=0.05)
     before = await _chats(client, 20)
     reached_before = _reached(servers)
@@ -248,7 +251,7 @@ async def test_split_rule18_metrics_have_no_version_label(gateway, servers) -> N
     client = await gateway(routes)
     await _chats(client, 10)
 
-    text = (await client.get("/metrics")).text
+    text = (await client.get("/metrics", headers=metrics_auth())).text
 
     assert "version=" not in text
     assert "split" not in text

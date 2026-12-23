@@ -12,6 +12,7 @@ import pytest
 from fakes import fake_vllm
 from fakes.keys import MODEL, auth
 from fakes.routes import FakeRoutes
+from fakes.tokens import ROUTES_TOKEN, metrics_auth
 from gateway.core.config import Settings
 from gateway.features.auth.models import KeyRecord
 from gateway.features.auth.service import hash_key
@@ -128,7 +129,9 @@ async def test_gate_rule10_the_canary_is_read_from_the_routes(gateway, servers) 
         }
         return httpx.Response(200, json={"data": [row]})
 
-    loader = controlplane_route_loader("http://cp", transport=httpx.MockTransport(control_plane))
+    loader = controlplane_route_loader(
+        "http://cp", ROUTES_TOKEN, transport=httpx.MockTransport(control_plane)
+    )
     client = await gateway(loader)
 
     await _chats(client, 4)
@@ -157,7 +160,7 @@ async def test_gate_rule20_rollout_metrics_have_only_model_and_state_labels(
     others = [s for s in found if not s.name.startswith("gateway_rollout_")]
     for sample in others:
         assert set(sample.labels) - {"le"} <= {"team", "model"}, sample
-    text = (await client.get("/metrics")).text
+    text = (await client.get("/metrics", headers=metrics_auth())).text
     assert 'version="' not in text
 
 

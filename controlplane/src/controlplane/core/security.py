@@ -1,9 +1,11 @@
 """Checks on every /admin request: who is calling, and may they do this?"""
 
 import hashlib
+import hmac
 import json
 import secrets
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from fastapi import Header, HTTPException, Request, status
@@ -45,6 +47,19 @@ def _unauthorized(detail: str) -> HTTPException:
         detail=detail,
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def require_internal_token(setting: str) -> Callable[..., Awaitable[None]]:
+    """A dependency that allows the request only with `Bearer <the token in settings.<setting>>`
+    (Phase 5 step 3 rules 2, 5 and 7). Compared in constant time; the answer never names the
+    token, and these reads are not audited."""
+
+    async def check(request: Request, authorization: str | None = Header(default=None)) -> None:
+        expected = getattr(request.app.state.settings, setting).get_secret_value()
+        if not hmac.compare_digest(bearer_token(authorization).encode(), expected.encode()):
+            raise _unauthorized("missing or wrong token")
+
+    return check
 
 
 _FIND_SESSION = text(

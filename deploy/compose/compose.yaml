@@ -40,6 +40,11 @@ services:
       # any table's structure (the migrate service, as the owner, does that).
       CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve_controlplane:${CONTROLPLANE_DB_PASSWORD:?set CONTROLPLANE_DB_PASSWORD in .env (./dev.sh up adds it)}@postgres:5432/offserve
       CONTROLPLANE_ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      # The gateway must send ROUTES_TOKEN to read /internal/routes, and Prometheus
+      # METRICS_TOKEN to read /metrics. The control plane sends METRICS_TOKEN itself when it
+      # reads the gateway's /metrics for rollouts (Phase 5 step 3).
+      CONTROLPLANE_ROUTES_TOKEN: ${ROUTES_TOKEN:?set ROUTES_TOKEN in .env (./dev.sh up adds it)}
+      CONTROLPLANE_METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env (./dev.sh up adds it)}
       # Model containers are started by the host's Docker, so their mounts need host paths.
       CONTROLPLANE_HOST_MODELS_DIR: ${MODELS_DIR:?set MODELS_DIR in .env}
       # Compose names the default network <project>_default; model containers join it.
@@ -83,6 +88,10 @@ services:
       GATEWAY_DATABASE_URL: postgresql://offserve_gateway:${GATEWAY_DB_PASSWORD}@postgres:5432/offserve
       # Asked every 2 seconds which models are ready and where they run.
       GATEWAY_CONTROLPLANE_URL: http://controlplane:8080
+      # Sent with each of those requests (Phase 5 step 3).
+      GATEWAY_ROUTES_TOKEN: ${ROUTES_TOKEN:?set ROUTES_TOKEN in .env (./dev.sh up adds it)}
+      # What Prometheus and the control plane must send to read the gateway's /metrics.
+      GATEWAY_METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env (./dev.sh up adds it)}
     # Not on the control plane: if it is down, the gateway keeps its last list of models.
     depends_on:
       postgres:
@@ -103,6 +112,30 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  prometheus-token:
+    # Runs once before Prometheus, at each ./dev.sh up: copies METRICS_TOKEN from .env into the
+    # promsecrets volume, as a file only Prometheus's user (nobody, 65534) can read. So
+    # prometheus.yml names only that file, and no token file is left on this machine
+    # (Phase 5 step 3). It uses the Prometheus image (already here) for its small shell.
+    image: prom/prometheus:v3.17.0
+    user: "0"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-c"]
+    # printf is built into the shell, so the token is never on a command line. Written to a
+    # new file, then moved into place, so Prometheus never reads half a token.
+    command:
+      - >-
+        umask 077 &&
+        printf %s "$$METRICS_TOKEN" > /secrets/metrics_token.new &&
+        chown 65534:65534 /secrets/metrics_token.new &&
+        chmod 400 /secrets/metrics_token.new &&
+        mv -f /secrets/metrics_token.new /secrets/metrics_token
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env (./dev.sh up adds it)}
+    volumes:
+      - promsecrets:/secrets
+    restart: "no"
+
   prometheus:
     # Collects the numbers on each service's /metrics page every 15 s (config in ./prometheus).
     image: prom/prometheus:v3.17.0
@@ -117,6 +150,11 @@ services:
       # seen at the next reload; a single-file mount would keep the old copy.
       - ./prometheus:/etc/prometheus:ro
       - promdata:/prometheus
+      # METRICS_TOKEN as a file, read at each scrape (written by prometheus-token).
+      - promsecrets:/run/secrets:ro
+    depends_on:
+      prometheus-token:
+        condition: service_completed_successfully
     ports:
       # This machine only: Prometheus has no login.
       - "127.0.0.1:9090:9090"
@@ -173,3 +211,5 @@ services:
 volumes:
   pgdata:
   promdata:
+  # Holds only Prometheus's copy of METRICS_TOKEN.
+  promsecrets:

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import random
+import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 
@@ -10,6 +11,13 @@ from gateway.features.routing.models import ModelRoute, ReadyCopy
 
 RouteLoader = Callable[[], Awaitable[list[ModelRoute]]]
 log = logging.getLogger("gateway.routes")
+# At most one "refused" warning per this many seconds (Phase 5 step 3 rule 6).
+REFUSED_WARNING_SECONDS = 60.0
+REFUSED_WARNING = "control plane refused the routes token; using the last route list"
+
+
+class RoutesRefused(Exception):
+    """The control plane answered 401 or 403: ROUTES_TOKEN is wrong (never shown)."""
 
 
 class RouteTable:
@@ -19,9 +27,11 @@ class RouteTable:
     control plane is down (rule 57).
     """
 
-    def __init__(self, loader: RouteLoader) -> None:
+    def __init__(self, loader: RouteLoader, clock: Callable[[], float] = time.monotonic) -> None:
         self._loader = loader
+        self._clock = clock
         self._by_model: dict[str, ModelRoute] | None = None
+        self._last_refused_warning: float | None = None
 
     @property
     def loaded(self) -> bool:
@@ -36,6 +46,14 @@ class RouteTable:
     async def refresh(self) -> bool:
         try:
             routes = await self._loader()
+        except RoutesRefused:
+            # Every 2 s while the tokens differ: one line a minute is enough.
+            now = self._clock()
+            last = self._last_refused_warning
+            if last is None or now - last >= REFUSED_WARNING_SECONDS:
+                self._last_refused_warning = now
+                log.warning(REFUSED_WARNING)
+            return False
         except Exception as exc:
             log.warning("route refresh failed", extra={"fields": {"error": type(exc).__name__}})
             return False

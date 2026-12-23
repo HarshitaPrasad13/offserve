@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from fakes.model_server import FakeModelServer
 from support import (
+    METRICS_HEADERS,
     SESSION_TOKEN,
     case,
     deploy,
@@ -845,7 +846,7 @@ async def test_eval_rule28_no_new_metrics_after_a_run(
     write_dataset(evals_dir, "general", 1, [case("a", "qa", "exact", "x")])
 
     await _run(client, run_finished)
-    page = (await client.get("/metrics", headers={"Authorization": ""})).text
+    page = (await client.get("/metrics", headers=METRICS_HEADERS)).text
 
     # Each counter also has a `_created` line (when it started); that is not a new metric.
     names = {

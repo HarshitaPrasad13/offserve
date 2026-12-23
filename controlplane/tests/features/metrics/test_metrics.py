@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from controlplane.features.deployments.reconciler import RECONCILER_LOCK_ID
 from fakes.runtime import FakeClock, FakeDriver, FakeProbe
 from support import (
+    METRICS_HEADERS,
     SESSION_TOKEN,
     deploy,
     deployment,
@@ -56,7 +57,7 @@ def samples(body: str) -> list:
 
 
 async def scrape(client: AsyncClient) -> list:
-    resp = await client.get("/metrics", headers={"Authorization": ""})
+    resp = await client.get("/metrics", headers=METRICS_HEADERS)
     assert resp.status_code == 200, resp.text
     return samples(resp.text)
 
@@ -102,7 +103,7 @@ async def open_client(app: FastAPI) -> AsyncIterator[AsyncClient]:
 
 
 async def test_step6_rule1_metrics_without_admin_token(open_client: AsyncClient) -> None:
-    resp = await open_client.get("/metrics")
+    resp = await open_client.get("/metrics", headers=METRICS_HEADERS)
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "text/plain; version=0.0.4; charset=utf-8"
     assert samples(resp.text)
@@ -321,7 +322,7 @@ async def test_step6_rule8_no_ids_reasons_logs_paths_or_tokens(
     driver.kill(driver.names()[0], exit_code=139)
     await reconcile()
     assert (await deployment(client, GPU, "1"))["reason"]
-    body = (await client.get("/metrics", headers={"Authorization": ""})).text
+    body = (await client.get("/metrics", headers=METRICS_HEADERS)).text
     for forbidden in (
         deployment_id,
         "exited with code",
@@ -346,7 +347,7 @@ async def test_step6_rule9_database_down_gives_503(make_app: Callable[..., FastA
     broken = make_app(database_url=UNREACHABLE_DB)
     try:
         async with AsyncClient(transport=ASGITransport(app=broken), base_url="http://t") as c:
-            resp = await c.get("/metrics")
+            resp = await c.get("/metrics", headers=METRICS_HEADERS)
     finally:
         await broken.state.engine.dispose()
     assert resp.status_code == 503

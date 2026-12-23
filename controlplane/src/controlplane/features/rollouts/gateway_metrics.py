@@ -106,11 +106,15 @@ def parse(text: str, model: str) -> dict[str, SideCounts]:
     }
 
 
-def http_gateway_metrics(client: httpx.AsyncClient, gateway_url: str) -> GatewayMetrics:
+def http_gateway_metrics(client: httpx.AsyncClient, gateway_url: str, token: str) -> GatewayMetrics:
+    """Reads the page with METRICS_TOKEN (Phase 5 step 3 rule 13). A refused token is a 401,
+    so the numbers are unreadable, as when the gateway is down (rule 18)."""
+    headers = {"Authorization": f"Bearer {token}"}
+
     async def read(model: str) -> dict[str, SideCounts] | None:
         try:
             response = await client.get(
-                gateway_url.rstrip("/") + "/metrics", timeout=TIMEOUT_SECONDS
+                gateway_url.rstrip("/") + "/metrics", headers=headers, timeout=TIMEOUT_SECONDS
             )
             response.raise_for_status()
             return parse(response.text, model)
