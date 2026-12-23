@@ -18,7 +18,10 @@ it with our public key.
 `79cc736b58dfc384ed7db5df78ba3c3c2651b1955a8f3c3ea62cde57ee82c7b9` (made on 2026-12-23).
 
 The verifier for this key (with no revoked keys) has SHA-256
-`60b48f76ed11d5bd130fcf6f34ea09f74d3cd8320c0cc55cc6b2a7f6cfcd62bc`.
+`8fbeb125dfe300e867d374bbaa82559843a5a04452359e777237dc27736f5495` since Phase 6 step 4, which
+added `--install` to it (1.0.0-rc.2 on). Bundles signed before that (1.0.0-rc.1) came with the
+verifier `60b48f76ed11d5bd130fcf6f34ea09f74d3cd8320c0cc55cc6b2a7f6cfcd62bc`. The verifier's
+SHA-256 changes whenever its program changes, so the site must check it for every release.
 
 ### Making it (once)
 

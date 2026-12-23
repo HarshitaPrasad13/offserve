@@ -214,9 +214,12 @@ def check_docker() -> None:
         raise Stop(
             2, "Docker is not running here, or this user may not use it (docker version failed)"
         )
+    # "Compose v2" is the docker compose plugin, version 2 or newer (v5 exists); v1 was
+    # the separate docker-compose program.
     code, out = ask(["docker", "compose", "version"])
-    if code != 0 or not re.search(r"v?2\.\d+", out):
-        raise Stop(2, "Docker Compose v2 is needed (docker compose version failed)")
+    major = re.search(r"version v?(\d+)\.", out)
+    if code != 0 or not major or int(major.group(1)) < 2:
+        raise Stop(2, "Docker Compose v2 or newer is needed (docker compose version failed)")
 
 
 def check_project_free(project: str) -> None:
@@ -1002,16 +1005,23 @@ def uninstall(args) -> int:
             f"{folder}/deploy/install/install.sh uninstall {folder} --purge"
         )
     else:
+        labels = (f"com.docker.compose.project={project}", f"offserve.install={project}")
+
+        def volumes() -> set:
+            found = set()
+            for label in labels:
+                _, out = ask(["docker", "volume", "ls", "-q", "--filter", f"label={label}"])
+                found.update(v for v in out.splitlines() if v.startswith(f"{project}_"))
+            return found
+
+        before = volumes()
         run(inst.compose(state, "down", "-v"), "docker compose down -v", env=compose_env())
-        removed = []
-        for label in (f"com.docker.compose.project={project}", f"offserve.install={project}"):
-            _, out = ask(["docker", "volume", "ls", "-q", "--filter", f"label={label}"])
-            for volume in out.splitlines():
-                if (
-                    volume.startswith(f"{project}_")
-                    and ask(["docker", "volume", "rm", volume])[0] == 0
-                ):
-                    removed.append(volume)
+        for volume in sorted(volumes()):
+            ask(["docker", "volume", "rm", volume])
+        left = volumes()
+        removed = sorted(before - left)
+        if left:
+            raise Stop(1, f"these volumes could not be removed: {', '.join(sorted(left))}")
         for path in folder.rglob("*"):
             if path.is_dir() and not path.is_symlink():
                 path.chmod(0o700)

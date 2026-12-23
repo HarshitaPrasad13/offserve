@@ -97,7 +97,10 @@ joined = " ".join(args)
 if args[:1] == ["version"] or args[:1] == ["info"]:
     sys.exit(1 if env("FAKE_DOCKER_DOWN") else 0)
 if args[:2] == ["compose", "version"]:
-    print("Docker Compose version v2.40.0")
+    if env("FAKE_NO_COMPOSE"):
+        print("docker: 'compose' is not a docker command.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Docker Compose version {env('FAKE_COMPOSE_VERSION', 'v2.40.0')}")
 elif args[:1] == ["ps"]:
     if "{{.Ports}}" in joined:
         print(env("FAKE_PORTS", ""))
@@ -241,6 +244,14 @@ kill "$LISTENER" 2>/dev/null || true
 wait "$LISTENER" 2>/dev/null || true
 refused "rule 9: no Python 3.12 for the CLI" "3\.12" install --bundle "$T" --dir "$D" "${GOOD[@]}" \
   --python "$TMP/bin/python-3.11"
+# rule 9 (bug fix): "Compose v2" means the docker compose plugin, version 2 or newer (this
+# machine has v5.8.1); only its absence or a version before 2 is refused.
+FAKE_COMPOSE_VERSION=v5.8.1 refused "rule 9: Compose v5.8.1 passes the Docker check (the next check, Python, stops it)" \
+  "3\.12" install --bundle "$T" --dir "$D" "${GOOD[@]}" --python "$TMP/bin/python-3.11"
+FAKE_COMPOSE_VERSION=2.40.0 refused "rule 9: a version without the v passes the Docker check too" \
+  "3\.12" install --bundle "$T" --dir "$D" "${GOOD[@]}" --python "$TMP/bin/python-3.11"
+FAKE_NO_COMPOSE=1 refused "rule 9: no docker compose plugin" "Compose v2" install --bundle "$T" --dir "$D" "${GOOD[@]}"
+FAKE_COMPOSE_VERSION=v1.29.2 refused "rule 9: Compose older than v2" "Compose v2" install --bundle "$T" --dir "$D" "${GOOD[@]}"
 # rule 10: a tag here that names another image stops the install before anything is loaded.
 FAKE_IMAGES="$TMP/images-clash.json" refused "rule 10: a tag here pointing to a different image" \
   "offserve-gateway:9\.9\.9" install --bundle "$T" --dir "$D" "${GOOD[@]}"

@@ -100,6 +100,21 @@ control plane touches only its own model containers. Existing model containers w
 count as the first install, `offserve`. Ports, the project name and the image version can be set
 in `.env`; with none of them set, `./dev.sh` behaves exactly as before.
 
+**Rehearsal on this laptop (2026-12-23, Wi-Fi on).** 1.0.0-rc.2 and rc.3 were built from the
+same commit and signed. The rc.2 verifier checked the bundle and handed it to the installer, which
+then stopped at its first check: this machine has Docker Compose **v5.8.1**, and the installer
+accepted only version 2.x. "Compose v2" means the `docker compose` plugin, version 2 or newer, so
+that was a bug; now any version from 2 up is accepted and v1 or no plugin is still refused. With
+that fix, a test install of rc.2 (`offserve-t`, ports 18xxx, `claude-temp8` as first admin) took
+about 2 minutes: five services up, its own CA, `offserve-t-model-qwen3-0.6b-gguf-1` ready on
+`offserve-t_models` only, the gateway on 127.0.0.1:18000 only, the audit chain intact, three
+models registered. `uninstall --purge` then left no container, volume, network or folder of
+`offserve-t`, kept the images, and the user's own install was unchanged after the install and at
+the end (containers, model container, volumes, networks, image tags, `secrets/`, `certs/`). Two
+smaller fixes came out of it: the purge message now names every volume it deleted (it used to
+name only one), and the live-check script stops with a clear error, instead of crashing, when
+the test install's folder is missing.
+
 ### Files changed
 - `controlplane/src/controlplane/runtime/docker_driver.py`: labels each model container with its install and acts only on its own install's containers (the rule 1 bug fix).
 - `controlplane/src/controlplane/runtime/engines.py`: model container names now start with the install's name.
@@ -110,16 +125,17 @@ in `.env`; with none of them set, `./dev.sh` behaves exactly as before.
 - `controlplane/tests/integration/test_docker_driver.py`: its test containers now belong to a test install of their own, so they can never touch a real one.
 - `deploy/compose/compose.yaml`: image names with a version tag, network names from the project name, ports and the gateway's address from `.env`, and the install's name for the control plane.
 - `dev.sh`: reads the project name, ports and version from `.env`; `down` removes only its own install's model containers; never builds when a bundle version is set.
-- `deploy/install/install.sh`, `deploy/install/install.py`: new; the installer (install, upgrade, rollback, uninstall).
+- `deploy/install/install.sh`, `deploy/install/install.py`: new; the installer (install, upgrade, rollback, uninstall). After the rehearsal: accepts Docker Compose v2 or newer (this machine has v5.8.1), and the purge message names every deleted volume.
 - `bundle/verify-template.sh`: the new `--install DIR` option, which runs the installer only after every check passed.
-- `tests/e2e/install-config.sh`: new offline test (also in CI) for keeping installs apart, every refusal, and nothing changed before the checks.
-- `tests/e2e/install-live.sh`: new live check: a test install from rc.2, upgrade to rc.3, rollback, upgrade again, then uninstall and purge, comparing the user's own install before and after.
+- `tests/e2e/install-config.sh`: new offline test (also in CI) for keeping installs apart, every refusal, and nothing changed before the checks; now also checks that Compose v5 is accepted and v1 refused.
+- `tests/e2e/install-live.sh`: new live check: a test install from rc.2, upgrade to rc.3, rollback, upgrade again, then uninstall and purge, comparing the user's own install before and after. It now stops cleanly when the test install's folder is missing.
 - `tests/e2e/zero-outbound.sh`: the new `--dir` option runs the zero-outbound check against another install.
 - `tests/e2e/monitoring-config.sh`: expects our image names with their `:latest` tag now.
 - `.github/workflows/ci.yaml`: runs the new installer test.
 - `.env.example`: explains the new optional settings.
 - `docs/install.md`: new; how a site installs, upgrades, rolls back and uninstalls.
 - `docs/known-limits.md`: two limits marked fixed; new limits on the same-commit upgrade test and on images never being removed.
+- `docs/signing.md`: records the verifier's new SHA-256, which changed because the verifier gained `--install`.
 
 ---
 

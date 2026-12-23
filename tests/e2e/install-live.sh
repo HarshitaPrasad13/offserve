@@ -69,6 +69,11 @@ export PLATFORM_URL=https://127.0.0.1:18080 PLATFORM_CA_FILE="$D/certs/ca.crt" X
 platform() {
   local cli
   read -ra cli <<<"$(sed -n 's/^OFFSERVE_CLI="\(.*\)"$/\1/p' "$D/.env" 2>/dev/null)"
+  # No install (no .env): fail, rather than run "$@" itself (platform login would call login()).
+  if ((${#cli[@]} == 0)); then
+    echo "no CLI: $D/.env has no OFFSERVE_CLI" >&2
+    return 1
+  fi
   "${cli[@]}" "$@"
 }
 cleanup() {
