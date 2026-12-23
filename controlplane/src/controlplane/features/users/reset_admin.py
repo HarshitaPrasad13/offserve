@@ -5,8 +5,11 @@ password on stdin. There is no web address for this: it needs access to this mac
 """
 
 import asyncio
+import os
 import sys
+from datetime import UTC, datetime
 
+from controlplane.core.audit import SCOPE_KEY, Entry, Pending, write_now
 from controlplane.core.config import DatabaseSettings
 from controlplane.core.db import create_engine, create_sessionmaker
 from controlplane.features.users import service
@@ -15,11 +18,29 @@ from controlplane.features.users.passwords import Passwords, check_length
 
 
 async def _reset(username: str, password: str) -> None:
-    password_hash = await Passwords().hash(check_length(password))
+    """Changes the password and records it in the audit log in one transaction, or records
+    the failure on its own."""
+    # Who ran ./dev.sh reset-admin on this machine (their login name there).
+    by = os.environ.get("OFFSERVE_RESET_BY", "").strip() or "unknown"
+    entry = Entry(
+        username=f"local:{by}",
+        role="local",
+        action="users.reset-admin",
+        target=username,
+        at=datetime.now(UTC),
+    )
     engine = create_engine(DatabaseSettings().database_url)
+    sessionmaker = create_sessionmaker(engine)
     try:
-        async with create_sessionmaker(engine)() as session:
-            await service.set_password(session, username, password_hash, active_admin_only=True)
+        try:
+            password_hash = await Passwords().hash(check_length(password))
+            async with sessionmaker() as session:
+                session.info["audit_scope"] = {SCOPE_KEY: Pending(entry, ok_status=None)}
+                await service.set_password(session, username, password_hash, active_admin_only=True)
+        except (UserError, ValueError) as exc:
+            entry.result, entry.details = "failed", {"error": str(exc)}
+            await write_now(sessionmaker, entry)
+            raise
     finally:
         await engine.dispose()
 

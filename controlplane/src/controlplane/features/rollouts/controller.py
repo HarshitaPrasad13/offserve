@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from controlplane.core import audit
 from controlplane.core.engines import FakeEngineOff
 from controlplane.core.names import model_ref
 from controlplane.features.deployments import service as deployments
@@ -118,6 +119,7 @@ class RolloutController:
             detail = new.reason if new is not None and new.reason else "it is not deployed"
             rollout.reason = f"{self._new_ref(rollout)} failed to start: {detail}"
             await self._roll_back(session, rollout, now)
+            await _record(session, "rollouts.auto-rollback", rollout, now)
             return True
         return False
 
@@ -174,6 +176,7 @@ class RolloutController:
             await self._set_share(session, rollout, rollout.canary_percent, now)
             rollout.state = RolloutState.CANARY.value
             rollout.reason = f"eval passed: {score:.1f} ≥ {pass_mark:.1f}"
+            await _record(session, "rollouts.gate-passed", rollout, now)
             return True
         margin = round((rollout.old_score or 0.0) - pass_mark, 1)
         await self._fail_eval(
@@ -193,9 +196,12 @@ class RolloutController:
         rollout.reason = reason
         rollout.traffic_percent = 0
         rollout.finished_at = now
+        await _record(session, "rollouts.gate-failed", rollout, now, result="failed")
         new = await _deployment(session, rollout.new_version_id)
         if new is not None and new.desired_state == Desired.RUNNING.value:
-            await deployments.undeploy(session, rollout.name, rollout.new_version, now)
+            await deployments.undeploy(
+                session, rollout.name, rollout.new_version, now, commit=False
+            )
 
     # ---- the canary ----
 
@@ -205,6 +211,7 @@ class RolloutController:
             state = new.state if new is not None else "gone"
             rollout.reason = f"auto rollback: {self._new_ref(rollout)} is {state} during the canary"
             await self._roll_back(session, rollout, now)
+            await _record(session, "rollouts.auto-rollback", rollout, now)
             return True
 
         counts = await self._gateway_metrics(rollout.name)
@@ -226,6 +233,7 @@ class RolloutController:
             if failure is not None:
                 rollout.reason = f"auto rollback: {failure}"
                 await self._roll_back(session, rollout, now)
+                await _record(session, "rollouts.auto-rollback", rollout, now)
                 return True
 
         started = rollout.step_started_at or now
@@ -240,7 +248,9 @@ class RolloutController:
         await self._set_share(session, rollout, 100, now)
         rollout.state = RolloutState.FINISHING.value
         if old is not None and old.desired_state == Desired.RUNNING.value:
-            await deployments.undeploy(session, rollout.name, rollout.old_version, now)
+            await deployments.undeploy(
+                session, rollout.name, rollout.old_version, now, commit=False
+            )
         return True
 
     @staticmethod
@@ -278,6 +288,7 @@ class RolloutController:
         rollout.reason = (
             f"reached 100%; {model_ref(rollout.name, rollout.old_version)} drained and stopped"
         )
+        await _record(session, "rollouts.complete", rollout, now)
         return True
 
     # ---- rolling back ----
@@ -301,7 +312,9 @@ class RolloutController:
                 rollout.after_completion = False
                 rollout.finished_at = now
                 if old is not None and old.state != State.STOPPED.value:
-                    await deployments.undeploy(session, rollout.name, rollout.old_version, now)
+                    await deployments.undeploy(
+                        session, rollout.name, rollout.old_version, now, commit=False
+                    )
                 return True
             return False
         if new is not None and new.state != State.STOPPED.value:
@@ -317,7 +330,9 @@ class RolloutController:
         rollout.state = RolloutState.ROLLING_BACK.value
         new = await _deployment(session, rollout.new_version_id)
         if new is not None and new.desired_state == Desired.RUNNING.value:
-            await deployments.undeploy(session, rollout.name, rollout.new_version, now)
+            await deployments.undeploy(
+                session, rollout.name, rollout.new_version, now, commit=False
+            )
 
     async def _set_share(self, session, rollout: Rollout, percent: int, now: datetime) -> None:
         """The new version gets `percent` of the chats, the old one the rest (step 4 rule 7).
@@ -358,6 +373,25 @@ def _store_step_start(rollout: Rollout, stable: SideCounts, canary: SideCounts) 
 
 def _seconds(value: float) -> str:
     return "more than 120 s" if math.isinf(value) else f"{value:.2f} s"
+
+
+async def _record(
+    session: AsyncSession, action: str, rollout: Rollout, now: datetime, result: str = "ok"
+) -> None:
+    """The platform's own rollout decisions, in the audit log as user `system` (step 2
+    question 1). Saved in the same transaction as the decision."""
+    await audit.append(
+        session,
+        audit.Entry(
+            username="system",
+            role="system",
+            action=action,
+            target=model_ref(rollout.name, rollout.new_version),
+            at=now,
+            details={"reason": rollout.reason},
+            result=result,
+        ),
+    )
 
 
 async def _locked(session: AsyncSession, rollout_id) -> Rollout:

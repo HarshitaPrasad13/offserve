@@ -27,7 +27,7 @@ check() {
 
 # The Compose file as Docker reads it, with dummy values for the required settings.
 CONFIG="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     GRAFANA_ADMIN_PASSWORD=dummy-for-checks docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
     config --format json
 )"
@@ -108,7 +108,7 @@ check "step 3 rule 3: admin user and password come from .env" \
   '["admin", "dummy-for-checks"]' \
   "$(graf '[s.get("environment", {}).get("GF_SECURITY_ADMIN_USER"), s.get("environment", {}).get("GF_SECURITY_ADMIN_PASSWORD")]')"
 missing="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     docker compose -p offserve -f deploy/compose/compose.yaml --env-file /dev/null \
     config 2>&1 >/dev/null || true
 )"
@@ -297,7 +297,7 @@ check "step 6 rule 10: every job uses the 15 s interval" "0" \
 # Rule 12: still the same six images; the new package goes into the existing control plane image.
 check "step 6 rule 12: no new images" \
   "grafana/grafana:13.4.0 offserve-controlplane offserve-gateway offserve-migrate postgres:17.11-bookworm prom/prometheus:v3.17.0" \
-  "$(POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  "$(POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     GRAFANA_ADMIN_PASSWORD=x docker compose -p offserve -f deploy/compose/compose.yaml \
     --env-file /dev/null config --images | sort | paste -sd' ')"
 if grep -q '"prometheus-client' controlplane/pyproject.toml; then

@@ -54,6 +54,9 @@ PERMISSIONS: dict[tuple[str, str], frozenset[Role]] = {
     ("POST", "/admin/rollouts"): DEPLOYERS,
     ("GET", "/admin/rollouts"): EVERYONE,
     ("POST", "/admin/rollouts/{name}/rollback"): DEPLOYERS,
+    # Phase 5 step 2: reading the audit log.
+    ("GET", "/admin/audit"): ADMINS,
+    ("GET", "/admin/audit/verify"): ADMINS,
 }
 
 

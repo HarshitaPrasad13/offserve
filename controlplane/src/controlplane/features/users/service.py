@@ -6,6 +6,7 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from controlplane.core.audit import annotate
 from controlplane.core.permissions import Role
 from controlplane.core.security import hash_token
 from controlplane.features.teams import service as teams
@@ -85,10 +86,12 @@ async def login(
     now: datetime,
 ) -> tuple[User, str, datetime]:
     """Returns the user, a new token (shown once, only its hash is kept) and its end time."""
-    limiter.begin(username, now)
     user = (
         await session.execute(select(User).where(User.username == username))
     ).scalar_one_or_none()
+    if user is not None:
+        annotate(session, username=user.username, role=user.role, target=user.username)
+    limiter.begin(username, now)
     checked_hash = user.password_hash if user else None
     if not await passwords.matches(checked_hash, password):
         raise errors.WrongLogin

@@ -2,7 +2,12 @@ from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from controlplane.core.db import get_session
-from controlplane.core.security import CurrentUser, require_permission, require_setup_token
+from controlplane.core.security import (
+    CurrentUser,
+    require_permission,
+    require_setup_token,
+    start_login_entry,
+)
 from controlplane.features.users import service
 from controlplane.features.users.passwords import Passwords
 from controlplane.features.users.schemas import (
@@ -35,7 +40,7 @@ async def init(
     return UserItem.of(await service.create_first_admin(session, body.username, password_hash))
 
 
-@open_router.post("/login")
+@open_router.post("/login", dependencies=[Depends(start_login_entry)])
 async def login(
     body: LoginRequest, request: Request, session: AsyncSession = Depends(get_session)
 ) -> LoginResult:

@@ -82,7 +82,12 @@ async def start(
 
     # The usual deploy, with its memory fit check; if it is refused, nothing is stored.
     await deployments.deploy(
-        session, models_dir, limits, deployments.DeployRequest(name, version, None, None), now
+        session,
+        models_dir,
+        limits,
+        deployments.DeployRequest(name, version, None, None),
+        now,
+        commit=False,
     )
     rollout = Rollout(
         model_id=new.model_id,
@@ -138,6 +143,7 @@ async def rollback(
             limits,
             deployments.DeployRequest(name, rollout.old_version, None, None),
             now,
+            commit=False,
         )
         rollout = await _get(session, rollout.id, for_update=True)
         rollout.after_completion = True
@@ -145,7 +151,7 @@ async def rollback(
     else:
         await move_traffic_to_old(session, rollout, now)
         rollout.reason = "rolled back by hand"
-        await deployments.undeploy(session, name, rollout.new_version, now)
+        await deployments.undeploy(session, name, rollout.new_version, now, commit=False)
     rollout.state = RolloutState.ROLLING_BACK.value
     rollout.finished_at = None
     await session.commit()

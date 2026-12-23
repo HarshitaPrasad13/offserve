@@ -44,7 +44,7 @@ fi
 
 # The Compose file as Docker reads it, with dummy values for the required settings.
 CONFIG="$(
-  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
+  POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     GRAFANA_ADMIN_PASSWORD=dummy-for-checks docker compose -p offserve \
     -f deploy/compose/compose.yaml --env-file /dev/null config --format json
 )"

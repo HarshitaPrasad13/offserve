@@ -511,6 +511,9 @@ GRID: list[tuple[str, str, str, dict | None, set[str]]] = [
     ("POST", "/admin/rollouts", "/admin/rollouts", {}, {A, D}),
     ("GET", "/admin/rollouts", "/admin/rollouts", None, {A, D, U}),
     ("POST", "/admin/rollouts/{name}/rollback", "/admin/rollouts/m/rollback", None, {A, D}),
+    # Phase 5 step 2: the audit log (audit rule 17).
+    ("GET", "/admin/audit", "/admin/audit", None, {A}),
+    ("GET", "/admin/audit/verify", "/admin/audit/verify", None, {A}),
 ]
 OPEN = {("POST", "/admin/init"), ("POST", "/admin/login")}
 
@@ -633,9 +636,9 @@ def _reset_admin(database_url: str, name: str, password: str) -> subprocess.Comp
 
 
 async def test_users_rule30_reset_admin_sets_the_password_and_ends_sessions(
-    anon: AsyncClient, admin: dict[str, str], database_url: str
+    anon: AsyncClient, admin: dict[str, str], app_database_url: str
 ) -> None:
-    done = await asyncio.to_thread(_reset_admin, database_url, "asha", OTHER_PASSWORD)
+    done = await asyncio.to_thread(_reset_admin, app_database_url, "asha", OTHER_PASSWORD)
 
     assert done.returncode == 0, done.stderr
     assert OTHER_PASSWORD not in done.stdout + done.stderr
@@ -645,14 +648,14 @@ async def test_users_rule30_reset_admin_sets_the_password_and_ends_sessions(
 
 
 async def test_users_rule31_reset_admin_refuses_everyone_but_active_admins(
-    anon: AsyncClient, admin: dict[str, str], database_url: str
+    anon: AsyncClient, admin: dict[str, str], app_database_url: str
 ) -> None:
     await add_user(anon, admin, "ravi", "user")
     await add_user(anon, admin, "gone", "admin")
     await anon.post("/admin/users/gone/disable", headers=admin)
 
     results = [
-        await asyncio.to_thread(_reset_admin, database_url, name, password)
+        await asyncio.to_thread(_reset_admin, app_database_url, name, password)
         for name, password in (
             ("ghost", OTHER_PASSWORD),
             ("ravi", OTHER_PASSWORD),

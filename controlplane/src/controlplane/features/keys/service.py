@@ -30,7 +30,12 @@ class TeamNotFoundError(Exception):
 
 
 async def create_key(
-    session: AsyncSession, *, team_name: str, allowed_models: list[str]
+    session: AsyncSession,
+    *,
+    team_name: str,
+    allowed_models: list[str],
+    key_id: uuid.UUID | None = None,
+    key: str | None = None,
 ) -> tuple[ApiKey, str]:
     """Create a key for an existing team. Returns the row and the full key.
 
@@ -40,8 +45,9 @@ async def create_key(
     team = await teams.get_team(session, team_name)
     if team is None:
         raise TeamNotFoundError(team_name)
-    key = generate_key()
+    key = key or generate_key()
     api_key = ApiKey(
+        id=key_id or uuid.uuid4(),
         team=team,
         prefix=key[:DISPLAY_PREFIX_LENGTH],
         key_hash=hash_key(key),

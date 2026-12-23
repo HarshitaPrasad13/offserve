@@ -58,6 +58,7 @@ cmd_init() {
   cat >.env <<EOF
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 GATEWAY_DB_PASSWORD=$(openssl rand -hex 24)
+CONTROLPLANE_DB_PASSWORD=$(openssl rand -hex 24)
 ADMIN_TOKEN=$(openssl rand -hex 24)
 GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)
 MODELS_DIR=$HOME/models
@@ -65,18 +66,21 @@ EOF
   echo "Created .env (MODELS_DIR=$HOME/models; edit it if your model folder is elsewhere)."
 }
 
-# .env files made before Grafana was added have no password for it: add a random one.
-# It is never printed; read it with: grep GRAFANA_ADMIN_PASSWORD .env
-ensure_grafana_password() {
-  if grep -q '^GRAFANA_ADMIN_PASSWORD=' .env; then
+# .env files made by older versions lack newer secrets: add a random one for each. They are
+# never printed. GRAFANA_ADMIN_PASSWORD came with Grafana (Phase 3); CONTROLPLANE_DB_PASSWORD
+# with the control plane's own database user (Phase 5 step 2), which the migrate service then
+# creates with it on the existing database.
+ensure_secret() {
+  local name="$1"
+  if grep -q "^$name=" .env; then
     return
   fi
   # Start on a new line if the file does not end with one.
   if [[ -s .env && -n "$(tail -c 1 .env)" ]]; then
     echo >>.env
   fi
-  echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 24)" >>.env
-  echo "Added a random GRAFANA_ADMIN_PASSWORD to .env (read it with: grep GRAFANA_ADMIN_PASSWORD .env)."
+  echo "$name=$(openssl rand -hex 24)" >>.env
+  echo "Added a random $name to .env (read it with: grep $name .env)."
 }
 
 # Before an offline start: every image the Compose file uses must already be here. Stops at
@@ -107,7 +111,8 @@ cmd_up() {
     shift
   done
   require_env
-  ensure_grafana_password
+  ensure_secret GRAFANA_ADMIN_PASSWORD
+  ensure_secret CONTROLPLANE_DB_PASSWORD
   if ((NO_BUILD)); then
     require_images
     compose up -d --no-build --pull never
@@ -230,7 +235,8 @@ cmd_reset_admin() {
     fi
   fi
   # DOCKER_GID is not needed to reach a running container; a dummy skips the lookup.
-  printf '%s\n' "$password" | DOCKER_GID=0 compose exec -T controlplane \
+  # OFFSERVE_RESET_BY: who ran this, for the audit log.
+  printf '%s\n' "$password" | DOCKER_GID=0 compose exec -T -e OFFSERVE_RESET_BY="$(id -un)" controlplane \
     python -m controlplane.features.users.reset_admin "$name"
 }
 

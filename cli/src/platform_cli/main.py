@@ -1,5 +1,6 @@
 import typer
 
+from platform_cli.features.audit.commands import app as audit_app
 from platform_cli.features.deployments import commands as deployments
 from platform_cli.features.evals.commands import app as evals_app
 from platform_cli.features.keys.commands import app as keys_app
@@ -23,6 +24,7 @@ rollouts.register(app)
 app.add_typer(teams_app, name="teams")
 app.add_typer(keys_app, name="keys")
 users.register(app)
+app.add_typer(audit_app, name="audit")
 
 if __name__ == "__main__":
     app()

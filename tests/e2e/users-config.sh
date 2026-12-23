@@ -93,7 +93,7 @@ fi
 # ---- rules 30 to 32: ./dev.sh reset-admin ----
 devsh "$PASSWORD"$'\n' reset-admin asha --password-stdin
 if [[ "$CODE" == 0 && "$(cat "$TMP/stdin" 2>/dev/null)" == "$PASSWORD" ]] &&
-  grep -qE 'compose .* exec -T controlplane .*reset_admin asha$' "$TMP/docker.log"; then
+  grep -qE 'compose .* exec -T( -e [^ ]+)* controlplane .*reset_admin asha$' "$TMP/docker.log"; then
   pass "rule 30: reset-admin hands the password to the control plane container"
 else
   fail "rule 30: reset-admin hands the password to the control plane container (exit $CODE)"

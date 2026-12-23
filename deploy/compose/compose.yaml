@@ -25,6 +25,9 @@ services:
     environment:
       CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve:${POSTGRES_PASSWORD}@postgres:5432/offserve
       CONTROLPLANE_GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
+      # Migrations run as the database owner and create the control plane's own limited user
+      # with this password (Phase 5 step 2).
+      CONTROLPLANE_APP_DB_PASSWORD: ${CONTROLPLANE_DB_PASSWORD:?set CONTROLPLANE_DB_PASSWORD in .env (./dev.sh up adds it)}
     depends_on:
       postgres:
         condition: service_healthy
@@ -33,7 +36,9 @@ services:
   controlplane:
     build: ../../controlplane
     environment:
-      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve:${POSTGRES_PASSWORD}@postgres:5432/offserve
+      # Its own limited user: it may only add to and read the audit log, and cannot change
+      # any table's structure (the migrate service, as the owner, does that).
+      CONTROLPLANE_DATABASE_URL: postgresql+asyncpg://offserve_controlplane:${CONTROLPLANE_DB_PASSWORD:?set CONTROLPLANE_DB_PASSWORD in .env (./dev.sh up adds it)}@postgres:5432/offserve
       CONTROLPLANE_ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
       # Model containers are started by the host's Docker, so their mounts need host paths.
       CONTROLPLANE_HOST_MODELS_DIR: ${MODELS_DIR:?set MODELS_DIR in .env}

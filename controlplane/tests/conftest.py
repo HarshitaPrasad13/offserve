@@ -20,10 +20,13 @@ from support import SESSION_TOKEN, alembic, seed_session
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 GATEWAY_DB_PASSWORD = "gateway-test-password"
+# The control plane's own limited database user (Phase 5 step 2).
+APP_DB_PASSWORD = "controlplane-test-password"
 ADMIN_TOKEN = "test-admin-token-" + "x" * 32
 HOST_MODELS_DIR = "/srv/models"
 ALL_TABLES = ", ".join(
     (
+        "audit_log",
         "user_sessions",
         "users",
         "rollouts",
@@ -46,6 +49,7 @@ def database_url() -> str:
         pytest.skip("TEST_DATABASE_URL is not set")
     os.environ["CONTROLPLANE_DATABASE_URL"] = TEST_DATABASE_URL
     os.environ["CONTROLPLANE_GATEWAY_DB_PASSWORD"] = GATEWAY_DB_PASSWORD
+    os.environ["CONTROLPLANE_APP_DB_PASSWORD"] = APP_DB_PASSWORD
     alembic("downgrade", "base")
     alembic("upgrade", "head")
     return TEST_DATABASE_URL
@@ -58,6 +62,24 @@ def gateway_dsn(database_url: str) -> str:
         drivername="postgresql", username="offserve_gateway", password=GATEWAY_DB_PASSWORD
     )
     return url.render_as_string(hide_password=False)
+
+
+@pytest.fixture(scope="session")
+def app_database_url(database_url: str) -> str:
+    """The URL the control plane itself uses: its limited user, as in compose.yaml. The tests'
+    own `engine` keeps the owner's URL, to set up and look at the tables."""
+    url = make_url(database_url).set(username="offserve_controlplane", password=APP_DB_PASSWORD)
+    return url.render_as_string(hide_password=False)
+
+
+@pytest.fixture(scope="session")
+def app_dsn(app_database_url: str) -> str:
+    """Plain asyncpg DSN for the control plane's database user."""
+    return (
+        make_url(app_database_url)
+        .set(drivername="postgresql")
+        .render_as_string(hide_password=False)
+    )
 
 
 @pytest.fixture
@@ -120,9 +142,9 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def settings(database_url: str, models_dir: Path, evals_dir: Path) -> Settings:
+def settings(app_database_url: str, models_dir: Path, evals_dir: Path) -> Settings:
     return Settings(
-        database_url=database_url,
+        database_url=app_database_url,
         admin_token=ADMIN_TOKEN,
         models_dir=str(models_dir),
         evals_dir=str(evals_dir),

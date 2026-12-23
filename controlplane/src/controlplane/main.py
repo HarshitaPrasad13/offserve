@@ -11,6 +11,8 @@ from controlplane.core.db import create_engine, create_sessionmaker
 from controlplane.core.http_errors import install_error_handlers
 from controlplane.core.permissions import ADMIN_PREFIX
 from controlplane.core.security import require_permission
+from controlplane.features.audit.middleware import AuditMiddleware
+from controlplane.features.audit.router import router as audit_router
 from controlplane.features.deployments.reconciler import Clock, Reconciler, utc_now
 from controlplane.features.deployments.router import internal_router
 from controlplane.features.deployments.router import router as deployments_router
@@ -130,6 +132,7 @@ def create_app(
         allow_fake_engine=settings.allow_fake_engine,
     )
     install_error_handlers(app)
+    app.add_middleware(AuditMiddleware)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -146,6 +149,7 @@ def create_app(
         evals_router,
         traffic_router,
         rollouts_router,
+        audit_router,
     ):
         app.include_router(router, prefix=ADMIN_PREFIX, dependencies=logged_in)
     app.include_router(internal_router)

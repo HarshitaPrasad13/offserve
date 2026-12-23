@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from controlplane.core import audit
 from controlplane.core.engines import (
     Device,
     Engine,
@@ -122,7 +123,10 @@ async def deploy(
     limits: DeployLimits,
     request: DeployRequest,
     now: datetime,
+    *,
+    commit: bool = True,
 ) -> DeployOutcome:
+    """With commit=False the caller commits (a rollout saves its own changes with it)."""
     await session.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": DEPLOY_LOCK_ID})
     version = await registry.get_version(session, request.name, request.version)
     ref = model_ref(request.name, request.version)
@@ -136,7 +140,9 @@ async def deploy(
     existing = await _deployment_for_version(session, version.id, for_update=True)
     if existing is not None and State(existing.state) in HOLDS_MEMORY:
         _check_same_settings(existing, request, ref)
-        await session.commit()
+        if commit:
+            audit.set_ok_status(session, 200)  # already deployed: answered with 200
+            await session.commit()
         return DeployOutcome(existing, created=False)
 
     max_model_len = request.max_model_len or min(limits.default_max_model_len, version.max_context)
@@ -160,17 +166,22 @@ async def deploy(
         move(deployment, State.PENDING, now)
     _reset_for_new_start(deployment, engine, max_model_len, gpu_share)
     session.add(deployment)
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return DeployOutcome(await get_deployment(session, request.name, request.version), True)
 
 
 async def undeploy(
-    session: AsyncSession, name: str, version: str, now: datetime
+    session: AsyncSession, name: str, version: str, now: datetime, *, commit: bool = True
 ) -> UndeployOutcome:
+    """With commit=False the caller commits."""
     deployment = await _locked_deployment(session, name, version)
     state = State(deployment.state)
     if state is State.STOPPED:
-        await session.commit()
+        if commit:
+            await session.commit()
         return UndeployOutcome(deployment, already_stopped=True)
     deployment.desired_state = Desired.STOPPED.value
     if state is State.FAILED:
@@ -182,7 +193,8 @@ async def undeploy(
     elif state not in (State.DRAINING, State.STOPPING):
         # Not serving yet, so nothing to wait for (drain rule 9).
         move(deployment, State.STOPPING, now)
-    await session.commit()
+    if commit:
+        await session.commit()
     return UndeployOutcome(deployment, already_stopped=False)
 
 

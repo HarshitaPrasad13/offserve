@@ -1,8 +1,9 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from controlplane.core.audit import SCOPE_KEY
 from controlplane.core.db import get_session
 from controlplane.core.security import CurrentUser, require_permission
 from controlplane.features.keys import service
@@ -26,6 +27,7 @@ def _item(api_key: ApiKey) -> KeyItem:
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_key(
     body: CreateKeyRequest,
+    request: Request,
     session: AsyncSession = Depends(get_session),
     current: CurrentUser = Depends(require_permission),
 ) -> CreatedKey:
@@ -34,9 +36,19 @@ async def create_key(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"a deployer may create keys only for their own team ({current.team})",
         )
+    # Made here so the audit entry names the key (its id and display prefix, never the key).
+    key_id, new_key = uuid.uuid4(), service.generate_key()
+    pending = request.scope.get(SCOPE_KEY)
+    if pending is not None:
+        pending.entry.target = str(key_id)
+        pending.entry.details["prefix"] = new_key[: service.DISPLAY_PREFIX_LENGTH]
     try:
         api_key, key = await service.create_key(
-            session, team_name=body.team, allowed_models=body.allowed_models
+            session,
+            team_name=body.team,
+            allowed_models=body.allowed_models,
+            key_id=key_id,
+            key=new_key,
         )
     except service.TeamNotFoundError as exc:
         raise HTTPException(

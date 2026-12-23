@@ -6,6 +6,122 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Audit log (Phase 5, step 2)
+
+**Date and time:** 2026-12-23 11:57 IST
+
+### What the user wanted
+With named users in place (step 1), the platform should keep a record of every admin action:
+who did it, what, to what, with what result, and when. A security reviewer must be able to
+trust that record. It is stored in the database, it can never be changed through the API, and
+a change made behind the platform's back must show up. A `platform audit` command should read
+it. The platform's own rollout decisions (eval gate, automatic rollback, completion) belong in
+it too, as user `system`. An existing install must upgrade by itself, with no hand-written SQL.
+
+### Agreed rules
+*What is recorded*
+1. Every `/admin` request that changes something (POST, PUT, PATCH or DELETE) writes one audit entry, whether it succeeds, is refused or fails. (you; standard: build-plan 5.3)
+2. These are recorded too: logins (success, wrong password, blocked with 429), `admin init` and `./dev.sh reset-admin`. (you: reset-admin; standard: OWASP Logging Cheat Sheet)
+3. Read-only requests are not recorded, except refused ones (403). (suggestion: `--wait` asks every second and would flood the log)
+4. Requests with no token or an unknown one (401) are not recorded, except failed logins. (suggestion: no person to name, and anyone could flood the log)
+5. Each entry has a number, time (UTC), user, role, action (like `deploy` or `keys.revoke`), target (like `qwen3-0.6b-gguf:1`, a key id or a username), result (`ok`, `denied` or `failed`), HTTP status and details. (you: who, what, target, result, time)
+6. Details hold the request's settings (for example canary 10) and, for `failed`, the error message. (suggestion)
+7. Never stored: passwords, login tokens, API keys or `ADMIN_TOKEN`; a key appears only as its id and its short display prefix. A test checks every row after every action. (you)
+8. A failed login for a username that doesn't exist is stored as `(unknown user)`, not the typed text. (standard: OWASP Logging Cheat Sheet: a password typed into the name field)
+
+*Never editable*
+
+9. An action and its entry are saved in one database transaction, so an action is never saved without its entry. (standard: build-plan 5.3)
+10. The API offers no way to change or delete entries; such requests get 405. (you)
+11. The control plane connects to the database as a new limited user, `offserve_controlplane`, which may add and read audit entries but not change or delete them. It can no longer change any table's structure either. (standard: build-plan 5.3)
+12. `./dev.sh up` adds a random `CONTROLPLANE_DB_PASSWORD` to `.env` if it's missing, as it does for Grafana's password, so an old `.env` needs no hand editing. An existing stack upgrades with no hand-written SQL, and a test covers an old `.env` without `CONTROLPLANE_DB_PASSWORD`. (you: existing installs and the test; suggestion: how)
+
+*Tamper check*
+
+13. Each entry stores a SHA-256 hash of the previous entry's hash plus its own contents. A lock makes simultaneous entries line up one after the other. (standard: build-plan 5.4)
+14. `platform audit verify` prints `ok: N entries, chain intact, last hash H` and exits 0, or prints `broken at entry #57 (TIME): changed or removed` and exits 1. (standard: build-plan 5.4)
+15. A test changes one old row as the database owner, and `verify` names that entry; a deleted middle row is caught too. (standard: build-plan 5.4)
+
+*Reading*
+
+16. `platform audit list [--user U] [--action A] [--since 1h] [--limit 50]` shows TIME, USER, ACTION, TARGET and RESULT, newest first, 50 by default. (you: the command; suggestion: the filters)
+17. Only admins may run `audit list` and `audit verify`; reading the audit isn't recorded. (suggestion)
+18. No new metrics and no new images. (you)
+19. Known limits gain lines for: deleting the newest entries isn't caught, because nothing comes after them (the printed last hash, kept elsewhere, shows it); the log grows with no cleanup; and the database owner (`POSTGRES_PASSWORD`) could rewrite the whole chain consistently. (suggestion)
+
+The user also decided:
+- **Question 1** (you): the platform's own rollout decisions are recorded as user `system`, role `system`: eval gate passed (`rollouts.gate-passed`), eval gate failed (`rollouts.gate-failed`), automatic rollback (`rollouts.auto-rollback`) and rollout complete (`rollouts.complete`).
+
+### What changed
+Every admin action now leaves a line in an audit log that only grows:
+
+```
+$ platform audit list --user claude-temp2
+TIME                 USER          ACTION        TARGET               RESULT
+2026-12-23 06:26:05  claude-temp2  keys.revoke   c62d50f1-0877-...    ok
+2026-12-23 06:26:05  claude-temp2  keys.create   c62d50f1-0877-...    ok
+2026-12-23 06:26:05  claude-temp2  teams.create  claude-audit-175e46  failed
+2026-12-23 06:26:04  claude-temp2  teams.create  claude-audit-175e46  ok
+2026-12-23 06:26:04  claude-temp2  login         claude-temp2         denied
+
+$ platform audit verify
+ok: 7 entries, chain intact, last hash 71545ced...
+```
+
+Each entry is saved together with the action it describes, so one never exists without the
+other. Each entry also carries a "hash": a fingerprint of its own contents plus the previous
+entry's fingerprint. Changing or removing any entry later breaks every fingerprint after it,
+and `platform audit verify` then names the first broken entry and exits with code 1. A
+reviewer can check this without the platform. Each hash is the SHA-256 of the previous hash
+(64 zeros for the first entry) followed by the entry's id, time, user, role, action, target,
+result, status and details, written as JSON with sorted keys and no spaces.
+
+The control plane no longer uses the database's owner account. It now logs in as its own
+database user, `offserve_controlplane`, which can add and read audit entries but not change
+or delete them, and cannot change the shape of any table. The rollout controller's own
+decisions appear as user `system`. A forgotten-password reset with `./dev.sh reset-admin`
+appears as `local:<your login name on this machine>`.
+
+**Upgrading an existing install:** run `./dev.sh up` once (with internet, to rebuild the
+control plane image). It adds a random `CONTROLPLANE_DB_PASSWORD` to `.env` and prints `Added a
+random CONTROLPLANE_DB_PASSWORD to .env`. The migrate service, which runs as the database owner,
+then creates the new database user with that password, once, and the control plane connects
+as it. No SQL by hand. Existing logins, teams, keys and models stay as they were.
+
+Live check (as the temporary admin `claude-temp2`, disabled afterwards):
+- The database is at migration 0009, and the control plane connects as `offserve_controlplane`.
+- That user has only INSERT and SELECT on the audit log. Changing or deleting an entry was
+  refused (`permission denied`), and so was changing a table (`must be owner`).
+- A login, a wrong login, a team created and then created again, and a key created and revoked
+  gave 7 entries with the right results; the key's entry names its id.
+- `audit verify` said intact (exit 0).
+- `smoke.sh` and `monitoring.sh` passed.
+- No password, login token or API key appeared in the audit log or the control plane log.
+- No successful read was recorded.
+- Disabling `claude-temp2` was itself recorded (`users.disable`, ok 200), and it can no longer
+  log in.
+
+### Files changed
+- `controlplane/migrations/versions/0009_audit_log.py`: new. The audit table, and the `offserve_controlplane` database user with its limited rights (only add and read on the audit log).
+- `controlplane/src/controlplane/core/audit.py`: new. Writes chained entries (with a lock), drops secret fields, and checks the chain.
+- `controlplane/src/controlplane/core/db.py`: a request's entry is written just before the action is saved, in the same transaction.
+- `controlplane/src/controlplane/features/audit/`: new. The action names and targets, the middleware that records refusals and failures, and the read-only `/admin/audit` and `/admin/audit/verify` endpoints.
+- `controlplane/src/controlplane/core/security.py`, `core/permissions.py`, `main.py`: start each changing request's entry, record refused requests, and let only admins read the audit log.
+- `controlplane/src/controlplane/features/users/router.py`, `users/service.py`, `users/reset_admin.py`: record logins (naming only users who exist), `admin init` and `./dev.sh reset-admin`.
+- `controlplane/src/controlplane/features/keys/router.py`, `keys/service.py`: the key's id and display prefix are known before it is saved, so its entry names it.
+- `controlplane/src/controlplane/features/deployments/service.py`, `deployments/router.py`, `rollouts/service.py`, `rollouts/controller.py`: a rollout's deploy and undeploy steps are saved together with the rollout and its entry; the controller records its decisions as `system`.
+- `controlplane/src/controlplane/features/teams/service.py`: a duplicate team or an unknown team to update no longer saves an empty change (so no "ok" entry appears before the refusal).
+- `cli/src/platform_cli/features/audit/`, `cli/src/platform_cli/main.py`: new `platform audit list` and `platform audit verify`.
+- `deploy/compose/compose.yaml`: the control plane logs in as `offserve_controlplane`; the migrate service gets its password.
+- `dev.sh`: `init` and `up` add `CONTROLPLANE_DB_PASSWORD`; `reset-admin` passes who ran it.
+- `.env.example`: the new password line.
+- `controlplane/tests/features/audit/test_audit.py`, `cli/tests/features/audit/test_commands.py`, `tests/e2e/audit-config.sh`: new. Tests for rules 1 to 19 and question 1.
+- `controlplane/tests/conftest.py`, `controlplane/tests/features/users/test_users.py`: the tests' control plane now connects as the limited user, as in Compose, and the role grid includes the audit endpoints.
+- `tests/e2e/monitoring-config.sh`, `tests/e2e/rollouts-config.sh`, `tests/e2e/users-config.sh`, `.github/workflows/ci.yaml`: a dummy value for the new password when reading the Compose file; the reset-admin call may now carry an option; CI runs the new check.
+- `docs/known-limits.md`: new lines for unnoticed removal of the newest entries, the growing log, the database owner's power, what is and is not recorded, and changing `CONTROLPLANE_DB_PASSWORD`.
+
+---
+
 ## Smoke test uses a model that is already ready
 
 **Date and time:** 2026-12-23 11:33 IST
