@@ -55,7 +55,9 @@ def network(docker_client) -> Iterator[str]:
 def driver(network, docker_client):
     from controlplane.runtime.docker_driver import DockerDriver
 
-    return DockerDriver(network, client=docker_client)
+    # Its own install (Phase 6 step 4 rule 1), so a running stack's control plane leaves these
+    # containers alone.
+    return DockerDriver(network, install="offserve-pytest", client=docker_client)
 
 
 def _spec(tmp_path: Path, name: str) -> ContainerSpec:

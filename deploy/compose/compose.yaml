@@ -133,6 +133,9 @@ services:
     restart: unless-stopped
 
   migrate:
+    # Our own image: built by ./dev.sh up as :latest, or loaded from the offline bundle as
+    # :VERSION by an install (OFFSERVE_VERSION in its .env; Phase 6 step 4).
+    image: offserve-migrate:${OFFSERVE_VERSION:-latest}
     build:
       context: ../../controlplane
       # The commit it was built from (./dev.sh sets it; Phase 6 step 2): ./dev.sh bundle checks it.
@@ -163,6 +166,9 @@ services:
     restart: "no"
 
   controlplane:
+    # Our own image: built by ./dev.sh up as :latest, or loaded from the offline bundle as
+    # :VERSION by an install (OFFSERVE_VERSION in its .env; Phase 6 step 4).
+    image: offserve-controlplane:${OFFSERVE_VERSION:-latest}
     build:
       context: ../../controlplane
       # The commit it was built from (./dev.sh sets it; Phase 6 step 2): ./dev.sh bundle checks it.
@@ -196,7 +202,10 @@ services:
       # Model containers are started by the host's Docker, so their mounts need host paths.
       CONTROLPLANE_HOST_MODELS_DIR: ${MODELS_DIR:?set MODELS_DIR in .env}
       # Model containers join only this internal network (the `models` network below).
-      CONTROLPLANE_DOCKER_NETWORK: offserve_models
+      CONTROLPLANE_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME}_models
+      # Which install it is: it labels, names and manages only its own model containers, so two
+      # installs on one Docker keep apart (Phase 6 step 4).
+      CONTROLPLANE_INSTALL_ID: ${COMPOSE_PROJECT_NAME}
       # Rollouts read the gateway's canary numbers from its /metrics page (Phase 4 step 5),
       # over HTTPS, trusting only the local CA (Phase 5 step 6).
       CONTROLPLANE_GATEWAY_URL: https://gateway:8000
@@ -246,6 +255,9 @@ services:
     restart: unless-stopped
 
   gateway:
+    # Our own image: built by ./dev.sh up as :latest, or loaded from the offline bundle as
+    # :VERSION by an install (OFFSERVE_VERSION in its .env; Phase 6 step 4).
+    image: offserve-gateway:${OFFSERVE_VERSION:-latest}
     build:
       context: ../../gateway
       # The commit it was built from (./dev.sh sets it; Phase 6 step 2): ./dev.sh bundle checks it.
@@ -296,7 +308,9 @@ services:
       migrate:
         condition: service_completed_successfully
     ports:
-      - "8000:8000"
+      # GATEWAY_PORT and GATEWAY_LISTEN (optional, in .env; Phase 6 step 4): another host port,
+      # and one address to listen on instead of all of them.
+      - "${GATEWAY_LISTEN:+${GATEWAY_LISTEN}:}${GATEWAY_PORT:-8000}:8000"
     healthcheck:
       test:
         - CMD
@@ -344,7 +358,7 @@ services:
         condition: service_completed_successfully
     ports:
       # This machine only: Prometheus has no login.
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     # With this few numbers it needs about 50-100 MiB.
     mem_limit: 256m
     healthcheck:
@@ -413,7 +427,7 @@ services:
         condition: service_completed_successfully
     ports:
       # This machine only.
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     mem_limit: 384m
     healthcheck:
       # curl (in the image) over HTTPS, trusting only the local CA.
@@ -438,12 +452,14 @@ networks:
   # (docs/known-limits.md).
   default: {}
   # Postgres and migrate, with the gateway and the control plane.
+  # Named after the project (offserve_backend and offserve_models for your dev install), so
+  # another install gets networks of its own (Phase 6 step 4).
   backend:
-    name: offserve_backend
+    name: ${COMPOSE_PROJECT_NAME}_backend
     internal: true
   # Model containers, which the control plane starts on it, with the gateway and itself.
   models:
-    name: offserve_models
+    name: ${COMPOSE_PROJECT_NAME}_models
     internal: true
 
 volumes:

@@ -63,9 +63,10 @@ HARDENED = {
 }
 
 
-def container_name(model_name: str, version: str) -> str:
-    """Readable in `docker ps` (rule 62)."""
-    return f"offserve-model-{model_name}-{version}"
+def container_name(model_name: str, version: str, install: str = "offserve") -> str:
+    """Readable in `docker ps` (rule 62), and starting with the install's project name (Phase 6
+    step 4 rule 2), so two installs never ask for the same name."""
+    return f"{install}-model-{model_name}-{version}"
 
 
 def network_alias(deployment_id: str) -> str:
@@ -95,12 +96,13 @@ class VllmAdapter(_HttpServerAdapter):
     busy_metrics = ("vllm:num_requests_running", "vllm:num_requests_waiting")
     model_dir = "/model"
 
-    def __init__(self, image: str) -> None:
+    def __init__(self, image: str, install: str = "offserve") -> None:
         self.image = image
+        self.install = install
 
     def container_spec(self, plan: ServerPlan) -> ContainerSpec:
         return ContainerSpec(
-            name=container_name(plan.model_name, plan.version),
+            name=container_name(plan.model_name, plan.version, self.install),
             image=self.image,
             command=(
                 self.model_dir,
@@ -128,13 +130,14 @@ class LlamaCppAdapter(_HttpServerAdapter):
     busy_metrics = ("llamacpp:requests_processing", "llamacpp:requests_deferred")
     model_dir = "/model"
 
-    def __init__(self, image: str) -> None:
+    def __init__(self, image: str, install: str = "offserve") -> None:
         self.image = image
+        self.install = install
 
     def container_spec(self, plan: ServerPlan) -> ContainerSpec:
         model_file = f"{self.model_dir}/{PurePosixPath(plan.host_model_path).name}"
         return ContainerSpec(
-            name=container_name(plan.model_name, plan.version),
+            name=container_name(plan.model_name, plan.version, self.install),
             image=self.image,
             command=(
                 "--model",
@@ -171,13 +174,14 @@ class FakeAdapter(_HttpServerAdapter):
     # Passed with `python -c`, so the image needs nothing of ours.
     server_source = (Path(__file__).parent / "fake_engine_server.py").read_text()
 
-    def __init__(self, image: str) -> None:
+    def __init__(self, image: str, install: str = "offserve") -> None:
         self.image = image
+        self.install = install
 
     def container_spec(self, plan: ServerPlan) -> ContainerSpec:
         model_file = f"{self.model_dir}/{PurePosixPath(plan.host_model_path).name}"
         return ContainerSpec(
-            name=container_name(plan.model_name, plan.version),
+            name=container_name(plan.model_name, plan.version, self.install),
             image=self.image,
             command=("python", "-c", self.server_source, model_file, str(self.port)),
             environment=OFFLINE_ENVIRONMENT,
@@ -189,10 +193,13 @@ class FakeAdapter(_HttpServerAdapter):
 
 
 def build_adapters(
-    vllm_image: str, llamacpp_image: str, fake_image: str = "python:3.12.16-slim-bookworm"
+    vllm_image: str,
+    llamacpp_image: str,
+    fake_image: str = "python:3.12.16-slim-bookworm",
+    install: str = "offserve",
 ) -> dict[Engine, EngineAdapter]:
     return {
-        Engine.VLLM: VllmAdapter(vllm_image),
-        Engine.LLAMACPP: LlamaCppAdapter(llamacpp_image),
-        Engine.FAKE: FakeAdapter(fake_image),
+        Engine.VLLM: VllmAdapter(vllm_image, install),
+        Engine.LLAMACPP: LlamaCppAdapter(llamacpp_image, install),
+        Engine.FAKE: FakeAdapter(fake_image, install),
     }

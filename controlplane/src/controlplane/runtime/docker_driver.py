@@ -1,7 +1,10 @@
 """RuntimeDriver for Docker, using the Docker Engine API through the `docker` package.
 
-Every container gets labels naming its deployment. The control plane finds its containers by
-these labels, never by IDs kept in memory, so it can restart without losing track of them.
+Every container gets labels naming its deployment and its install. The control plane finds its
+containers by these labels, never by IDs kept in memory, so it can restart without losing track
+of them. It sees only its own install's containers (Phase 6 step 4 rule 1): another install on
+the same Docker has its own control plane, which must never be removed, restarted or moved by
+this one. Containers from before the install label count as install "offserve".
 The `docker` package is synchronous, so each call runs in a worker thread.
 """
 
@@ -16,6 +19,9 @@ from controlplane.runtime.driver import ContainerSpec, ContainerStatus, NetworkM
 
 MANAGED_LABEL = "offserve.managed"
 DEPLOYMENT_LABEL = "offserve.deployment-id"
+INSTALL_LABEL = "offserve.install"
+# The install that containers without INSTALL_LABEL belong to: the only one before the label.
+FIRST_INSTALL = "offserve"
 STOP_TIMEOUT_SECONDS = 10
 
 
@@ -23,8 +29,14 @@ class DockerDriver:
     """`network` is the internal model network (Phase 5 step 4): model containers are put on
     it, and only on it, so they cannot reach the internet, this machine or the database."""
 
-    def __init__(self, network: str, client: docker.DockerClient | None = None) -> None:
+    def __init__(
+        self,
+        network: str,
+        install: str = FIRST_INSTALL,
+        client: docker.DockerClient | None = None,
+    ) -> None:
         self._network = network
+        self._install = install
         self._client = client or docker.from_env()
 
     async def start(self, deployment_id: str, spec: ContainerSpec) -> None:
@@ -53,7 +65,11 @@ class DockerDriver:
                 spec.image,
                 list(spec.command),
                 name=spec.name,
-                labels={MANAGED_LABEL: "true", DEPLOYMENT_LABEL: deployment_id},
+                labels={
+                    MANAGED_LABEL: "true",
+                    DEPLOYMENT_LABEL: deployment_id,
+                    INSTALL_LABEL: self._install,
+                },
                 environment=spec.environment,
                 mounts=[
                     DockerMount(m.target, m.source, type="bind", read_only=m.read_only)
@@ -155,16 +171,24 @@ class DockerDriver:
             return None
         return output.decode("utf-8", errors="replace")
 
+    def _mine(self, container) -> bool:
+        return container.labels.get(INSTALL_LABEL, FIRST_INSTALL) == self._install
+
     def _managed_deployment_ids(self) -> set[str]:
         containers = self._client.containers.list(
             all=True, filters={"label": f"{MANAGED_LABEL}=true"}
         )
-        return {c.labels[DEPLOYMENT_LABEL] for c in containers if DEPLOYMENT_LABEL in c.labels}
+        return {
+            c.labels[DEPLOYMENT_LABEL]
+            for c in containers
+            if DEPLOYMENT_LABEL in c.labels and self._mine(c)
+        }
 
     def _containers(self, deployment_id: str) -> list:
-        return self._client.containers.list(
+        containers = self._client.containers.list(
             all=True, filters={"label": f"{DEPLOYMENT_LABEL}={deployment_id}"}
         )
+        return [c for c in containers if self._mine(c)]
 
 
 def _api_error_text(exc: APIError) -> str:

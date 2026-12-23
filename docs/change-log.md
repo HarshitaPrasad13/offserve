@@ -6,6 +6,123 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Installing, upgrading and removing offserve from a bundle (Phase 6, step 4)
+
+**Date and time:** 2026-12-23 22:22 IST
+
+### What the user wanted
+A site with no internet should be able to install offserve from the signed bundle with one
+command, upgrade it later to a newer bundle without losing users, keys, models or the audit
+trail (with a way back if the upgrade goes wrong), and remove it again. The user also wanted to
+test all of this on their own laptop in a second, separate install (`~/offserve-test-install`,
+project `offserve-t`, ports 18xxx) without any risk to the install they already use: its images,
+volumes, networks, secrets and certificates must stay untouched. And they wanted to know which
+parts they must run themselves with Wi-Fi off.
+
+### Agreed rules
+**A. Keeping installs apart.** Your install's names and behaviour stay exactly as now.
+1. Bug fix: a control plane lists, removes, restarts and re-networks only its own install's model containers. They get the label `offserve.install=<project>`, and unlabelled ones count as install `offserve` (your existing ones). The test fails before the fix. (you: never touch my install)
+2. Model container names start with the project: `offserve-model-…` stays as it is for you; the test install gets `offserve-t-model-…`. (suggestion: no name clash)
+3. Networks are named `<project>_backend` and `<project>_models`. For project offserve that's today's names, so your networks aren't recreated (tested with compose). (you)
+4. Our three images get `image: offserve-<service>:${OFFSERVE_VERSION:-latest}`. `./dev.sh up` keeps building and using `:latest`; an install uses only its bundle's version tags. (you)
+5. Ports come from `.env`: GATEWAY_PORT, CONTROLPLANE_PORT, PROMETHEUS_PORT, GRAFANA_PORT and GATEWAY_LISTEN. The defaults are today's values: 8000 on all interfaces, 8080, 9090, 3000. (you)
+6. dev.sh reads the project name, ports and version from `.env` and uses them in compose, URLs, health waits, setup lines and `scan` (which uses the `<project>_trivy-cache` volume). Your `.env` sets none of these, so every command behaves exactly as today. (you)
+
+**B. Install:** `bash offserve-X.verify.sh --install DIR [options] offserve-X.tar`
+
+7. The verifier runs every step 3 check. Only if all pass does it run the installer from the verified copy (`repo/deploy/install/install.sh`). (suggestion; amends step 3 rule 8; the user chose one command)
+8. Options: `--project` (default offserve), the four port options, `--listen IP`, `--python PATH` (a Python 3.12 for the CLI), `--admin NAME [--password-stdin]`, and `--deploy NAME:VERSION` / `--no-deploy`. (suggestion; `--deploy` and `--no-deploy`: you)
+9. Prechecks run before anything changes, and any failure exits 2: Docker and Compose v2 work; DIR is new or empty; the project name is unused by any container, volume or network; the ports are free; Python 3.12 is found; there is enough free disk space; no tag in the bundle points to a different image on this machine. (standard: no partial changes)
+10. Same-named images: a tag already on this machine with the same image ID is left as it is (on this machine every tag will match, because the bundles are built here); a tag that points to a different image stops the install before any image is loaded, and names the tag; `:latest` and all other tags are never moved, and nothing is pulled or deleted. (you)
+11. DIR gets: the repo files and `bin/platform`; `models/`, each file checked against its SHA-256; `.env` with the project, ports, version and models folder; its own `secrets/` (new random values, modes 700/600) and `certs/` with its own CA; `.offserve-install.json`, recording the version, project, ports and program file list. (standard: build-plan 7.4)
+12. Trivy's image is loaded and its database goes into `<project>_trivy-cache`. The installer prints `Trivy database: DATE`, or "not included". (you)
+13. It starts the stack with `./dev.sh up --no-build --pull never`: no build, no download. It waits until all four services are healthy. (standard)
+14. It creates the first admin, asking for the name and password (or `--password-stdin`); the password is kept in memory only. It logs in with a temporary CLI config, registers :1, :2 and :3, deploys qwen3-0.6b-gguf:1 by default (the eval baseline; `--deploy NAME:VERSION` chooses another, `--no-deploy` skips it) and waits until it's ready, then logs out and deletes the temporary config. (you)
+15. It ends with the setup lines: the URLs, the CA file to trust, how to run the CLI and log in, how to make a team and a key, and `Installed offserve X in DIR (project P)`. (you)
+16. If a step fails after changes began, it exits 1 naming the step and pointing to `uninstall --purge`. Nothing outside DIR, the project's containers, volumes and networks, and the image tags it loaded has been touched. (suggestion)
+
+**C. Upgrade:** the same command, with DIR already holding an install.
+
+17. It refuses (exit 2) a lower or equal version, a DIR with no `.offserve-install.json`, or a `--project` that differs from the recorded one. (standard: SemVer)
+18. Before changing anything, it checks that the stack is healthy, the admin can log in, and `audit verify` passes. It then records the counts of users, teams, keys, models, deployments and audit entries. (you)
+19. Backup: a `pg_dump` of the database plus a tar of the old program files go into `DIR/backups/<old version>-<time>/`, folder mode 700 and files 600, because they hold password and key hashes. (standard: back up before migrating)
+20. Then it loads the new images (with rule 10's check), adds the new model files, replaces the program files and changes only the version line in `.env`. It keeps `.env`, `secrets/`, `certs/` and the CA; `models/`, `backups/` and `reports/`; and every volume. (you)
+21. It runs `./dev.sh up --no-build`: `migrate` applies the new migrations, and deployed models start again by themselves. (standard)
+22. After the upgrade it checks: services are healthy; the admin can log in; `audit verify` passes over the whole chain, old entries plus the upgrade's; counts are the same or higher; every deployment that was running is running again. If any check fails, it exits 1 and prints the backup path and the rollback command. (you)
+23. `install.sh rollback DIR` restores the program files, the version and the database from the last backup. (suggestion: a failed upgrade needs a tested way back)
+
+**D. Uninstall:** `DIR/deploy/install/install.sh uninstall DIR`
+
+24. It removes the project's containers, networks and model containers, found by label. It keeps the volumes (your data), DIR and all images, and prints what remains. (you)
+25. `--purge` also deletes the project's volumes and DIR, including backups. It runs only after you type the project name. It never removes images; it prints the tags the install used and the command to remove them yourself. (you)
+26. It refuses (exit 2) a DIR without `.offserve-install.json`, so it can never be pointed at `~/offserve`. (you)
+
+**E. Test install and live check**
+
+27. The test install: DIR `~/offserve-test-install`, project offserve-t; ports 18000, 18080, 18090 and 18030, all on 127.0.0.1; its own secrets, CA and certs, and its own models copy; volumes, networks and model containers all named `offserve-t…`; images shared with your install, using the same image IDs; the CLI uses a temporary config, so your own `platform` login is untouched. (you)
+28. `tests/e2e/install-live.sh` first snapshots your install, then fails if anything differs at the end. The snapshot covers: container IDs and start times, and model containers; volumes, networks, and image tags with their IDs; the names and SHA-256 of the files in `~/offserve/secrets` and `certs`, compared in memory and never printed. (you)
+29. Live check steps: build and sign 1.0.0-rc.2 and rc.3 (both from the same commit); install rc.2 as offserve-t, with claude-temp8 as first admin, using `--password-stdin < ~/.offserve-test/claude-temp8.pw`; chat with the deployed model, and create a team and a key; upgrade to rc.3 and check that the data, the login, the key and the audit chain survived; roll back, then upgrade again; uninstall, then purge. (you)
+30. **Wi-Fi off** (the user runs it): the install, the upgrade and the rollback, to prove none of them needs the internet. **Wi-Fi on** (Claude runs it): `zero-outbound.sh --dir ~/offserve-test-install` against offserve-t, which needs Wi-Fi on so an attempt could be seen; then uninstall and purge. (you)
+31. Tests: `tests/e2e/install-config.sh`, offline and in CI, with a stand-in docker: refusals, tag conflicts, separation, and nothing changed before the checks; control plane pytest for rule 1, on os-test-pg. (standard: build-plan 7.8)
+32. In known-limits, "a rebuild needs internet" and "datasets read from the repo folder" are marked fixed: installs need no build, and datasets arrive in the signed bundle. Known-limits also says that rc.2 to rc.3 from the same commit tests the upgrade path but not a real schema migration, and that a test bundle must never be built from an older commit. (you)
+
+### What changed
+**Installing at a site** is now one command. The verifier checks the bundle first and starts the
+installer only if every check passes:
+
+```
+bash offserve-1.0.0.verify.sh --install ~/offserve offserve-1.0.0.tar
+```
+
+The installer checks Docker, the ports, the disk space, Python and the images before it changes
+anything. Then it copies the program files and models into the folder, makes the install's own
+passwords and certificates, loads the images and the scanner's database (printing its date),
+starts the stack without building or downloading anything, creates the first admin, registers
+the bundle's three models and deploys `qwen3-0.6b-gguf:1`. It ends by printing the addresses and
+how to log in. `docs/install.md` explains every step and option for the site's admin.
+
+**Upgrading** is the same command with the folder of an existing install. It first checks that
+everything works and counts users, teams, keys, models, deployments and audit entries; then it
+backs up the database (a *dump*: a file holding the whole database) and the old program files;
+then it swaps in the new version, keeping settings, passwords, certificates, models and data.
+Afterwards it checks that nothing was lost, the audit chain is still intact and the same models
+are running. If something is wrong, `install.sh rollback DIR` brings back the old version and
+its database. **Uninstalling** (`install.sh uninstall DIR`) removes the containers but keeps the
+data; `--purge` deletes the data and the folder too, after you type the install's name. Images
+are never removed by the installer.
+
+**Two installs on one machine now stay apart.** Before, any control plane removed every model
+container it did not know about, so a second install would have deleted the first one's models
+within seconds; the two installs would also have shared networks. Now each install's model
+containers carry its name (`offserve.install=offserve-t`) and start with it
+(`offserve-t-model-…`), its networks are `offserve-t_backend` and `offserve-t_models`, and a
+control plane touches only its own model containers. Existing model containers with no such label
+count as the first install, `offserve`. Ports, the project name and the image version can be set
+in `.env`; with none of them set, `./dev.sh` behaves exactly as before.
+
+### Files changed
+- `controlplane/src/controlplane/runtime/docker_driver.py`: labels each model container with its install and acts only on its own install's containers (the rule 1 bug fix).
+- `controlplane/src/controlplane/runtime/engines.py`: model container names now start with the install's name.
+- `controlplane/src/controlplane/core/config.py`: the new `CONTROLPLANE_INSTALL_ID` setting (default `offserve`).
+- `controlplane/src/controlplane/main.py`: passes the install's name to the engines and the Docker driver.
+- `controlplane/tests/integration/test_two_installs.py`: new; proves with real Docker that one install never sees, removes or moves another's model containers.
+- `controlplane/tests/runtime/test_install_names.py`: new; checks the container names and the new setting.
+- `controlplane/tests/integration/test_docker_driver.py`: its test containers now belong to a test install of their own, so they can never touch a real one.
+- `deploy/compose/compose.yaml`: image names with a version tag, network names from the project name, ports and the gateway's address from `.env`, and the install's name for the control plane.
+- `dev.sh`: reads the project name, ports and version from `.env`; `down` removes only its own install's model containers; never builds when a bundle version is set.
+- `deploy/install/install.sh`, `deploy/install/install.py`: new; the installer (install, upgrade, rollback, uninstall).
+- `bundle/verify-template.sh`: the new `--install DIR` option, which runs the installer only after every check passed.
+- `tests/e2e/install-config.sh`: new offline test (also in CI) for keeping installs apart, every refusal, and nothing changed before the checks.
+- `tests/e2e/install-live.sh`: new live check: a test install from rc.2, upgrade to rc.3, rollback, upgrade again, then uninstall and purge, comparing the user's own install before and after.
+- `tests/e2e/zero-outbound.sh`: the new `--dir` option runs the zero-outbound check against another install.
+- `tests/e2e/monitoring-config.sh`: expects our image names with their `:latest` tag now.
+- `.github/workflows/ci.yaml`: runs the new installer test.
+- `.env.example`: explains the new optional settings.
+- `docs/install.md`: new; how a site installs, upgrades, rolls back and uninstalls.
+- `docs/known-limits.md`: two limits marked fixed; new limits on the same-commit upgrade test and on images never being removed.
+
+---
+
 ## Signing the offline bundle (Phase 6, step 3)
 
 **Date and time:** 2026-12-23 21:28 IST

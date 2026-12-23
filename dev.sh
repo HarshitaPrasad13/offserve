@@ -4,10 +4,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# HTTPS only (Phase 5 step 6), with certificates from the local CA in certs/.
+# HTTPS only (Phase 5 step 6), with certificates from the local CA in certs/. The ports and the
+# Compose project come from .env (load_settings; Phase 6 step 4): an install made from the
+# offline bundle sets them, and your dev install keeps these defaults.
+PROJECT=offserve
 GATEWAY_URL="https://localhost:8000"
 PROMETHEUS_URL="https://127.0.0.1:9090"
 GRAFANA_URL="https://127.0.0.1:3000"
+OFFSERVE_VERSION=latest
 WAIT_SECONDS=180
 # Every model container the control plane starts carries this label.
 MODEL_LABEL="offserve.managed=true"
@@ -39,13 +43,13 @@ declare -A RENEW_REASON=()
 EXTRA_NAMES=()
 
 # The image and secret scan (Phase 5 step 6). Trivy, pinned by its digest; its vulnerability
-# database lives in the volume offserve_trivy-cache (or the folder TRIVY_CACHE_DIR, for CI).
+# database lives in the volume PROJECT_trivy-cache (or the folder TRIVY_CACHE_DIR, for CI).
 TRIVY_IMAGE="aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
 TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db:2"
 DB_WARN_DAYS=7
 # Ours (a fixable CRITICAL or HIGH blocks), then the others we run (only reported), when
 # they are on this machine.
-SCAN_OURS=(offserve-gateway:latest offserve-controlplane:latest offserve-migrate:latest)
+SCAN_OURS=(offserve-gateway offserve-controlplane offserve-migrate) # :OFFSERVE_VERSION
 SCAN_THIRD_PARTY=(postgres:17.11-bookworm prom/prometheus:v3.17.0 grafana/grafana:13.4.0
   ghcr.io/ggml-org/llama.cpp:server-b11977 python:3.12.16-slim-bookworm vllm/vllm-openai:v0.33.0)
 
@@ -92,7 +96,35 @@ EOF
 
 compose() {
   DOCKER_GID="${DOCKER_GID:-$(docker_socket_group)}" OFFSERVE_GIT_COMMIT="$(git_commit_stamp)" \
-    docker compose -p offserve -f deploy/compose/compose.yaml --env-file .env "$@"
+    docker compose -p "$PROJECT" -f deploy/compose/compose.yaml --env-file .env "$@"
+}
+
+# load_settings: the project, ports and image version from .env, when there is one. Unset,
+# they are your dev install's: project offserve, ports 8000, 9090 and 3000, images :latest.
+load_settings() {
+  local value
+  if [[ ! -f .env ]]; then
+    SCAN_OURS=("${SCAN_OURS[@]/%/:$OFFSERVE_VERSION}")
+    return 0
+  fi
+  value="$(env_value COMPOSE_PROJECT_NAME)"
+  PROJECT="${value:-offserve}"
+  value="$(env_value GATEWAY_PORT)"
+  GATEWAY_URL="https://localhost:${value:-8000}"
+  value="$(env_value PROMETHEUS_PORT)"
+  PROMETHEUS_URL="https://127.0.0.1:${value:-9090}"
+  value="$(env_value GRAFANA_PORT)"
+  GRAFANA_URL="https://127.0.0.1:${value:-3000}"
+  value="$(env_value OFFSERVE_VERSION)"
+  OFFSERVE_VERSION="${value:-latest}"
+  SCAN_OURS=("${SCAN_OURS[@]/%/:$OFFSERVE_VERSION}")
+}
+
+# project_models: this install's model containers (Phase 6 step 4 rule 1): labelled with its
+# project, or, for project offserve, from before that label.
+project_models() {
+  docker ps -a --filter "label=$MODEL_LABEL" --format '{{.ID}} {{.Label "offserve.install"}}' |
+    awk -v project="$PROJECT" '$2 == project || ($2 == "" && project == "offserve") { print $1 }'
 }
 
 # The commit our images are built from (Phase 6 step 2), stamped on them as the label
@@ -171,7 +203,7 @@ EOF
 # env_value NAME: NAME's value in .env (its first line), without surrounding quotes.
 env_value() {
   local value
-  value="$(grep -m1 "^$1=" .env | cut -d= -f2-)"
+  value="$(grep -m1 "^$1=" .env | cut -d= -f2- || true)"
   if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
     value="${BASH_REMATCH[1]}"
   fi
@@ -661,6 +693,11 @@ cmd_up() {
     shift
   done
   require_env
+  # An install made from the offline bundle (OFFSERVE_VERSION in .env; Phase 6 step 4) runs
+  # the images it loaded and never builds: building needs the internet.
+  if [[ "$OFFSERVE_VERSION" != latest ]]; then
+    NO_BUILD=1
+  fi
   move_env_secrets
   check_permissions
   ensure_secret_files
@@ -685,7 +722,7 @@ cmd_up() {
     compose up -d --build --remove-orphans
   fi
   # Its volume, which held a copy of the metrics token, is not used any more.
-  docker volume rm offserve_promsecrets >/dev/null 2>&1 || true
+  docker volume rm "${PROJECT}_promsecrets" >/dev/null 2>&1 || true
   for name in "${RENEWED[@]}"; do
     if [[ -n "${running[$name]}" && "${running[$name]}" == "$(DOCKER_GID=0 compose ps -q "$name" 2>/dev/null || true)" ]]; then
       compose restart "$name" >/dev/null 2>&1 || true
@@ -694,7 +731,10 @@ cmd_up() {
     echo "Renewed the TLS certificate of $name (${RENEW_REASON[$name]}); restarted $name"
   done
 
-  local port controlplane_url cacert="$PWD/certs/ca.crt"
+  local port controlplane_url cacert="$PWD/certs/ca.crt" cli
+  # OFFSERVE_CLI (in .env, set by the installer): the CLI from the bundle, run by its Python.
+  cli="$(env_value OFFSERVE_CLI)"
+  cli="${cli:-uv run --project cli platform}"
   port="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
   controlplane_url="https://127.0.0.1:${port:-8080}"
 
@@ -739,7 +779,7 @@ offserve is up.
                         password: cat secrets/grafana_admin_password)
 
 Use the CLI (HTTPS, trusting the local CA in certs/):
-  export PLATFORM_URL="$controlplane_url" PLATFORM_CA_FILE="$cacert"; alias platform='uv run --project cli platform'
+  export PLATFORM_URL="$controlplane_url" PLATFORM_CA_FILE="$cacert"; alias platform='$cli'
 
 The first time only, create the first admin (asks for a username and a password):
   platform admin init --admin-token-file secrets/admin_token
@@ -768,7 +808,7 @@ cmd_down() {
   # Stop the control plane first, or it would start the model containers again at once.
   compose stop controlplane
   local models
-  models="$(docker ps -aq --filter "label=$MODEL_LABEL")"
+  models="$(project_models)"
   if [[ -n "$models" ]]; then
     echo "Removing model containers..."
     # shellcheck disable=SC2086  # one container ID per word
@@ -908,7 +948,7 @@ cmd_scan() {
   # Rule 32: every exception needs a reason and an end date at most 90 days ahead.
   python3 deploy/scan/evaluate.py check-ignore .trivyignore.yaml || exit 1
 
-  local cache=offserve_trivy-cache
+  local cache="${PROJECT}_trivy-cache"
   if [[ -n "${TRIVY_CACHE_DIR:-}" ]]; then
     mkdir -p "$TRIVY_CACHE_DIR"
     cache="$(cd "$TRIVY_CACHE_DIR" && pwd)"
@@ -1000,6 +1040,8 @@ cmd_scan() {
   python3 deploy/scan/evaluate.py report --out "reports/scan-$(date +%Y%m%d-%H%M).json" \
     --database-date "$updated" "${targets[@]}" "${skipped[@]}"
 }
+
+load_settings
 
 case "${1:-}" in
   init) cmd_init ;;

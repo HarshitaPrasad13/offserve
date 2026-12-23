@@ -83,7 +83,10 @@ def create_app(
         sessionmaker=sessionmaker,
         driver=driver,
         adapters=build_adapters(
-            settings.vllm_image, settings.llamacpp_image, settings.fake_engine_image
+            settings.vllm_image,
+            settings.llamacpp_image,
+            settings.fake_engine_image,
+            settings.install_id,
         ),
         probe=probe or http_health_probe(probe_client),
         host_models_dir=settings.host_models_dir,
@@ -184,4 +187,4 @@ def _docker_driver(settings: Settings) -> RuntimeDriver:
     # Imported here so tests that pass their own driver do not need Docker at all.
     from controlplane.runtime.docker_driver import DockerDriver
 
-    return DockerDriver(settings.docker_network)
+    return DockerDriver(settings.docker_network, install=settings.install_id)

@@ -293,9 +293,10 @@ check "step 6 rule 10: Prometheus scrapes the gateway and the control plane" \
 check "step 6 rule 10: every job uses the 15 s interval" "0" \
   "$(grep -c 'scrape_interval' deploy/compose/prometheus/prometheus.yml | awk '{print $1 - 1}')"
 # Rule 12: still the same six images; the new package goes into the existing control plane image.
+# (Phase 6 step 4 rule 4: our images now name their version tag, :latest by default.)
 # (Two services may use one image: Phase 5 step 3's prometheus-token uses Prometheus's.)
 check "step 6 rule 12: no new images" \
-  "grafana/grafana:13.4.0 offserve-controlplane offserve-gateway offserve-migrate postgres:17.11-bookworm prom/prometheus:v3.17.0" \
+  "grafana/grafana:13.4.0 offserve-controlplane:latest offserve-gateway:latest offserve-migrate:latest postgres:17.11-bookworm prom/prometheus:v3.17.0" \
   "$(POSTGRES_PASSWORD=x GATEWAY_DB_PASSWORD=x CONTROLPLANE_DB_PASSWORD=x ADMIN_TOKEN=x ROUTES_TOKEN=x METRICS_TOKEN=x MODELS_DIR=/tmp DOCKER_GID=0 \
     GRAFANA_ADMIN_PASSWORD=x docker compose -p offserve -f deploy/compose/compose.yaml \
     --env-file /dev/null config --images | sort -u | paste -sd' ')"

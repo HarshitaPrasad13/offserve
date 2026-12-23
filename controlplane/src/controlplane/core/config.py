@@ -62,6 +62,11 @@ class Settings(DatabaseSettings):
     host_models_dir: str = ""
     # The internal network model containers run on: no internet (Phase 5 step 4).
     docker_network: str = "offserve_models"
+    # Which install this control plane belongs to: its Compose project name (Phase 6 step 4).
+    # Its model containers are labelled with it and named after it, and it lists, removes and
+    # moves only containers with its own label, so two installs on one Docker never touch each
+    # other's models. Containers from before the label count as install "offserve".
+    install_id: str = Field(default="offserve", pattern=r"^[a-z0-9][a-z0-9_-]*$")
     vllm_image: str = "vllm/vllm-openai:v0.33.0"
     llamacpp_image: str = "ghcr.io/ggml-org/llama.cpp:server-b11977"
     # The fake engine (Phase 4 step 5): a tiny test server for rollouts, never a real model.

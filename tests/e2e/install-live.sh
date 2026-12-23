@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# The installer's live check (Phase 6 step 4, rules 27 to 30), on this machine's real Docker, in
+# a test install that is kept apart from your dev install: folder ~/offserve-test-install, project
+# offserve-t, ports 18000/18080/18090/18030 on 127.0.0.1, its own secrets, CA, models, volumes and
+# networks. Two parts:
+#
+#   tests/e2e/install-live.sh offline   with Wi-Fi OFF (proves none of it needs the internet):
+#       snapshot of your install; install 1.0.0-rc.2 (claude-temp8 as first admin); chat with the
+#       deployed model with a new team's key; upgrade to 1.0.0-rc.3 and check that users, teams,
+#       the key, models and the audit chain were kept; roll back to rc.2 and check again; upgrade
+#       to rc.3 again; revoke the key; compare your install with the snapshot.
+#   tests/e2e/install-live.sh finish    with Wi-Fi ON: the zero-outbound test against offserve-t
+#       (it needs Wi-Fi on, so an attempt to go out could be seen), then uninstall (data kept),
+#       then uninstall --purge; compare your install with the snapshot again.
+#
+# Needs: the signed bundles and verifiers ~/offserve-bundles/offserve-1.0.0-rc.{2,3}.{tar,verify.sh};
+# ~/.offserve-test/claude-temp8.pw (never printed); a Python 3.12 (uv's is found offline); your
+# stack running with a control plane from the current commit (./dev.sh up), so that it already
+# keeps to its own model containers (rule 1).
+#
+# The snapshot of your install (rule 28) is kept between the two parts in
+# ~/.offserve-test/install-live-snapshot.json (mode 600). For secrets/ it holds only each file's
+# name, size, change time and inode, never anything derived from the contents; certs/ (nothing
+# secret) are compared by SHA-256. It is deleted when `finish` passes.
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+SRC="$PWD"
+PART="${1:-}"
+[[ "$PART" == offline || "$PART" == finish ]] || {
+  echo "usage: tests/e2e/install-live.sh offline|finish" >&2
+  exit 2
+}
+D="$HOME/offserve-test-install"
+P=offserve-t
+BUNDLES="$HOME/offserve-bundles"
+OLD=1.0.0-rc.2
+NEW=1.0.0-rc.3
+ADMIN=claude-temp8
+PW="$HOME/.offserve-test/$ADMIN.pw"
+SNAP="$HOME/.offserve-test/install-live-snapshot.json"
+PORTS=(--project "$P" --gateway-port 18000 --controlplane-port 18080 --prometheus-port 18090
+  --grafana-port 18030 --listen 127.0.0.1)
+FAILED=0
+TMP="$(mktemp -d)"
+chmod 700 "$TMP"
+KEY_ID=""
+LOGGED_IN=0
+REPORT="$SRC/reports/install-live-$PART-$(date +%Y%m%d-%H%M%S).txt"
+mkdir -p "$SRC/reports"
+exec > >(tee "$REPORT") 2>&1
+
+die() {
+  echo "error: $1" >&2
+  exit 2
+}
+pass() { echo "PASS  $1"; }
+fail() {
+  echo "FAIL  $1"
+  FAILED=1
+}
+check() {
+  if [[ "$3" == "$2" ]]; then pass "$1"; else fail "$1 (expected $2, got $3)"; fi
+}
+has() {
+  if grep -qE -- "$3" <<<"$2"; then pass "$1"; else fail "$1 (no line matches: $3)"; fi
+}
+export PLATFORM_URL=https://127.0.0.1:18080 PLATFORM_CA_FILE="$D/certs/ca.crt" XDG_CONFIG_HOME="$TMP/config"
+platform() {
+  local cli
+  read -ra cli <<<"$(sed -n 's/^OFFSERVE_CLI="\(.*\)"$/\1/p' "$D/.env" 2>/dev/null)"
+  "${cli[@]}" "$@"
+}
+cleanup() {
+  if [[ -n "$KEY_ID" ]]; then platform keys revoke "$KEY_ID" >/dev/null 2>&1 || true; fi
+  if ((LOGGED_IN)); then platform logout >/dev/null 2>&1 || true; fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# ---- rule 28: your install, as it is ----
+snapshot() {
+  python3 - "$SRC" <<'EOF'
+import json, os, subprocess, sys
+from pathlib import Path
+import hashlib
+
+def out(*args):
+    return subprocess.run(args, capture_output=True, text=True).stdout.split()
+
+def inspect(ids, fmt):
+    if not ids:
+        return []
+    return subprocess.run(["docker", "inspect", "--format", fmt, *ids], capture_output=True, text=True).stdout.splitlines()
+
+repo = Path(sys.argv[1])
+fmt = '{{.Name}} {{.Id}} {{.State.StartedAt}} {{.State.Status}} {{index .Config.Labels "offserve.install"}}'
+stack = inspect(out("docker", "ps", "-aq", "--filter", "label=com.docker.compose.project=offserve"), fmt)
+models = [line for line in inspect(out("docker", "ps", "-aq", "--filter", "label=offserve.managed=true"), fmt)
+          if len(line.split()) == 4 or line.split()[4] == "offserve"]
+volumes = sorted(v for v in out("docker", "volume", "ls", "--format", "{{.Name}}") if v.startswith("offserve_"))
+networks = inspect([n for n in out("docker", "network", "ls", "--format", "{{.Name}}") if n.startswith("offserve_")],
+                   "{{.Name}} {{.Id}}")
+images = {}
+for line in subprocess.run(["docker", "image", "ls", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"],
+                           capture_output=True, text=True).stdout.splitlines():
+    ref, image_id = line.split()
+    if not ref.endswith(":<none>"):
+        images[ref] = image_id
+files = {}
+for name in ("secrets", "certs", ".env"):
+    base = repo / name
+    for path in ([base] if base.is_file() else sorted(base.rglob("*")) if base.is_dir() else []):
+        if path.is_file():
+            st = path.stat()
+            files[str(path.relative_to(repo))] = (
+                hashlib.sha256(path.read_bytes()).hexdigest() if name == "certs"
+                else [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+            )
+print(json.dumps({"stack": sorted(stack), "models": sorted(models), "volumes": volumes,
+                  "networks": sorted(networks), "images": images, "files": files}))
+EOF
+}
+compare_snapshot() {
+  local now
+  now="$(snapshot)"
+  python3 - "$SNAP" "$now" <<'EOF'
+import json, sys
+before, after = json.load(open(sys.argv[1])), json.loads(sys.argv[2])
+bad = []
+for key in ("stack", "models", "volumes", "networks", "files"):
+    if before[key] != after[key]:
+        bad.append(key)
+moved = [ref for ref, image_id in before["images"].items() if after["images"].get(ref) != image_id]
+if moved:
+    bad.append("image tags " + ", ".join(moved))
+print("unchanged" if not bad else "changed: " + "; ".join(bad))
+EOF
+}
+user_check() { # NAME
+  check "rule 28: $1: your install is unchanged (containers, models, volumes, networks, image tags, secrets/, certs/)" \
+    unchanged "$(compare_snapshot)"
+}
+
+# ---- the test install's own state ----
+chat() { # prints the HTTP status of one short chat with the test team's key
+  command curl -s -o "$TMP/chat.json" -w '%{http_code}' --max-time 300 --cacert "$D/certs/ca.crt" \
+    -H @"$TMP/key-header" -H 'Content-Type: application/json' \
+    -d '{"model": "qwen3-0.6b-gguf", "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8}' \
+    https://localhost:18000/v1/chat/completions || echo 000
+}
+login() {
+  platform login "$ADMIN" --password-stdin <"$PW" >/dev/null && LOGGED_IN=1
+}
+data_checks() { # LABEL
+  if login; then pass "$1: $ADMIN can log in"; else fail "$1: $ADMIN can log in"; fi
+  has "$1: the audit chain is intact" "$(platform audit verify 2>&1)" '^ok: [0-9]+ entries, chain intact'
+  has "$1: the test team is still there" "$(platform teams list 2>&1)" '^live-team '
+  check "$1: all three models are registered" 3 "$(platform model list 2>/dev/null | tail -n +2 | grep -c . || true)"
+  has "$1: qwen3-0.6b-gguf:1 is ready" "$(platform status 2>&1)" '^qwen3-0\.6b-gguf +1 +[^ ]+ +ready'
+  check "$1: the team's API key still works (chat answers 200)" 200 "$(chat)"
+}
+installed_version() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$D/.offserve-install.json" 2>/dev/null || echo none; }
+secrets_sum() { (cd "$D" && find secrets certs -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-64); }
+
+if [[ "$PART" == offline ]]; then
+  # ---- prerequisites ----
+  if timeout 10 getent hosts example.com >/dev/null 2>&1; then
+    die "the internet is reachable (example.com resolves); turn Wi-Fi OFF for this part"
+  fi
+  for v in "$OLD" "$NEW"; do
+    [[ -f "$BUNDLES/offserve-$v.tar" && -f "$BUNDLES/offserve-$v.verify.sh" ]] ||
+      die "missing $BUNDLES/offserve-$v.tar or its verifier; build and sign it first"
+  done
+  [[ -r "$PW" ]] || die "no password file $PW"
+  [[ ! -e "$D" ]] || die "$D already exists; remove it first (it is the test install's folder)"
+  head="$(git -C "$SRC" rev-parse HEAD)"
+  running="$(docker inspect --format '{{index .Config.Labels "offserve.git-commit"}}' offserve-controlplane-1 2>/dev/null || echo none)"
+  [[ "$running" == "$head" ]] ||
+    die "your control plane runs commit $running, not $head; run ./dev.sh up first (it must have rule 1's fix)"
+  PY="$(UV_OFFLINE=1 uv python find 3.12 2>/dev/null)" || die "no Python 3.12 found (uv python find 3.12)"
+  snapshot >"$SNAP"
+  chmod 600 "$SNAP"
+  echo "Snapshot of your install taken ($SNAP)."
+
+  # ---- rules 7 to 16: install rc.2 ----
+  echo "== install $OLD (this takes a few minutes) =="
+  code=0
+  bash "$BUNDLES/offserve-$OLD.verify.sh" --install "$D" "${PORTS[@]}" --python "$PY" --admin "$ADMIN" \
+    --password-stdin "$BUNDLES/offserve-$OLD.tar" <"$PW" >"$TMP/install.out" 2>&1 || code=$?
+  sed 's/^/  | /' "$TMP/install.out"
+  check "rule 7: the install verified and ran (exit 0)" 0 "$code"
+  has "rule 15: it ends with the setup lines" "$(cat "$TMP/install.out")" "^Installed offserve $OLD in $D \\(project $P\\)"
+  has "rule 12: it printed the Trivy database's date" "$(cat "$TMP/install.out")" '^Trivy database: [0-9]{4}-[0-9]{2}-[0-9]{2}'
+  check "rule 11: the install's version is $OLD" "$OLD" "$(installed_version)"
+  check "rule 11: secrets/ is 700 and its files 600" "700 600" \
+    "$(stat -c %a "$D/secrets") $(find "$D/secrets" -type f -printf '%m\n' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  check "rule 27: the test install has its own CA, not yours" yes \
+    "$([[ "$(sha256sum <"$D/certs/ca.crt")" != "$(sha256sum <"$SRC/certs/ca.crt")" ]] && echo yes || echo no)"
+  check "rule 27: its five services run as project offserve-t" 5 \
+    "$(docker ps -q --filter label=com.docker.compose.project=$P | wc -l)"
+  model="$(docker ps -q --filter label=offserve.install=$P --filter label=offserve.managed=true)"
+  check "rule 2: its model container is offserve-t-model-qwen3-0.6b-gguf-1" "/offserve-t-model-qwen3-0.6b-gguf-1" \
+    "$(docker inspect --format '{{.Name}}' $model 2>/dev/null || echo none)"
+  check "rule 27: ... on offserve-t_models only" "offserve-t_models" \
+    "$(docker inspect --format '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}' $model 2>/dev/null | xargs)"
+  check "rule 27: its gateway listens on 127.0.0.1:18000 only" "127.0.0.1:18000->8000/tcp" \
+    "$(docker ps --filter label=com.docker.compose.project=$P --filter label=com.docker.compose.service=gateway --format '{{.Ports}}')"
+  user_check "after the install"
+
+  # ---- rule 29: a team, a key, a chat ----
+  if login; then pass "rule 14: $ADMIN (the first admin) can log in"; else fail "rule 14: $ADMIN can log in"; fi
+  platform teams create live-team >/dev/null 2>&1 || true
+  # The key goes straight into a header file (mode 600, deleted at the end); never printed.
+  KEY="$(platform keys create --team live-team 2>"$TMP/key.err" || true)"
+  KEY_ID="$(sed -n 's/^id: *//p' "$TMP/key.err")"
+  printf 'Authorization: Bearer %s\n' "$KEY" >"$TMP/key-header"
+  unset KEY
+  data_checks "after the install"
+  BEFORE_SECRETS="$(secrets_sum)"
+
+  # ---- rules 17 to 22: upgrade to rc.3 ----
+  echo "== upgrade to $NEW =="
+  code=0
+  bash "$BUNDLES/offserve-$NEW.verify.sh" --install "$D" --admin "$ADMIN" --password-stdin \
+    "$BUNDLES/offserve-$NEW.tar" <"$PW" >"$TMP/upgrade.out" 2>&1 || code=$?
+  sed 's/^/  | /' "$TMP/upgrade.out"
+  check "rule 20: the upgrade ran (exit 0)" 0 "$code"
+  has "rule 22: it says what was kept" "$(cat "$TMP/upgrade.out")" "^Upgraded offserve $OLD -> $NEW"
+  check "rule 20: the install's version is $NEW" "$NEW" "$(installed_version)"
+  check "rule 20: .env names the new images" "OFFSERVE_VERSION=$NEW" "$(grep '^OFFSERVE_VERSION=' "$D/.env")"
+  check "rule 20: secrets/ and certs/ (the CA too) are unchanged" "$BEFORE_SECRETS" "$(secrets_sum)"
+  backup="$(ls -d "$D"/backups/"$OLD"-* 2>/dev/null | head -n 1)"
+  check "rule 19: a backup folder (700) with the database dump (600)" "700 600" \
+    "$(stat -c %a "$backup" 2>/dev/null) $(stat -c %a "$backup/db.dump" 2>/dev/null)"
+  check "rule 20: the containers run the $NEW images" "offserve-gateway:$NEW" \
+    "$(docker inspect --format '{{.Config.Image}}' "$(docker ps -q --filter label=com.docker.compose.project=$P --filter label=com.docker.compose.service=gateway)" 2>/dev/null)"
+  data_checks "after the upgrade"
+  user_check "after the upgrade"
+
+  # ---- rule 23: roll back, then upgrade again ----
+  echo "== rollback to $OLD =="
+  code=0
+  "$D/deploy/install/install.sh" rollback "$D" --admin "$ADMIN" --password-stdin <"$PW" >"$TMP/rollback.out" 2>&1 || code=$?
+  sed 's/^/  | /' "$TMP/rollback.out"
+  check "rule 23: the rollback ran (exit 0)" 0 "$code"
+  check "rule 23: the install's version is $OLD again" "$OLD" "$(installed_version)"
+  check "rule 23: the containers run the $OLD images" "offserve-gateway:$OLD" \
+    "$(docker inspect --format '{{.Config.Image}}' "$(docker ps -q --filter label=com.docker.compose.project=$P --filter label=com.docker.compose.service=gateway)" 2>/dev/null)"
+  LOGGED_IN=0
+  data_checks "after the rollback"
+  echo "== upgrade to $NEW again =="
+  code=0
+  bash "$BUNDLES/offserve-$NEW.verify.sh" --install "$D" --admin "$ADMIN" --password-stdin \
+    "$BUNDLES/offserve-$NEW.tar" <"$PW" >"$TMP/upgrade2.out" 2>&1 || code=$?
+  sed 's/^/  | /' "$TMP/upgrade2.out"
+  check "rule 20: the second upgrade ran (exit 0)" 0 "$code"
+  LOGGED_IN=0
+  data_checks "after the second upgrade"
+
+  # ---- the end of the offline part ----
+  if [[ -n "$KEY_ID" ]] && platform keys revoke "$KEY_ID" >/dev/null 2>&1; then
+    pass "the test team's key is revoked"
+    KEY_ID=""
+  else
+    fail "the test team's key is revoked"
+  fi
+  user_check "at the end of the offline part"
+else
+  [[ -f "$SNAP" ]] || die "no snapshot ($SNAP); run the offline part first"
+  [[ -d "$D" ]] || die "no test install in $D"
+  echo "== zero-outbound test against $P (10 minutes) =="
+  code=0
+  tests/e2e/zero-outbound.sh --dir "$D" --user "$ADMIN" >"$TMP/zero.out" 2>&1 || code=$?
+  sed 's/^/  | /' "$TMP/zero.out"
+  check "rule 30: the zero-outbound test passes against the test install (exit 0)" 0 "$code"
+
+  echo "== uninstall (data kept) =="
+  code=0
+  "$D/deploy/install/install.sh" uninstall "$D" >"$TMP/uninstall.out" 2>&1 || code=$?
+  sed 's/^/  | /' "$TMP/uninstall.out"
+  check "rule 24: uninstall ran (exit 0)" 0 "$code"
+  check "rule 24: no container of offserve-t is left (models included)" 0 \
+    "$(docker ps -aq --filter label=com.docker.compose.project=$P | wc -l) $(docker ps -aq --filter label=offserve.install=$P | wc -l)"
+  check "rule 24: its volumes and folder are kept" "yes yes" \
+    "$(docker volume ls -q | grep -q "^${P}_pgdata$" && echo yes || echo no) $([[ -d "$D" ]] && echo yes || echo no)"
+  echo "== uninstall --purge =="
+  code=0
+  "$D/deploy/install/install.sh" uninstall "$D" --purge --yes "$P" >"$TMP/purge.out" 2>&1 || code=$?
+  sed 's/^/  | /' "$TMP/purge.out"
+  check "rule 25: purge ran (exit 0)" 0 "$code"
+  check "rule 25: no volume, network or folder of offserve-t is left" "0 0 no" \
+    "$(docker volume ls -q | grep -c "^${P}_" || true) $(docker network ls --format '{{.Name}}' | grep -c "^${P}_" || true) $([[ -e "$D" ]] && echo yes || echo no)"
+  check "rule 25: the images are still here" yes \
+    "$(docker image inspect "offserve-gateway:$NEW" >/dev/null 2>&1 && echo yes || echo no)"
+  user_check "at the end"
+  ((FAILED)) || rm -f "$SNAP"
+fi
+
+if ((FAILED)); then
+  echo "install-live $PART: FAILED (report: $REPORT)"
+  exit 1
+fi
+echo "install-live $PART: all checks passed (report: $REPORT)"

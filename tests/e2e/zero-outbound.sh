@@ -22,7 +22,7 @@ cd "$(dirname "$0")/../.."
 usage() {
   cat <<'EOF'
 Usage: tests/e2e/zero-outbound.sh [--minutes N] [--user NAME] [--deploy NAME:VERSION]
-                                  [--rollout NAME:VERSION]
+                                  [--rollout NAME:VERSION] [--dir INSTALL_DIR]
 
 Runs the whole stack under a watcher and fails if any stack container tries to reach anything
 outside the stack's Docker networks.
@@ -33,6 +33,9 @@ outside the stack's Docker networks.
                           only .pw file there)
   --deploy NAME:VERSION   a stopped version to deploy and undeploy (default: qwen3-0.6b-gguf:2)
   --rollout NAME:VERSION  a stopped version the eval gate rejects (default: qwen3-0.6b-gguf:3)
+  --dir INSTALL_DIR       watch an install made from the offline bundle (Phase 6 step 4) instead
+                          of this repository's stack: its project, ports, certificates, secrets,
+                          CLI and ./dev.sh come from that folder
   -h, --help              show this help
 EOF
 }
@@ -47,8 +50,14 @@ TEST_USER=""
 DEPLOY="qwen3-0.6b-gguf:2"
 ROLLOUT="qwen3-0.6b-gguf:3"
 PROJECT="${OFFSERVE_PROJECT:-offserve}"
+STACK_DIR="$PWD"
 while (($#)); do
   case "$1" in
+    --dir)
+      [[ -d "${2-}" ]] || die "--dir needs an install folder"
+      STACK_DIR="$(cd "$2" && pwd)"
+      shift 2
+      ;;
     --minutes)
       MINUTES="${2-}"
       shift $(($# >= 2 ? 2 : 1))
@@ -79,6 +88,12 @@ if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || ((10#$MINUTES < 1)); then
   die "--minutes must be a whole number, at least 1"
 fi
 MINUTES=$((10#$MINUTES))
+# stack_env NAME: NAME's value in the stack's .env (empty if unset).
+stack_env() { sed -n "s/^$1=//p" "$STACK_DIR/.env" 2>/dev/null | head -n 1 | sed 's/^"\(.*\)"$/\1/'; }
+if [[ "$STACK_DIR" != "$PWD" ]]; then
+  PROJECT="$(stack_env COMPOSE_PROJECT_NAME)"
+  PROJECT="${PROJECT:-offserve}"
+fi
 MODEL="${ROLLOUT%%:*}"
 
 # ---- rule 11: the stack must be running ----
@@ -118,16 +133,23 @@ DEPLOYED_BY_US=0
 ROLLOUT_STARTED=0
 MAP_PID=""
 
-CONTROLPLANE_PORT="$(grep '^CONTROLPLANE_PORT=' .env 2>/dev/null | cut -d= -f2- || true)"
+CONTROLPLANE_PORT="$(stack_env CONTROLPLANE_PORT)"
 export PLATFORM_URL="https://127.0.0.1:${CONTROLPLANE_PORT:-8080}"
-export PLATFORM_CA_FILE="$PWD/certs/ca.crt"
+export PLATFORM_CA_FILE="$STACK_DIR/certs/ca.crt"
 export XDG_CONFIG_HOME="$TMP/config"
 export UV_OFFLINE=1
-GATEWAY="https://localhost:8000"
-PROM="https://127.0.0.1:9090"
-GRAFANA="https://127.0.0.1:3000"
+GATEWAY_PORT="$(stack_env GATEWAY_PORT)"
+PROMETHEUS_PORT="$(stack_env PROMETHEUS_PORT)"
+GRAFANA_PORT="$(stack_env GRAFANA_PORT)"
+GATEWAY="https://localhost:${GATEWAY_PORT:-8000}"
+PROM="https://127.0.0.1:${PROMETHEUS_PORT:-9090}"
+GRAFANA="https://127.0.0.1:${GRAFANA_PORT:-3000}"
 curl() { command curl --cacert "$PLATFORM_CA_FILE" "$@"; }
-platform() { uv run -q --project cli platform "$@"; }
+# An install's own CLI (OFFSERVE_CLI in its .env: its Python 3.12 and bin/platform), or uv's.
+read -ra CLI <<<"$(stack_env OFFSERVE_CLI)"
+platform() {
+  if ((${#CLI[@]})); then "${CLI[@]}" "$@"; else uv run -q --project cli platform "$@"; fi
+}
 
 pass() { echo "PASS  $1"; }
 fail() {
@@ -333,8 +355,8 @@ done
 # Monitoring, read-only (never tests/e2e/monitoring.sh: it may run once per 5 minutes).
 (
   umask 077
-  printf 'Authorization: Bearer %s\n' "$(cat secrets/metrics_token 2>/dev/null || true)" >"$TMP/metrics-header"
-  printf 'machine 127.0.0.1 login admin password %s\n' "$(cat secrets/grafana_admin_password 2>/dev/null || true)" >"$TMP/netrc"
+  printf 'Authorization: Bearer %s\n' "$(cat "$STACK_DIR/secrets/metrics_token" 2>/dev/null || true)" >"$TMP/metrics-header"
+  printf 'machine 127.0.0.1 login admin password %s\n' "$(cat "$STACK_DIR/secrets/grafana_admin_password" 2>/dev/null || true)" >"$TMP/netrc"
 )
 check "rule 7: Prometheus answers a query" success \
   "$(curl -s --max-time 10 "$PROM/api/v1/query" --data-urlencode 'query=up' |
@@ -348,7 +370,7 @@ check "rule 7: the gateway's /metrics answers with the metrics token" 200 \
   "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H @"$TMP/metrics-header" "$GATEWAY/metrics")"
 
 step "rule 7: platform audit verify" platform audit verify
-step "rule 7: ./dev.sh scan (offline)" ./dev.sh scan
+step "rule 7: ./dev.sh scan (offline)" "$STACK_DIR/dev.sh" scan
 
 # ---- rule 2: wait out the period, then stop watching ----
 now="$(date +%s)"

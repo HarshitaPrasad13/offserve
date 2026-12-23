@@ -2,6 +2,11 @@
 # Checks an offserve bundle before anything is installed from it (Phase 6 step 3).
 #
 #   bash offserve-X.verify.sh [--tmp DIR] offserve-X.tar
+#   bash offserve-X.verify.sh --install INSTALL_DIR [install options] [--tmp DIR] offserve-X.tar
+#
+# With --install, and only once every check below has passed, it runs the installer from the
+# checked copy (repo/deploy/install/install.sh): a new install in INSTALL_DIR, or an upgrade of
+# the install there (Phase 6 step 4; docs/install.md). Before that, nothing from the bundle runs.
 #
 # Before trusting its answer, compare two things with what the offserve team tells you through a
 # separate channel (by phone, on paper; not in the same message or on the same stick as the
@@ -65,6 +70,8 @@ done
 
 TMP_ROOT=""
 BUNDLE=""
+INSTALL_DIR=""
+INSTALL_ARGS=()
 while (($#)); do
   case "$1" in
     --tmp)
@@ -72,9 +79,28 @@ while (($#)); do
       TMP_ROOT="$2"
       shift 2
       ;;
+    --install)
+      (($# >= 2)) || cannot "--install needs the install folder"
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    # The installer's own options, handed over as they are (install.py checks them).
+    --project | --gateway-port | --controlplane-port | --prometheus-port | --grafana-port | \
+      --listen | --python | --admin | --deploy)
+      (($# >= 2)) || cannot "$1 needs a value"
+      INSTALL_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --password-stdin | --no-deploy)
+      INSTALL_ARGS+=("$1")
+      shift
+      ;;
     -h | --help)
-      echo "usage: bash $0 [--tmp DIR] offserve-X.tar"
+      echo "usage: bash $0 [--install INSTALL_DIR [install options]] [--tmp DIR] offserve-X.tar"
       exit 0
+      ;;
+    -*)
+      cannot "unknown option $1"
       ;;
     *)
       [[ -z "$BUNDLE" ]] || cannot "give one bundle"
@@ -84,6 +110,9 @@ while (($#)); do
   esac
 done
 [[ -n "$BUNDLE" ]] || cannot "give the bundle to check: bash $0 [--tmp DIR] offserve-X.tar"
+if ((${#INSTALL_ARGS[@]})) && [[ -z "$INSTALL_DIR" ]]; then
+  cannot "${INSTALL_ARGS[0]} is an install option: give --install INSTALL_DIR too"
+fi
 [[ -f "$BUNDLE" ]] || cannot "$BUNDLE is not a file"
 BUNDLE="$(cd "$(dirname -- "$BUNDLE")" && pwd)/$(basename -- "$BUNDLE")"
 TMP_ROOT="${TMP_ROOT:-$(dirname -- "$BUNDLE")}"
@@ -224,3 +253,13 @@ comm -23 "$WORK/listed.txt" "$WORK/present.txt" | sed "s|^|$TOP/|" >"$WORK/missi
 [[ "$sums_ok" == yes ]] || refuse "the files do not match MANIFEST"
 
 echo "Verified: $TOP, signed by $TRUSTED_FP, $(wc -l <"$WORK/listed.txt") files"
+
+# Only now, with every check passed: the installer from the checked copy. Its exit code is
+# this script's; the temporary folder is deleted when it is done.
+if [[ -n "$INSTALL_DIR" ]]; then
+  [[ -f "$T/repo/deploy/install/install.sh" ]] || refuse "this bundle has no installer (built before Phase 6 step 4)"
+  status=0
+  bash "$T/repo/deploy/install/install.sh" install --bundle "$T" --dir "$INSTALL_DIR" \
+    ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || status=$?
+  exit "$status"
+fi
