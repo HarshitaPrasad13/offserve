@@ -46,13 +46,14 @@ except Exception as exc:
 }
 
 APPS=(postgres migrate controlplane gateway prometheus grafana)
+# Sorted by name. Each HTTPS service also gets its own TLS key (Phase 5 step 6 rule 6).
 declare -A OWN=(
   [postgres]="postgres_password"
   [migrate]="controlplane_db_password gateway_db_password postgres_password"
-  [controlplane]="admin_token controlplane_db_password metrics_token routes_token"
-  [gateway]="gateway_db_password metrics_token routes_token"
-  [prometheus]="metrics_token"
-  [grafana]="grafana_admin_password"
+  [controlplane]="admin_token controlplane_db_password controlplane_tls.key metrics_token routes_token"
+  [gateway]="gateway_db_password gateway_tls.key metrics_token routes_token"
+  [prometheus]="metrics_token prometheus_tls.key"
+  [grafana]="grafana_admin_password grafana_tls.key"
 )
 declare -A UID_OF=([postgres]=999 [migrate]=10001 [controlplane]=10001 [gateway]=10001
   [prometheus]=65534 [grafana]=472)
@@ -79,7 +80,7 @@ declare -A FILES=(
 )
 for app in "${APPS[@]}"; do
   check "rule 5: $app reads its secrets from files in /run/secrets" "${FILES[$app]}" \
-    "$(q "dict(sorted((k, v) for k, v in (s[\"$app\"].get(\"environment\") or {}).items() if k.endswith(\"_FILE\")))")"
+    "$(q "dict(sorted((k, v) for k, v in (s[\"$app\"].get(\"environment\") or {}).items() if k.endswith(\"_FILE\") and v.startswith(\"/run/secrets/\")))")"
 done
 check "rule 5: Prometheus still reads METRICS_TOKEN from /run/secrets/metrics_token" "2" \
   "$(grep -c 'credentials_file: /run/secrets/metrics_token' deploy/compose/prometheus/prometheus.yml || true)"
@@ -102,9 +103,12 @@ check "rule 7: secrets has a read-only root, drops every capability but CHOWN, D
   "$(q '[s["secrets"].get("read_only", False), s["secrets"].get("cap_drop"), sorted(s["secrets"].get("cap_add") or []), s["secrets"].get("security_opt")]')"
 check "rule 7: secrets reads the secrets/ folder read-only, and Docker never creates it" \
   '[["bind", "/in", true, false]]' \
-  "$(q '[[v["type"], v["target"], bool(v.get("read_only")), (v.get("bind") or {}).get("create_host_path", True)] for v in s["secrets"]["volumes"] if v["type"] == "bind"]')"
+  "$(q '[[v["type"], v["target"], bool(v.get("read_only")), (v.get("bind") or {}).get("create_host_path", True)] for v in s["secrets"]["volumes"] if v["type"] == "bind" and v["source"] != "/dev/null"]')"
 check "rule 7: the secrets/ folder is the one next to dev.sh" "\"$PWD/secrets\"" \
   "$(q '[v["source"] for v in s["secrets"]["volumes"] if v["type"] == "bind"][0]')"
+check "step 6 rule 5: the secrets service sees an empty file in place of ca.key" \
+  '[["/dev/null", "/in/ca.key", true]]' \
+  "$(q '[[v["source"], v["target"], bool(v.get("read_only"))] for v in s["secrets"]["volumes"] if v["source"] == "/dev/null"]')"
 check "rule 7: secrets writes into each service's volume" \
   '[["secrets-controlplane", "/out/controlplane"], ["secrets-gateway", "/out/gateway"], ["secrets-grafana", "/out/grafana"], ["secrets-migrate", "/out/migrate"], ["secrets-postgres", "/out/postgres"], ["secrets-prometheus", "/out/prometheus"]]' \
   "$(q 'sorted([v["source"], v["target"]] for v in s["secrets"]["volumes"] if v["type"] == "volume")')"
@@ -144,7 +148,8 @@ check "rule 22: no new images" "grafana/grafana:13.4.0 postgres:17.11-bookworm p
 SCRIPT="$(q '[s["secrets"]["entrypoint"], s["secrets"]["command"]]')"
 mkdir -m 700 "$TMP/in"
 for name in postgres_password gateway_db_password controlplane_db_password admin_token routes_token \
-  metrics_token grafana_admin_password; do
+  metrics_token grafana_admin_password gateway_tls.key controlplane_tls.key prometheus_tls.key \
+  grafana_tls.key ca.key; do
   (umask 077; printf 'dummy-%s-%s' "$name" "$(printf 'x%.0s' {1..32})" >"$TMP/in/$name")
 done
 # run_secrets: runs the service's script as the Compose file says (user, network, root,
@@ -162,7 +167,8 @@ command = [part.replace("$$", "$") for part in command]
 sys.exit(subprocess.call(["docker", "run", "--rm", "--pull", "never", "--user", "0", "--network", "none",
     "--read-only", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
     "--cap-add", "FOWNER", "--security-opt", "no-new-privileges:true",
-    "-v", sys.argv[2] + ":/in:ro", *sys.argv[3:], "--entrypoint", entrypoint[0],
+    "-v", sys.argv[2] + ":/in:ro", "-v", "/dev/null:/in/ca.key:ro", *sys.argv[3:],
+    "--entrypoint", entrypoint[0],
     "prom/prometheus:v3.17.0", *entrypoint[1:], *command]))' \
     "$SCRIPT" "$TMP/in" "${args[@]}" >/dev/null 2>"$TMP/err" || RC=$?
   ERR="$(cat "$TMP/err")"

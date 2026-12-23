@@ -3,6 +3,10 @@ name: ci
 on:
   push:
   pull_request:
+  # Every Monday as well (Phase 5 step 6): the image scan then sees vulnerabilities published
+  # since the last push, even when the code has not changed.
+  schedule:
+    - cron: "17 3 * * 1"
 
 jobs:
   test:
@@ -77,6 +81,13 @@ jobs:
         run: tests/e2e/egress-config.sh
       - name: "Secret files: init, the .env upgrade, rotate, recovery, and git ignores secrets/ (Phase 5 step 5)"
         run: tests/e2e/secrets-config.sh
+      # The HTTPS and scan checks read YAML files with PyYAML.
+      - name: "Install PyYAML if missing"
+        run: python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -q python3-yaml
+      - name: "HTTPS with a local CA: certificates, renewal, rotate tls/ca, Compose and config (Phase 5 step 6)"
+        run: tests/e2e/tls-config.sh
+      - name: "Image and secret scan: what blocks, exceptions, offline runs, this CI job (Phase 5 step 6)"
+        run: tests/e2e/scan-config.sh
       # The check runs the secrets service with images already here only (--pull never).
       - name: "Load the Prometheus image for the secrets service check"
         run: docker pull prom/prometheus:v3.17.0
@@ -88,3 +99,43 @@ jobs:
         run: |
           ! grep -q -- '--workers' gateway/Dockerfile
           grep -qiE 'metrics.*(one|single) (gateway )?worker' docs/known-limits.md
+
+  # The image and secret scan (Phase 5 step 6, rules 26 to 33): fails the run on a CRITICAL or
+  # HIGH vulnerability with a fix in our images, or a secret in them or in the git files.
+  # Third-party images are not built here, so they are reported as skipped.
+  scan:
+    name: image scan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Install PyYAML if missing"
+        run: python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -q python3-yaml
+      - name: Build our three images
+        run: |
+          docker build -t offserve-gateway:latest gateway
+          docker build -t offserve-controlplane:latest -t offserve-migrate:latest controlplane
+      - name: Today's date (the cache key)
+        id: date
+        run: echo "today=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      # The database is about 155 MB to download: keep one copy a day. An older copy is
+      # restored on a new day, and Trivy downloads a fresh one only when it is due.
+      - name: Cache the Trivy database (one copy per date)
+        uses: actions/cache@v4
+        with:
+          path: .trivy-cache
+          key: trivy-db-${{ steps.date.outputs.today }}
+          restore-keys: trivy-db-
+      - name: "Scan with a fresh database (exits 1 if something blocks)"
+        env:
+          TRIVY_CACHE_DIR: ${{ github.workspace }}/.trivy-cache
+        run: ./dev.sh scan --update-db
+      - name: Keep the scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-report
+          path: reports/
+          if-no-files-found: ignore

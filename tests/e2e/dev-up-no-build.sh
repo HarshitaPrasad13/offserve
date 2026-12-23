@@ -123,7 +123,7 @@ else
 fi
 
 if [[ "$OUT" == *"Added a random secrets/grafana_admin_password"* && "$OUT" == *"offserve is up."* &&
-  "$OUT" == *"Grafana:              http://127.0.0.1:3000"* ]]; then
+  "$OUT" == *"Grafana:              https://127.0.0.1:3000"* ]]; then
   pass "rule 2: same password step, wait and addresses as ./dev.sh up"
 else
   fail "rule 2: same password step, wait and addresses as ./dev.sh up"

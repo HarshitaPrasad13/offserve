@@ -23,15 +23,17 @@ container() {
 }
 
 # Prints {"target": "open" or the error} for each target: HOST:PORT (a TCP connection),
-# lookup:HOST (a name lookup) or http://... (an HTTP GET; "open" means status 200).
+# lookup:HOST (a name lookup) or https://... (an HTTPS GET trusting only the local CA, mounted
+# at /etc/offserve/certs/ca.crt (Phase 5 step 6); "open" means status 200).
 PROBE='
-import json, socket, sys, urllib.request
+import json, socket, ssl, sys, urllib.request
 def check(target):
     try:
         if target.startswith("lookup:"):
             socket.getaddrinfo(target[7:], 443)
-        elif target.startswith("http://"):
-            status = urllib.request.urlopen(target, timeout=4).status
+        elif target.startswith("https://"):
+            context = ssl.create_default_context(cafile="/etc/offserve/certs/ca.crt")
+            status = urllib.request.urlopen(target, timeout=4, context=context).status
             return "open" if status == 200 else f"status {status}"
         else:
             host, port = target.rsplit(":", 1)
@@ -77,7 +79,8 @@ for id in $models; do
     fail "rule 14: $name is on $MODEL_NETWORK only (on: $networks)"
   fi
   out="$(docker run --rm --pull never --network "container:$id" --entrypoint python \
-    "$GATEWAY_IMAGE" -c "$PROBE" "${blocked_targets[@]}" http://gateway:8000/healthz 2>&1 || echo '{}')"
+    -v "$PWD/certs/ca.crt:/etc/offserve/certs/ca.crt:ro" \
+    "$GATEWAY_IMAGE" -c "$PROBE" "${blocked_targets[@]}" https://gateway:8000/healthz 2>&1 || echo '{}')"
   for target in "${blocked_targets[@]}"; do
     answer="$(result "$out" "$target")"
     if [[ "$answer" != "open" && "$answer" != "missing" ]]; then
@@ -86,7 +89,7 @@ for id in $models; do
       fail "rule 14: $name cannot reach $target (got: $answer)"
     fi
   done
-  answer="$(result "$out" http://gateway:8000/healthz)"
+  answer="$(result "$out" https://gateway:8000/healthz)"
   if [[ "$answer" == "open" ]]; then
     pass "rule 14: $name reaches the gateway (/healthz is 200)"
   else

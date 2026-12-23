@@ -1,4 +1,4 @@
-"""Records a secret rotation in the audit log (Phase 5 step 5, rule 16).
+"""Records a secret rotation in the audit log (Phase 5 step 5, rule 16; step 6, rule 21).
 
 Run inside the control plane image by `./dev.sh rotate NAME`, after the new value is in use.
 The entry names the secret and who ran the command on this machine, never the value.
@@ -23,6 +23,9 @@ SECRETS = (
     "metrics_token",
     "grafana_admin_password",
 )
+# Not secrets of their own, but rotated and recorded the same way (Phase 5 step 6): new TLS
+# keys and certificates (`tls`), or a new local CA and all of them (`ca`).
+OTHER_ROTATIONS = ("tls", "ca")
 
 
 async def _record(name: str) -> None:
@@ -47,8 +50,9 @@ def main() -> int:
         print("error: give one secret name", file=sys.stderr)
         return 1
     name = sys.argv[1]
-    if name not in SECRETS:
-        print(f"error: unknown secret {name} (one of: {', '.join(SECRETS)})", file=sys.stderr)
+    if name not in SECRETS + OTHER_ROTATIONS:
+        names = ", ".join(SECRETS + OTHER_ROTATIONS)
+        print(f"error: unknown secret {name} (one of: {names})", file=sys.stderr)
         return 1
     asyncio.run(_record(name))
     return 0

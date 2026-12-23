@@ -153,7 +153,8 @@ else
 fi
 mapfile -t values < <(all_values)
 if leaked "${values[@]}"; then fail "rule 9: no secret is printed or passed to docker"; else pass "rule 9: no secret is printed or passed to docker"; fi
-if ls -A "$TMP/run" | grep -qvE '^(\.env|dev\.sh|secrets)$'; then
+# certs/ (Phase 5 step 6) holds certificates, nothing secret.
+if ls -A "$TMP/run" | grep -qvE '^(\.env|dev\.sh|secrets|certs)$'; then
   fail "rule 10: no other copy of a secret is made (found: $(ls -A "$TMP/run" | xargs))"
 else
   pass "rule 10: no other copy of a secret is made"
@@ -231,7 +232,7 @@ new_install
 devsh up
 if [[ "$OUT" == *"platform admin init --admin-token-file secrets/admin_token"* &&
   "$OUT" == *"cat secrets/grafana_admin_password"* &&
-  "$OUT" == *"export PLATFORM_URL=\"http://127.0.0.1:8080\"; alias platform='uv run --project cli platform'"* &&
+  "$OUT" == *"export PLATFORM_URL=\"https://127.0.0.1:8080\" PLATFORM_CA_FILE=\"$TMP/run/certs/ca.crt\"; alias platform='uv run --project cli platform'"* &&
   "$OUT" != *"grep "*".env"* ]]; then
   pass "rule 25: up prints the new hints and the same one-line setup"
 else
@@ -377,7 +378,8 @@ fi
 new_install
 devsh rotate all
 order="$({ grep -o 'Rotated [a-z_]*' "$TMP/out" || true; } | cut -d' ' -f2 | paste -sd' ')"
-if [[ "$CODE" == 0 && "$order" == "${SECRETS[*]}" ]]; then
+# Phase 5 step 6 rule 20: then the TLS keys and certificates.
+if [[ "$CODE" == 0 && "$order" == "${SECRETS[*]} tls" ]]; then
   pass "rule 12: rotate all does all seven, database passwords first and Grafana last"
 else
   fail "rule 12: rotate all does all seven, database passwords first and Grafana last (got: $order)"

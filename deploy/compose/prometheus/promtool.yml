@@ -1,0 +1,4 @@
+# How the health check (promtool check ready) reaches Prometheus over HTTPS: trusting only the
+# local CA, and checking the name (Phase 5 step 6).
+tls_config:
+  ca_file: /etc/offserve/certs/ca.crt

@@ -14,10 +14,13 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-GATEWAY="${OFFSERVE_GATEWAY_URL:-http://localhost:8000}"
-PROM="http://127.0.0.1:9090"
-CONTROLPLANE="http://127.0.0.1:$(grep '^CONTROLPLANE_PORT=' .env 2>/dev/null | cut -d= -f2- | grep . || echo 8080)"
-GRAFANA="http://127.0.0.1:3000"
+GATEWAY="${OFFSERVE_GATEWAY_URL:-https://localhost:8000}"
+PROM="https://127.0.0.1:9090"
+CONTROLPLANE="https://127.0.0.1:$(grep '^CONTROLPLANE_PORT=' .env 2>/dev/null | cut -d= -f2- | grep . || echo 8080)"
+GRAFANA="https://127.0.0.1:3000"
+# Phase 5 step 6: every service serves HTTPS; trust only the local CA (never -k).
+CA="$PWD/certs/ca.crt"
+curl() { command curl --cacert "$CA" "$@"; }
 FAILED=0
 TMP="$(mktemp -d)"
 GATEWAY_ID=""
@@ -62,6 +65,8 @@ print(result[0]["value"][1] if result else "none")' 2>/dev/null || echo "none"
 }
 
 # wait_for NAME SECONDS EXPECTED COMMAND...: run COMMAND every 2 s until it prints EXPECTED.
+# WAIT_OK is then 1 if it did, 0 if not.
+WAIT_OK=1
 wait_for() {
   local name="$1" seconds="$2" expected="$3" got=""
   shift 3
@@ -70,11 +75,13 @@ wait_for() {
     got="$("$@")"
     if [[ "$got" == "$expected" ]]; then
       pass "$name (after $((SECONDS - start)) s)"
+      WAIT_OK=1
       return
     fi
     sleep 2
   done
   fail "$name (expected $expected within $seconds s, got $got)"
+  WAIT_OK=0
 }
 
 gateway_counter() {
@@ -102,7 +109,7 @@ import json, sys
 targets = json.load(sys.stdin)["data"]["activeTargets"]
 print(";".join(sorted(" ".join((t["labels"]["job"], t["scrapeUrl"], t["scrapeInterval"])) for t in targets)))')"
 check "step 6 rule 10: the gateway and the control plane are scraped, at /metrics every 15 s" \
-  "controlplane http://controlplane:8080/metrics 15s;gateway http://gateway:8000/metrics 15s" "$targets"
+  "controlplane https://controlplane:8080/metrics 15s;gateway https://gateway:8000/metrics 15s" "$targets"
 
 # Rule 5: the target is UP.
 wait_for "step 2 rule 5: up{job=\"gateway\"} is 1" 35 1 query 'up{job="gateway"}'
@@ -112,6 +119,8 @@ for _ in 1 2 3; do curl -s -o /dev/null "$GATEWAY/v1/models"; done # 401s, still
 expected="$(gateway_counter)"
 wait_for "step 2 rule 6: gateway_requests_total matches /metrics" 20 "$expected" \
   query 'sum(gateway_requests_total{job="gateway"})'
+# For 5 minutes after Prometheus restarts it still shows the old gateway's series.
+((WAIT_OK)) || echo "      hint: for 5 minutes after Prometheus restarts (./dev.sh up, rotate tls or ca) it still shows the old gateway's numbers; wait 5 minutes and run this again"
 
 # Step 4 rule 12: the labelled metrics reach Prometheus with no config change. The three
 # requests above had no API key, so they are team "none", model "none", and client errors.
@@ -215,8 +224,8 @@ else
   check "step 3 rule 3: admin/admin is refused" "401" \
     "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -u admin:admin "$GRAFANA/api/user")"
 
-  check "step 3 rule 6: data source Prometheus, http://prometheus:9090, default, read-only" \
-    '["Prometheus", "http://prometheus:9090", true, true]' \
+  check "step 3 rule 6: data source Prometheus, https://prometheus:9090, default, read-only" \
+    '["Prometheus", "https://prometheus:9090", true, true]' \
     "$(gcurl "$GRAFANA/api/datasources/uid/prometheus" | json '[d["name"], d["url"], d["isDefault"], d["readOnly"]]')"
   check "step 3 rule 6: Grafana can reach Prometheus" '"OK"' \
     "$(gcurl "$GRAFANA/api/datasources/uid/prometheus/health" | json 'd["status"]')"

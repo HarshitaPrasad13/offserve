@@ -32,8 +32,9 @@ Needs Docker with GPU support, uv, and model files in your models folder (see
 ```bash
 ./dev.sh up            # builds and starts gateway, control plane and PostgreSQL
 
-# ./dev.sh up prints this line with the right address
-export PLATFORM_URL="http://127.0.0.1:8080"; alias platform='uv run --project cli platform'
+# ./dev.sh up prints this line with the right address and the real path of certs/ca.crt
+# (HTTPS with a local CA since Phase 5 step 6)
+export PLATFORM_URL="https://127.0.0.1:8080" PLATFORM_CA_FILE="$PWD/certs/ca.crt"; alias platform='uv run --project cli platform'
 # The first time only: create the first admin. Then log in (lasts 12 hours).
 platform admin init --admin-token-file secrets/admin_token
 platform login

@@ -8,7 +8,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-GATEWAY="${OFFSERVE_GATEWAY_URL:-http://localhost:8000}"
+GATEWAY="${OFFSERVE_GATEWAY_URL:-https://localhost:8000}"
 MODEL="${MODEL:-}"
 FAILED=0
 TMP="$(mktemp -d)"
@@ -19,8 +19,11 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 CONTROLPLANE_PORT="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
-PLATFORM_URL="http://127.0.0.1:${CONTROLPLANE_PORT:-8080}"
-export PLATFORM_URL
+PLATFORM_URL="https://127.0.0.1:${CONTROLPLANE_PORT:-8080}"
+# Phase 5 step 6: HTTPS only, trusting only the local CA (never -k).
+PLATFORM_CA_FILE="$PWD/certs/ca.crt"
+export PLATFORM_URL PLATFORM_CA_FILE
+curl() { command curl --cacert "$PLATFORM_CA_FILE" "$@"; }
 
 pass() { echo "PASS  $1"; }
 fail() {

@@ -11,7 +11,7 @@ from support import TOKEN, runner, save_login
 
 ADMIN_TOKEN = "a" * 40
 PASSWORD = "correct horse battery"
-URL = "http://cp.test:8080"
+URL = "https://cp.test:8080"
 USER = {
     "username": "ravi",
     "role": "deployer",
@@ -98,12 +98,12 @@ def test_users_rule11_a_file_others_can_read_is_refused(cp, config_home):
 
 
 def test_users_rule11_the_token_goes_only_to_its_own_url(cp, monkeypatch):
-    monkeypatch.setenv("PLATFORM_URL", "http://evil.test:8080")
+    monkeypatch.setenv("PLATFORM_URL", "https://evil.test:8080")
 
     result = runner.invoke(app, ["keys", "list"])
 
     assert result.exit_code == 1
-    assert "not logged in to http://evil.test:8080" in result.stderr
+    assert "not logged in to https://evil.test:8080" in result.stderr
     assert cp.seen == []
 
 

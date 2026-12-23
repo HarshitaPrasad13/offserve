@@ -11,6 +11,7 @@ from controlplane.core.db import create_engine, create_sessionmaker
 from controlplane.core.http_errors import install_error_handlers
 from controlplane.core.permissions import ADMIN_PREFIX
 from controlplane.core.security import require_internal_token, require_permission
+from controlplane.core.tls import verify_with
 from controlplane.features.audit.middleware import AuditMiddleware
 from controlplane.features.audit.router import router as audit_router
 from controlplane.features.deployments.reconciler import Clock, Reconciler, utc_now
@@ -62,6 +63,8 @@ def create_app(
     if driver is None:
         driver = _docker_driver(settings)
     probe_client = httpx.AsyncClient()
+    # The gateway serves HTTPS (Phase 5 step 6): trust only the local CA, check its name.
+    gateway_client = httpx.AsyncClient(verify=verify_with(settings.ca_file))
     metrics = Metrics()
     # Eval cases can take up to a minute each, so they get their own client.
     eval_client = httpx.AsyncClient()
@@ -72,7 +75,7 @@ def create_app(
         GateRuntime(settings.evals_dir, evals, settings.allow_fake_engine),
         gateway_metrics
         or http_gateway_metrics(
-            probe_client, settings.gateway_url, settings.metrics_token.get_secret_value()
+            gateway_client, settings.gateway_url, settings.metrics_token.get_secret_value()
         ),
     )
     reconciler = Reconciler(
@@ -112,6 +115,7 @@ def create_app(
             await evals.close()
             await eval_client.aclose()
             await probe_client.aclose()
+            await gateway_client.aclose()
             await engine.dispose()
 
     # No /docs, /redoc or /openapi.json: they would describe every endpoint to anyone who

@@ -39,6 +39,7 @@ tests/e2e/smoke.sh
 New keys, revocations and rate-limit changes reach the gateway within about 5 seconds.
 
 If host port 8080 is already taken, add `CONTROLPLANE_PORT=8081` to `.env` and
-`export PLATFORM_URL=http://127.0.0.1:8081` before using the CLI (`./dev.sh up` prints it).
+`export PLATFORM_URL=https://127.0.0.1:8081` before using the CLI (`./dev.sh up` prints it,
+with `PLATFORM_CA_FILE`; HTTPS since Phase 5 step 6).
 
 Limits of this phase are listed in `docs/known-limits.md`.

@@ -25,6 +25,20 @@ which the build copies `uv` from): `offserve-gateway:latest` 394 MB, `offserve-c
 
 The vLLM image (`vllm/vllm-openai:v0.33.0`) was not downloaded: it needs an NVIDIA GPU.
 
+### The image scanner (Phase 5 step 6)
+
+Downloaded only by `./dev.sh scan --update-db` (2026-12-23); `./dev.sh scan` then runs offline.
+
+| What | Size on disk | Download size | Used for |
+| --- | --- | --- | --- |
+| `aquasec/trivy:0.77.0`, pinned by digest `sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36` (amd64 image `sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c`) | 276 MB (275,502,242 bytes, as Docker reports it) | 67.0 MB | Trivy: scans images and git files for vulnerabilities and secrets |
+| Vulnerability database `ghcr.io/aquasecurity/trivy-db:2`, in the volume `offserve_trivy-cache` | 1.8 GB (`trivy.db` is 1,965,441,024 bytes) | 154.7 MB (took 61 s) | Trivy's list of known vulnerabilities; refreshed by `--update-db` at most once a day |
+
+`docker save` writes each image (up to about 2 GB for Grafana) to a private temporary folder for
+the scan, deleted after each one. Measured on 2026-12-23: `./dev.sh scan --update-db` (database
+already fresh, 8 images on this machine plus the git files) took 1 min 34 s; its JSON report was
+25 MB.
+
 ### Model file
 
 | File | Size | SHA-256 |

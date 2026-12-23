@@ -7,6 +7,13 @@
 # `secrets` service copies each service's own secrets into a volume of its own, owned by that
 # service's user and readable by it alone; the service reads them from /run/secrets.
 #
+# HTTPS (Phase 5 step 6): the gateway, the control plane, Prometheus and Grafana serve HTTPS
+# only, with certificates from a local CA that ./dev.sh makes on this machine. The certificates
+# (certs/, nothing secret) are mounted read-only at /etc/offserve/certs; each service's private
+# key is copied by the `secrets` service like its other secrets. The CA's own key
+# (secrets/ca.key) is used only by ./dev.sh, on this machine: no container ever sees it.
+# Calls between services trust only certs/ca.crt and check the name.
+#
 # Locked down (Phase 5 step 5): every service runs as a normal user, with a read-only root
 # (only its data volume and small in-memory `tmpfs` folders are writable), drops every Linux
 # capability and cannot gain new privileges.
@@ -41,7 +48,8 @@ services:
         umask 077
         missing=0
         for name in postgres_password gateway_db_password controlplane_db_password \
-          admin_token routes_token metrics_token grafana_admin_password; do
+          admin_token routes_token metrics_token grafana_admin_password \
+          gateway_tls.key controlplane_tls.key prometheus_tls.key grafana_tls.key; do
           if [ ! -s "/in/$$name" ]; then
             echo "missing secrets/$$name; run ./dev.sh up" >&2
             missing=1
@@ -68,10 +76,10 @@ services:
         }
         copy postgres 999:999 postgres_password
         copy migrate 10001:10001 postgres_password gateway_db_password controlplane_db_password
-        copy controlplane 10001:10001 controlplane_db_password admin_token routes_token metrics_token
-        copy gateway 10001:10001 gateway_db_password routes_token metrics_token
-        copy prometheus 65534:65534 metrics_token
-        copy grafana 472:0 grafana_admin_password
+        copy controlplane 10001:10001 controlplane_db_password admin_token routes_token metrics_token controlplane_tls.key
+        copy gateway 10001:10001 gateway_db_password routes_token metrics_token gateway_tls.key
+        copy prometheus 65534:65534 metrics_token prometheus_tls.key
+        copy grafana 472:0 grafana_admin_password grafana_tls.key
     volumes:
       - type: bind
         source: ../../secrets
@@ -80,6 +88,12 @@ services:
         # Never let Docker make an empty secrets/ (owned by root): ./dev.sh creates it.
         bind:
           create_host_path: false
+      # The local CA's private key is not for any container: this one sees an empty file in
+      # its place (Phase 5 step 6).
+      - type: bind
+        source: /dev/null
+        target: /in/ca.key
+        read_only: true
       - secrets-postgres:/out/postgres
       - secrets-migrate:/out/migrate
       - secrets-controlplane:/out/controlplane
@@ -146,6 +160,19 @@ services:
 
   controlplane:
     build: ../../controlplane
+    # HTTPS only, with its own certificate and key (Phase 5 step 6).
+    command:
+      - uvicorn
+      - controlplane.main:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ssl-certfile
+      - /etc/offserve/certs/controlplane.crt
+      - --ssl-keyfile
+      - /run/secrets/controlplane_tls.key
     user: "10001:10001"
     environment:
       # Its own limited user: it may only add to and read the audit log, and cannot change
@@ -162,8 +189,10 @@ services:
       CONTROLPLANE_HOST_MODELS_DIR: ${MODELS_DIR:?set MODELS_DIR in .env}
       # Model containers join only this internal network (the `models` network below).
       CONTROLPLANE_DOCKER_NETWORK: offserve_models
-      # Rollouts read the gateway's canary numbers from its /metrics page (Phase 4 step 5).
-      CONTROLPLANE_GATEWAY_URL: http://gateway:8000
+      # Rollouts read the gateway's canary numbers from its /metrics page (Phase 4 step 5),
+      # over HTTPS, trusting only the local CA (Phase 5 step 6).
+      CONTROLPLANE_GATEWAY_URL: https://gateway:8000
+      CONTROLPLANE_CA_FILE: /etc/offserve/certs/ca.crt
       # The fake test engine for rollouts. Off unless .env sets it to true.
       CONTROLPLANE_ALLOW_FAKE_ENGINE: ${CONTROLPLANE_ALLOW_FAKE_ENGINE:-false}
     volumes:
@@ -175,6 +204,7 @@ services:
       # see docs/known-limits.md. k3s replaces this in Phase 6.
       - /var/run/docker.sock:/var/run/docker.sock
       - secrets-controlplane:/run/secrets:ro
+      - ../../certs:/etc/offserve/certs:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -197,7 +227,10 @@ services:
         - CMD
         - python
         - -c
-        - import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=3)
+        - >-
+          import ssl, urllib.request;
+          urllib.request.urlopen('https://localhost:8080/healthz', timeout=3,
+          context=ssl.create_default_context(cafile='/etc/offserve/certs/ca.crt'))
       interval: 10s
       timeout: 5s
       retries: 5
@@ -206,18 +239,36 @@ services:
 
   gateway:
     build: ../../gateway
+    # HTTPS only, with its own certificate and key (Phase 5 step 6). One worker, no access log,
+    # as in its image.
+    command:
+      - uvicorn
+      - gateway.main:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --no-access-log
+      - --ssl-certfile
+      - /etc/offserve/certs/gateway.crt
+      - --ssl-keyfile
+      - /run/secrets/gateway_tls.key
     user: "10001:10001"
     environment:
       GATEWAY_DATABASE_URL: postgresql://offserve_gateway@postgres:5432/offserve
       GATEWAY_DATABASE_PASSWORD_FILE: /run/secrets/gateway_db_password
-      # Asked every 2 seconds which models are ready and where they run.
-      GATEWAY_CONTROLPLANE_URL: http://controlplane:8080
+      # Asked every 2 seconds which models are ready and where they run, over HTTPS, trusting
+      # only the local CA (Phase 5 step 6).
+      GATEWAY_CONTROLPLANE_URL: https://controlplane:8080
+      GATEWAY_CA_FILE: /etc/offserve/certs/ca.crt
       # Sent with each of those requests (Phase 5 step 3).
       GATEWAY_ROUTES_TOKEN_FILE: /run/secrets/routes_token
       # What Prometheus and the control plane must send to read the gateway's /metrics.
       GATEWAY_METRICS_TOKEN_FILE: /run/secrets/metrics_token
     volumes:
       - secrets-gateway:/run/secrets:ro
+      - ../../certs:/etc/offserve/certs:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -239,7 +290,10 @@ services:
         - CMD
         - python
         - -c
-        - import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)
+        - >-
+          import ssl, urllib.request;
+          urllib.request.urlopen('https://localhost:8000/healthz', timeout=3,
+          context=ssl.create_default_context(cafile='/etc/offserve/certs/ca.crt'))
       interval: 10s
       timeout: 5s
       retries: 5
@@ -257,13 +311,18 @@ services:
       # Keep the laptop's disk small: drop data after 7 days, or sooner past 1 GB.
       - --storage.tsdb.retention.time=7d
       - --storage.tsdb.retention.size=1GB
+      # HTTPS only (Phase 5 step 6): its certificate and key, TLS 1.2 or newer.
+      - --web.config.file=/etc/prometheus/web.yml
     volumes:
       # The whole folder (config and alert rules), so a file replaced by git or an editor is
       # seen at the next reload; a single-file mount would keep the old copy.
       - ./prometheus:/etc/prometheus:ro
       - promdata:/prometheus
-      # The metrics token as a file, read at each scrape (copied by the secrets service).
+      # The metrics token as a file, read at each scrape, and its TLS key (copied by the
+      # secrets service).
       - secrets-prometheus:/run/secrets:ro
+      # The local CA (to check the gateway and the control plane) and its own certificate.
+      - ../../certs:/etc/offserve/certs:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -277,7 +336,14 @@ services:
     # With this few numbers it needs about 50-100 MiB.
     mem_limit: 256m
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      # promtool (in the image) over HTTPS, trusting only the local CA (promtool.yml).
+      test:
+        - CMD
+        - promtool
+        - check
+        - ready
+        - --url=https://localhost:9090
+        - --http.config.file=/etc/prometheus/promtool.yml
       interval: 10s
       timeout: 5s
       retries: 5
@@ -311,11 +377,18 @@ services:
       GF_NEWS_NEWS_FEED_ENABLED: "false"
       GF_SECURITY_DISABLE_GRAVATAR: "true"
       GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      # HTTPS only (Phase 5 step 6): its certificate and key, TLS 1.2 or newer.
+      GF_SERVER_PROTOCOL: https
+      GF_SERVER_CERT_FILE: /etc/offserve/certs/grafana.crt
+      GF_SERVER_CERT_KEY: /run/secrets/grafana_tls.key
+      GF_SERVER_MIN_TLS_VERSION: TLS1.2
     volumes:
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
       - ./grafana/dashboards:/etc/grafana/dashboards:ro
       - secrets-grafana:/run/secrets:ro
+      # The local CA (to check Prometheus) and its own certificate.
+      - ../../certs:/etc/offserve/certs:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -331,7 +404,16 @@ services:
       - "127.0.0.1:3000:3000"
     mem_limit: 384m
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      # curl (in the image) over HTTPS, trusting only the local CA.
+      test:
+        - CMD
+        - curl
+        - -fsS
+        - --cacert
+        - /etc/offserve/certs/ca.crt
+        - -o
+        - /dev/null
+        - https://localhost:3000/api/health
       interval: 10s
       timeout: 5s
       retries: 5

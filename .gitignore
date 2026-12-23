@@ -1,6 +1,11 @@
 /models/
 .env
 secrets/
+# The local CA's and the services' certificates (Phase 5 step 6): made on each machine.
+certs/
+# ./dev.sh scan reports, and the CI copy of the scanner's database.
+reports/
+.trivy-cache/
 __pycache__/
 .venv/
 .ruff_cache/

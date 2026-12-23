@@ -1,4 +1,8 @@
-"""Where the control plane is, and the login that `platform login` saved."""
+"""Where the control plane is, and the login that `platform login` saved.
+
+The control plane serves HTTPS only (Phase 5 step 6). Its certificate is checked against
+PLATFORM_CA_FILE (the local CA, certs/ca.crt) if set, otherwise against the system's trust
+store. There is no way to turn the check off."""
 
 import contextlib
 import json
@@ -8,7 +12,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_URL = "http://127.0.0.1:8080"
+DEFAULT_URL = "https://127.0.0.1:8080"
 
 
 class CliError(Exception):
@@ -67,9 +71,17 @@ def load_settings() -> Settings:
     except (ValueError, KeyError, TypeError):
         raise CliError(f"{path} is damaged; run platform login again") from None
     url = _url_from_environment() or settings.url
-    if url != settings.url:
-        raise CliError(f"not logged in to {url}; run platform login")
+    # A login saved for an http:// address (before step 6) is never sent anywhere else.
+    if url != settings.url or not settings.url.startswith("https://"):
+        raise CliError(
+            f"not logged in to {_url_from_environment() or DEFAULT_URL}; run platform login"
+        )
     return settings
+
+
+def ca_file() -> str:
+    """The local CA to trust (PLATFORM_CA_FILE), or "" for the system's trust store."""
+    return os.environ.get("PLATFORM_CA_FILE", "").strip()
 
 
 def credentials_path() -> Path:

@@ -6,9 +6,14 @@ datasources:
     uid: prometheus
     type: prometheus
     access: proxy
-    url: http://prometheus:9090
+    # HTTPS, trusting only the local CA (Phase 5 step 6).
+    url: https://prometheus:9090
     isDefault: true
     editable: false
     jsonData:
       # How often Prometheus reads the gateway; graphs do not ask for finer detail.
       timeInterval: 15s
+      tlsAuthWithCACert: true
+    secureJsonData:
+      # Read from the file when Grafana starts.
+      tlsCACert: $__file{/etc/offserve/certs/ca.crt}

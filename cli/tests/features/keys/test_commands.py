@@ -30,7 +30,7 @@ def test_create_prints_only_key_on_stdout(cp):
     assert "will not be shown again" in result.stderr
     assert KEY_ID in result.stderr
     sent = cp.seen[0]
-    assert sent.url == "http://cp.test:8080/admin/keys"
+    assert sent.url == "https://cp.test:8080/admin/keys"
     assert sent.headers["authorization"] == f"Bearer {TOKEN}"
     assert json.loads(sent.content) == {"team": "alpha", "allowed_models": ["qwen3-0.6b", "x"]}
 
@@ -111,7 +111,7 @@ def test_connection_error(monkeypatch, config_home):
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 
-    save_login(config_home, "http://127.0.0.1:8080")
+    save_login(config_home, "https://127.0.0.1:8080")
     monkeypatch.setattr(
         client, "api_request", partial(client.api_request, transport=httpx.MockTransport(refuse))
     )
@@ -120,6 +120,6 @@ def test_connection_error(monkeypatch, config_home):
 
     assert result.exit_code == 1
     assert result.stderr.startswith(
-        "error: cannot reach the control plane at http://127.0.0.1:8080"
+        "error: cannot reach the control plane at https://127.0.0.1:8080"
     )
     assert len(result.stderr.splitlines()) == 1

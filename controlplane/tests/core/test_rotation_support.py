@@ -155,3 +155,26 @@ def test_step5_rule15_the_login_check_fails_apart_when_the_database_cannot_be_re
 
     assert done.returncode == 2
     assert NEW_PASSWORD not in done.stdout + done.stderr
+
+
+# ---- step 6 rule 21: rotating the TLS certificates or the CA is recorded the same way ----
+
+
+async def test_step6_rule21_tls_and_ca_rotations_are_recorded(
+    engine: AsyncEngine, app_database_url: str
+) -> None:
+    env = {"CONTROLPLANE_DATABASE_URL": app_database_url, "OFFSERVE_ROTATED_BY": "asha"}
+    for name in ("tls", "ca"):
+        done = _run("controlplane.features.audit.rotation", name, env=env)
+        assert done.returncode == 0, done.stderr
+
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text("SELECT username, action, target, result FROM audit_log ORDER BY id")
+            )
+        ).all()
+    assert rows == [
+        ("local:asha", "secrets.rotate", "tls", "ok"),
+        ("local:asha", "secrets.rotate", "ca", "ok"),
+    ]

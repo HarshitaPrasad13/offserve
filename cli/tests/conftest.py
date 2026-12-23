@@ -6,7 +6,7 @@ import pytest
 from platform_cli.core import client
 from support import FakeControlPlane, save_login
 
-CP_URL = "http://cp.test:8080"
+CP_URL = "https://cp.test:8080"
 
 
 @pytest.fixture(autouse=True)

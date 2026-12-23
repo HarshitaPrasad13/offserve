@@ -57,8 +57,8 @@ check "step 2 rule 2: port 9090 is published on 127.0.0.1 only" \
 # seen by Prometheus at its next reload.
 check "step 2 rule 3 and step 7 rule 7: the config folder from the repo is mounted read-only" \
   '[["/etc/prometheus", true]]' \
-  "$(prom '[[v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["type"] == "bind"]')"
-case "$(prom '[v["source"] for v in s.get("volumes", []) if v["type"] == "bind"]')" in
+  "$(prom '[[v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["type"] == "bind" and v["target"] != "/etc/offserve/certs"]')"
+case "$(prom '[v["source"] for v in s.get("volumes", []) if v["type"] == "bind" and v["target"] != "/etc/offserve/certs"]')" in
   *'deploy/compose/prometheus"]') pass "step 2 rule 3: the mounted folder is deploy/compose/prometheus" ;;
   *) fail "step 2 rule 3: the mounted folder is deploy/compose/prometheus" ;;
 esac
@@ -82,10 +82,11 @@ check "step 2 rule 11: memory is capped at 256 MiB" '"268435456"' \
   "$(prom 'str(s.get("mem_limit") or s.get("deploy", {}).get("resources", {}).get("limits", {}).get("memory"))')"
 
 case "$(prom '" ".join(s.get("healthcheck", {}).get("test", []))')" in
-  *"/-/ready"*) pass "step 2 rule 12: the health check asks /-/ready" ;;
+  # Phase 5 step 6: `promtool check ready` asks /-/ready over HTTPS.
+  *"/-/ready"* | *"promtool check ready"*) pass "step 2 rule 12: the health check asks /-/ready" ;;
   *) fail "step 2 rule 12: the health check asks /-/ready" ;;
 esac
-if grep -q 'PROMETHEUS_URL="http://127.0.0.1:9090"' dev.sh && grep -q 'PROMETHEUS_URL/-/ready' dev.sh; then
+if grep -q 'PROMETHEUS_URL="https://127.0.0.1:9090"' dev.sh && grep -q 'PROMETHEUS_URL/-/ready' dev.sh; then
   pass "step 2 rule 12: ./dev.sh up waits for Prometheus"
 else
   fail "step 2 rule 12: ./dev.sh up waits for Prometheus"
@@ -173,15 +174,15 @@ fi
 
 check "step 3 rules 6 and 7: provisioning files are mounted read-only" \
   '[["/etc/grafana/dashboards", true], ["/etc/grafana/provisioning/dashboards", true], ["/etc/grafana/provisioning/datasources", true]]' \
-  "$(graf 'sorted([v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["type"] == "bind")')"
+  "$(graf 'sorted([v["target"], v.get("read_only", False)] for v in s.get("volumes", []) if v["type"] == "bind" and v["target"] != "/etc/offserve/certs")')"
 
 datasource="$GRAFANA_DIR/provisioning/datasources/prometheus.yaml"
 if [[ -f "$datasource" ]] && grep -q 'name: Prometheus' "$datasource" &&
-  grep -q 'url: http://prometheus:9090' "$datasource" && grep -q 'isDefault: true' "$datasource" &&
+  grep -q 'url: https://prometheus:9090' "$datasource" && grep -q 'isDefault: true' "$datasource" &&
   grep -q 'editable: false' "$datasource"; then
-  pass "step 3 rule 6: data source file: Prometheus, http://prometheus:9090, default, not editable"
+  pass "step 3 rule 6: data source file: Prometheus, https://prometheus:9090, default, not editable"
 else
-  fail "step 3 rule 6: data source file: Prometheus, http://prometheus:9090, default, not editable"
+  fail "step 3 rule 6: data source file: Prometheus, https://prometheus:9090, default, not editable"
 fi
 
 # Step 7 rules 1 to 5 (replacing step 3 rule 7's single graph): the dashboard's settings, then
@@ -257,7 +258,7 @@ fi
 
 check "step 3 rules 8 and 9: no internet calls, no anonymous access, no sign-up" \
   '{"GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES": "false", "GF_ANALYTICS_CHECK_FOR_UPDATES": "false", "GF_ANALYTICS_FEEDBACK_LINKS_ENABLED": "false", "GF_ANALYTICS_REPORTING_ENABLED": "false", "GF_AUTH_ANONYMOUS_ENABLED": "false", "GF_NEWS_NEWS_FEED_ENABLED": "false", "GF_PLUGINS_PLUGIN_ADMIN_ENABLED": "false", "GF_PLUGINS_PREINSTALL_DISABLED": "true", "GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED": "true", "GF_SECURITY_DISABLE_GRAVATAR": "true", "GF_SNAPSHOTS_EXTERNAL_ENABLED": "false", "GF_USERS_ALLOW_SIGN_UP": "false"}' \
-  "$(graf '{k: v for k, v in sorted(s.get("environment", {}).items()) if k.startswith("GF_") and not k.startswith(("GF_SECURITY_ADMIN", "GF_LOG_MODE"))}')"
+  "$(graf '{k: v for k, v in sorted(s.get("environment", {}).items()) if k.startswith("GF_") and not k.startswith(("GF_SECURITY_ADMIN", "GF_LOG_MODE", "GF_SERVER_"))}')"
 
 check "step 3 rule 10: no data volume (only its secrets volume)" '["/run/secrets"]' \
   "$(graf '[v["target"] for v in s.get("volumes", []) if v["type"] != "bind"]')"
@@ -269,7 +270,7 @@ case "$(graf '" ".join(s.get("healthcheck", {}).get("test", []))')" in
   *"/api/health"*) pass "step 3 rule 12: the health check asks /api/health" ;;
   *) fail "step 3 rule 12: the health check asks /api/health" ;;
 esac
-if grep -q 'GRAFANA_URL="http://127.0.0.1:3000"' dev.sh && grep -q 'GRAFANA_URL/api/health' dev.sh; then
+if grep -q 'GRAFANA_URL="https://127.0.0.1:3000"' dev.sh && grep -q 'GRAFANA_URL/api/health' dev.sh; then
   pass "step 3 rule 12: ./dev.sh up waits for Grafana"
 else
   fail "step 3 rule 12: ./dev.sh up waits for Grafana"
@@ -351,6 +352,17 @@ for phrase in "stays silent" "low traffic" "load slowly"; do
     fail "step 7 rule 15: docs/known-limits.md mentions \"$phrase\""
   fi
 done
+
+# ---- Phase 5 step 6 (live check): a hint when the count check fails ----
+# For 5 minutes after Prometheus restarts it still shows the old gateway's series, so the
+# count check can fail right after ./dev.sh up or a rotation. monitoring.sh then says so.
+block="$(grep -A4 'wait_for "step 2 rule 6: gateway_requests_total matches /metrics"' tests/e2e/monitoring.sh || true)"
+if grep -q 'WAIT_OK' <<<"$block" && grep -q 'hint: .*5 minutes after Prometheus restarts' <<<"$block" &&
+  grep -q 'WAIT_OK=1' tests/e2e/monitoring.sh && grep -q 'WAIT_OK=0' tests/e2e/monitoring.sh; then
+  pass "step 6 live-check addition: monitoring.sh prints the 5-minute hint only when the count check fails"
+else
+  fail "step 6 live-check addition: monitoring.sh prints the 5-minute hint only when the count check fails"
+fi
 
 # ---- Fix "monitoring.sh expects 8 states", rule 1: the live check expects one series per state ----
 states="$(grep -cE '^    [A-Z_]+ = "[a-z_]+"$' <(sed -n '/^class State/,/^class /p' controlplane/src/controlplane/features/deployments/states.py))"

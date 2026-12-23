@@ -6,6 +6,233 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## HTTPS with a local CA, and the image and secret scan (Phase 5, step 6)
+
+**Date and time:** 2026-12-23 15:13 IST
+
+### What the user wanted
+Everything the platform serves (the gateway, the control plane, Prometheus and Grafana) still
+travelled as plain HTTP, so logins, passwords and tokens could be read on the way. The user
+wanted HTTPS everywhere, with certificates made offline on this machine by a local CA
+(certificate authority: the one key that vouches for all the others), whose private key never
+leaves `secrets/` and is never committed. The CLI, the test scripts, the example, Prometheus
+and the calls between services must always check certificates, never turn the check off.
+Certificates must be renewed and rotated with one command each.
+
+They also wanted every image scanned for known vulnerabilities and every image and git file
+for secrets, with Trivy (a free scanner) pinned to an exact version. The scan must work
+offline from a downloaded database, block only on problems we can fix in our own images, and
+run in CI on every push and every week, with the database cached between runs.
+
+After the live check, they also wanted the known limits to name what the scan found (unfixed
+Debian 12 findings in our images, a placeholder key in the Postgres image) and the 5 minutes
+after a Prometheus restart when monitoring.sh's count check can fail, with monitoring.sh
+saying so itself.
+
+### Agreed rules
+Files (git ignores both folders):
+
+| File | Mode | Purpose |
+|---|---|---|
+| `secrets/ca.key` | 600 | CA private key |
+| `secrets/{gateway,controlplane,prometheus,grafana}_tls.key` | 600 | service keys |
+| `certs/ca.crt` | 644 | CA certificate |
+| `certs/{gateway,controlplane,prometheus,grafana}.crt` | 644 | service certificates |
+
+1. init, and up when files are missing, create the CA and certs with the host's openssl (3.5.5). No network, no image, no key printed. (you)
+2. ECDSA P-256 with SHA-256. The CA lasts 5 years (1826 days), is CA-only, with pathlen 0. Leaf certs last 365 days. (standard: CA/Browser Forum and NIST key sizes)
+3. The CA is name-constrained to gateway, controlplane, prometheus, grafana, localhost, 127.0.0.1 and the `TLS_EXTRA_NAMES` entries. (suggestion: a leaked CA key cannot vouch for any other site)
+4. Each cert covers its service DNS name, localhost and IP 127.0.0.1. The optional `.env` setting `TLS_EXTRA_NAMES` (for example `myhost,192.168.1.20`) adds names; changing it needs `./dev.sh rotate ca`. (suggestion)
+5. ca.key is used only by dev.sh on the host and is on no service's copy list. A config check fails if any service mounts it, or if git does not ignore secrets/ and certs/. (you)
+6. Each service gets only its own TLS key, copied by the secrets service (mode 400, owned by its user). `certs/` is mounted read-only. (standard: least privilege)
+7. The four published services serve HTTPS only, TLS 1.2 or newer: gateway and control plane via uvicorn; Prometheus via `--web.config.file`; Grafana via `GF_SERVER_PROTOCOL=https`. Ports are unchanged. Plain HTTP fails, with no redirect. (you; TLS 1.2 minimum: standard, RFC 8996)
+8. URLs: `https://localhost:8000/v1`, `https://127.0.0.1:8080`, `https://127.0.0.1:9090`, `https://127.0.0.1:3000`; internal: `https://controlplane:8080`, `https://gateway:8000`, `https://prometheus:9090`; model containers and Postgres are unchanged. (you)
+9. Health checks use HTTPS with the CA: Python urllib with the CA file (gateway, control plane); `promtool check healthy` (Prometheus); `curl --cacert` (Grafana). (suggestion)
+10. New setup line: `export PLATFORM_URL="https://127.0.0.1:8080" PLATFORM_CA_FILE="/home/hp_13/offserve/certs/ca.crt"; alias platform='uv run --project cli platform'` (real path filled in). (you)
+11. CLI: trusts PLATFORM_CA_FILE if set, otherwise the system store; refuses http with "PLATFORM_URL must start with https://"; an untrusted certificate gives "the control plane's certificate is not trusted; set PLATFORM_CA_FILE to certs/ca.crt"; no option to skip the check. (you)
+12. After the upgrade the user runs `platform login` once; a saved login made for http is never sent to the https address. (suggestion)
+13. smoke.sh, monitoring.sh, egress.sh and dev.sh's wait loop use https with `curl --cacert certs/ca.crt`. egress.sh's probe mounts ca.crt read-only. (you)
+14. examples/chat.py passes the OpenAI SDK an httpx client trusting `OFFSERVE_CA_FILE` (default certs/ca.crt). Its default URL becomes `https://localhost:8000/v1`. (you)
+15. Prometheus scrapes with `scheme: https` and `tls_config ca_file /etc/offserve/certs/ca.crt`. Grafana reaches `https://prometheus:9090` and trusts the CA. (you)
+16. Gateway → control plane and control plane → gateway (metrics) use HTTPS, trust only certs/ca.crt, and check the name. (you)
+17. A config check fails on `-k`, `--insecure`, `verify=False`, `insecure_skip_verify` or `CERT_NONE` anywhere. (you)
+18. up renews a leaf with fewer than 30 days left, or whose names mismatch: "Renewed the TLS certificate of gateway (it had 21 days left); restarted gateway". It warns when the CA has fewer than 180 days left: "the local CA expires on DATE; run ./dev.sh rotate ca". (you; 30 days: suggestion)
+19. `./dev.sh certs` prints names and expiry dates, never a key. (suggestion)
+20. `./dev.sh rotate tls` makes new leaf keys and certs with the same CA and restarts the 4 services. It is part of `rotate all`. (you)
+21. `./dev.sh rotate ca` makes a new CA and all leaves, restarts the 4 services, and reminds the user to re-import into Windows. It is not part of `rotate all`. Step 5's no-lockout rules apply (.new first), and it is audited as secrets.rotate with target tls or ca. (you)
+22. Restarts cut chats for a few seconds. (suggestion)
+23. One `./dev.sh up` upgrades an install; data, users, keys and models are kept; `up --no-build` stays offline. (you)
+24. up prints the Windows command `certutil -user -addstore Root \\wsl$\...\certs\ca.crt`. dev.sh never changes a trust store itself. (suggestion)
+25. Known limits: model containers and Postgres stay plain on internal networks; ca.key has no passphrase; there is no revocation list; Firefox has its own trust store; mark fixed: "logins and passwords travel as plain HTTP" and "No HTTPS". (you)
+26. Trivy image `aquasec/trivy:0.77.0` (released 2026-12-01), pinned by digest `sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36` (amd64 image sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c); a 67.0 MB download, about 170 MB on disk (an estimate, to be confirmed after the pull). It is pulled only by `./dev.sh scan --update-db`. (you)
+27. The database `ghcr.io/aquasecurity/trivy-db:2` is a 154.7 MB download, roughly 1 GB unpacked (an estimate). It goes into the volume `offserve_trivy-cache`. This is the only network step. (you)
+28. `./dev.sh scan` runs Trivy offline: `--network none --skip-db-update --offline-scan`. It prints the database date and warns if the database is older than 7 days; it never blocks on age. With no database it stops: "no vulnerability database; run ./dev.sh scan --update-db once with internet". (you)
+29. Images are exported with `docker save` into a mode-700 temporary folder, mounted read-only, and deleted after the scan. Trivy never gets the Docker socket. (suggestion: the socket would give Trivy full control of Docker)
+30. Scanned: our three images (offserve-gateway, offserve-controlplane, offserve-migrate); the third-party images present on this machine (Postgres, Prometheus, Grafana, llama.cpp `ghcr.io/ggml-org/llama.cpp:server-b11977`, and `python:3.12.16-slim-bookworm`); vLLM `vllm/vllm-openai:v0.33.0` if present, otherwise "skipped (not on this machine)"; git-tracked files, for secrets. (you)
+31. Blocks (exit 1): in our images, CRITICAL or HIGH vulnerabilities that have a fixed version; any secret in our images or in git files. Everything else is report-only. (you)
+32. Exceptions go in `.trivyignore.yaml`. Each entry needs a reason (statement) and `expired_at` at most 90 days ahead. (suggestion)
+33. Output: a per-image summary table, and the JSON report in `reports/scan-YYYYMMDD-HHMM.json` (git-ignored). Secrets are shown masked. No new metrics. (you; no metrics: the label rules)
+34. Tests: dev.sh with stand-ins (creation, modes, names, lifetimes, name constraints, never overwritten, renewal, rotate tls/ca, setup line); unit tests against a real local TLS server (CLI, gateway route loader, control plane metrics reader: CA accepted, unknown CA and wrong name refused, http refused); config checks for rules 5, 7, 9, 15 and 17, and the scan's block/report decisions on fixture reports. (you)
+35. Live check: the user's upgrade with `./dev.sh up`, then `platform login`; `openssl s_client -verify_return_error` succeeds on the 4 ports with the CA and fails with another CA; plain HTTP fails; smoke, monitoring once, chat.py, a rollout and rollback with chats; `rotate tls` while chats run; `scan --update-db`, then a scan with Wi-Fi off (the user toggles Wi-Fi); no key in any log. (you)
+
+The user's answers: Q1, pull `aquasec/trivy:0.77.0` by its digest and download the database, and
+record the real sizes in `docs/inventory.md`. Q2, keep CRITICAL and HIGH with a fix, as in rule
+31. Q3, add a CI scan job with a fresh database, blocking on rule 31; cache the Trivy database
+between runs (keyed by date) to avoid 155 MB on every push, and also run it on a weekly
+schedule, so new vulnerabilities show up even when the code doesn't change.
+
+While building, the user also approved: Prometheus's health check uses `promtool check ready`
+instead of rule 9's `check healthy` (it still asks `/-/ready`, as Phase 3 requires); up refuses a
+`TLS_EXTRA_NAMES` entry that is not a host name or IPv4 address; and up stops with "run
+./dev.sh rotate ca" if the local CA has expired.
+
+After the live check, the user added (you):
+
+36. Known limits: our images inherit unfixed Debian 12 (bookworm) findings from the Python base image, and moving to a trixie-based image is a future option; the Postgres image's Debian snakeoil key (placeholder, unused, report-only); for 5 minutes after Prometheus restarts, old gateway series can make monitoring.sh's count check differ.
+37. When that count check fails, monitoring.sh prints a hint saying so.
+
+### What changed
+**Every address is HTTPS now.** After one `./dev.sh up`, the gateway is
+`https://localhost:8000/v1`, the control plane `https://127.0.0.1:8080`, Prometheus
+`https://127.0.0.1:9090` and Grafana `https://127.0.0.1:3000`. The ports are the same; a plain
+`http://` request fails. TLS (the encryption behind HTTPS) 1.2 or newer is required.
+
+**Where the certificates come from.** `./dev.sh init`, or `./dev.sh up` when something is
+missing, makes a local CA and one certificate per service with this machine's `openssl`, with
+no internet and no new image:
+
+- the CA's private key is `secrets/ca.key` (mode 600) and its certificate `certs/ca.crt`;
+- each service has `secrets/NAME_tls.key` and `certs/NAME.crt`;
+- the CA may only vouch for gateway, controlplane, prometheus, grafana, localhost, 127.0.0.1
+  and anything in the optional `TLS_EXTRA_NAMES` setting in `.env`;
+- the CA's key is used only by `./dev.sh`: no container ever sees it (the one service that
+  reads `secrets/` sees an empty file in its place), and git ignores `secrets/` and `certs/`.
+
+**What trusts what.** Nothing turns certificate checks off anywhere; a check fails the CI if
+anything tries (`curl -k`, `verify=False` and the like).
+
+- The CLI checks the control plane's certificate against `PLATFORM_CA_FILE`, refuses `http://`
+  addresses, and says "the control plane's certificate is not trusted; set PLATFORM_CA_FILE to
+  certs/ca.crt" when the check fails, before sending anything.
+- The gateway and the control plane call each other over HTTPS, trusting only `certs/ca.crt`.
+  Prometheus does the same when it reads their numbers, and Grafana when it reads Prometheus.
+- `smoke.sh`, `monitoring.sh`, `egress.sh`, the wait in `./dev.sh up` and `examples/chat.py`
+  all trust `certs/ca.crt` only.
+
+**The new terminal setup line**, printed by `./dev.sh up`:
+
+```bash
+export PLATFORM_URL="https://127.0.0.1:8080" PLATFORM_CA_FILE="/home/hp_13/offserve/certs/ca.crt"; alias platform='uv run --project cli platform'
+```
+
+A login saved before the upgrade was for the old `http://` address, so it is never used: the
+CLI says "not logged in to https://127.0.0.1:8080; run platform login". Log in once again.
+
+On WSL, `./dev.sh up` also prints the Windows command that makes browsers trust the CA
+(`certutil -user -addstore Root "\\wsl$\...\certs\ca.crt"`); `./dev.sh` never changes a trust
+store by itself.
+
+**Expiry and rotation.**
+
+- `./dev.sh certs` shows the CA and each certificate with their names and expiry dates.
+- `./dev.sh up` renews a certificate that has fewer than 30 days left, has the wrong names, or
+  no longer matches its key or the CA, then restarts that service and says so, for example
+  "Renewed the TLS certificate of gateway (it had 21 days left); restarted gateway". It warns
+  when the CA (5 years) has fewer than 180 days left.
+- `./dev.sh rotate tls` gives the four services new keys and certificates from the same CA.
+  `./dev.sh rotate all` now does it after the seven secrets.
+- `./dev.sh rotate ca` makes a new CA and new certificates; import the new `certs/ca.crt` into
+  Windows again.
+- Both make everything new first and change nothing if that fails. Both restart the four
+  services (chats pause for a few seconds) and are recorded in the audit log as
+  `secrets.rotate` with target `tls` or `ca`.
+
+**The scan.** `./dev.sh scan --update-db` (internet) downloads Trivy, pinned by its digest, and
+its vulnerability database. After that, `./dev.sh scan` works with no internet:
+
+- it saves each image to a private temporary folder and scans it there, with no network and no
+  access to Docker itself;
+- it scans our three images, the other images we use that are on this machine (others are
+  shown as "skipped (not on this machine)"), and the files git tracks (for secrets);
+- it prints a table per image, saves a JSON report in `reports/`, and exits 1 only if one of
+  our images has a CRITICAL or HIGH vulnerability with a fix available, or a secret turns up
+  in our images or in git files;
+- it warns when the database is more than 7 days old;
+- exceptions go in `.trivyignore.yaml`, each with a reason and an end date at most 90 days
+  ahead.
+
+CI runs the same scan on every push and every Monday, with a fresh database that is kept for
+the day.
+
+The first scan (2026-12-23) blocked nothing. Our three images show the same findings as their
+Python base image (2 CRITICAL and 87 HIGH, none with a fix yet), and the Postgres image holds
+Debian's unused placeholder key, which is only reported.
+
+**monitoring.sh after a restart.** For 5 minutes after Prometheus restarts it still shows the
+gateway's numbers from before, so the check "gateway_requests_total matches /metrics" can fail
+right after `./dev.sh up` or a rotation. When it does, monitoring.sh now adds a line: wait 5
+minutes and run it again.
+
+### Files changed
+- `dev.sh`: makes, checks and renews the CA and certificates; adds `certs`, `rotate tls`,
+  `rotate ca` and `scan`; waits over HTTPS and prints the new addresses, setup line and Windows
+  command.
+- `deploy/compose/compose.yaml`: the four services serve HTTPS with their own certificate and
+  key, call each other over HTTPS trusting the CA, mount `certs/` read-only, and check their
+  health over HTTPS; the secrets service copies each TLS key and sees an empty file in place
+  of the CA's key.
+- `deploy/compose/prometheus/prometheus.yml`: Prometheus reads both pages over HTTPS, trusting
+  only the CA.
+- `deploy/compose/prometheus/web.yml`: new; makes Prometheus serve HTTPS.
+- `deploy/compose/prometheus/promtool.yml`: new; lets Prometheus's health check trust the CA.
+- `deploy/compose/grafana/provisioning/datasources/prometheus.yaml`: Grafana reaches
+  Prometheus over HTTPS, trusting the CA.
+- `deploy/scan/evaluate.py`: new; decides what the scan blocks, prints the table, writes the
+  report, and checks the exceptions file.
+- `.trivyignore.yaml`: new; the (empty) list of scan exceptions, with how to add one.
+- `.gitignore`: ignores `certs/`, `reports/` and CI's copy of the scan database.
+- `.env.example`: documents `TLS_EXTRA_NAMES`, the new key files, and the https address for a
+  changed port.
+- `gateway/src/gateway/core/config.py`, `gateway/src/gateway/main.py`,
+  `gateway/src/gateway/features/routing/repository.py`: the gateway reads the model list over
+  HTTPS, trusting only the CA file it is given.
+- `controlplane/src/controlplane/core/tls.py`: new; builds "trust only this CA" for HTTPS calls.
+- `controlplane/src/controlplane/core/config.py`, `controlplane/src/controlplane/main.py`: the
+  control plane reads the gateway's numbers over HTTPS, trusting only the CA.
+- `controlplane/src/controlplane/features/audit/rotation.py`: records `tls` and `ca` rotations.
+- `cli/src/platform_cli/core/config.py`, `cli/src/platform_cli/core/client.py`: the CLI uses
+  HTTPS only, trusts `PLATFORM_CA_FILE`, and explains an untrusted certificate.
+- `examples/chat.py`: uses HTTPS and trusts the local CA.
+- `tests/e2e/smoke.sh`, `tests/e2e/monitoring.sh`, `tests/e2e/egress.sh`: use HTTPS and trust
+  only the local CA; monitoring.sh also prints the 5-minute hint when its count check fails.
+- `tests/e2e/tls-config.sh`: new; checks certificate creation, names, lifetimes, renewal,
+  rotation, the Compose and Prometheus and Grafana settings, and that nothing turns checks off.
+- `tests/e2e/scan-config.sh`: new; checks what the scan blocks, the exceptions file, how Trivy
+  is run offline, and the CI job.
+- `tests/e2e/secrets-config.sh`, `tests/e2e/hardening-config.sh`,
+  `tests/e2e/monitoring-config.sh`, `tests/e2e/users-config.sh`, `tests/e2e/dev-up-no-build.sh`:
+  expect the HTTPS addresses, the new setup line, the TLS keys and `rotate all` ending with tls;
+  monitoring-config.sh also checks that monitoring.sh prints the 5-minute hint on failure.
+- `cli/tests/test_https.py`, `gateway/tests/test_https.py`,
+  `controlplane/tests/core/test_https.py` and a `tls_helpers.py` beside each: new; test against
+  a real local HTTPS server with throwaway certificates.
+- `cli/tests/conftest.py`, `cli/tests/features/keys/test_commands.py`,
+  `cli/tests/features/users/test_commands.py`: use https addresses.
+- `controlplane/tests/core/test_rotation_support.py`: checks that tls and ca rotations are
+  recorded.
+- `.github/workflows/ci.yaml`: runs the two new checks, adds the scan job with a daily database
+  cache, and runs every Monday too.
+- `docs/known-limits.md`: marks plain-HTTP logins and "no HTTPS" fixed; adds the new limits
+  (plain model and database connections, no passphrase on the CA key, no revocation, Firefox,
+  renewal only by `up`, `TLS_EXTRA_NAMES` needs a new CA, scan database age and scope, the
+  Debian 12 findings in our images, the Postgres placeholder key, and monitoring.sh right after
+  a Prometheus restart).
+- `docs/inventory.md`: records the Trivy image and database with their real sizes, and how long
+  a scan took.
+- `docs/phase-1.md`, `docs/phase-2.md`: show the https setup line.
+
+---
+
 ## Secret files, rotation, and locked-down containers (Phase 5, step 5)
 
 **Date and time:** 2026-12-23 13:55 IST

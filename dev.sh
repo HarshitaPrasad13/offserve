@@ -4,9 +4,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-GATEWAY_URL="http://localhost:8000"
-PROMETHEUS_URL="http://127.0.0.1:9090"
-GRAFANA_URL="http://127.0.0.1:3000"
+# HTTPS only (Phase 5 step 6), with certificates from the local CA in certs/.
+GATEWAY_URL="https://localhost:8000"
+PROMETHEUS_URL="https://127.0.0.1:9090"
+GRAFANA_URL="https://127.0.0.1:3000"
 WAIT_SECONDS=180
 # Every model container the control plane starts carries this label.
 MODEL_LABEL="offserve.managed=true"
@@ -21,6 +22,33 @@ SECRETS=(postgres_password gateway_db_password controlplane_db_password admin_to
 declare -A DB_ROLE=([postgres_password]=offserve [gateway_db_password]=offserve_gateway
   [controlplane_db_password]=offserve_controlplane)
 
+# HTTPS with a local CA (Phase 5 step 6). The CA's key is secrets/ca.key and its certificate
+# certs/ca.crt. Each service below has a key, secrets/NAME_tls.key, and a certificate signed by
+# the CA, certs/NAME.crt. certs/ holds nothing secret (git ignores it all the same).
+TLS_SERVICES=(gateway controlplane prometheus grafana)
+CA_DAYS=1826
+LEAF_DAYS=365
+# up renews a certificate with fewer days left than this, and warns about the CA below
+# CA_WARN_DAYS.
+RENEW_DAYS=30
+CA_WARN_DAYS=180
+# Set by ensure_tls: the services whose certificate it replaced, and why.
+RENEWED=()
+declare -A RENEW_REASON=()
+# TLS_EXTRA_NAMES from .env (read_extra_names): more names for the certificates.
+EXTRA_NAMES=()
+
+# The image and secret scan (Phase 5 step 6). Trivy, pinned by its digest; its vulnerability
+# database lives in the volume offserve_trivy-cache (or the folder TRIVY_CACHE_DIR, for CI).
+TRIVY_IMAGE="aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db:2"
+DB_WARN_DAYS=7
+# Ours (a fixable CRITICAL or HIGH blocks), then the others we run (only reported), when
+# they are on this machine.
+SCAN_OURS=(offserve-gateway:latest offserve-controlplane:latest offserve-migrate:latest)
+SCAN_THIRD_PARTY=(postgres:17.11-bookworm prom/prometheus:v3.17.0 grafana/grafana:13.4.0
+  ghcr.io/ggml-org/llama.cpp:server-b11977 python:3.12.16-slim-bookworm vllm/vllm-openai:v0.33.0)
+
 usage() {
   cat <<EOF
 Usage: ./dev.sh <command>
@@ -33,7 +61,16 @@ Usage: ./dev.sh <command>
   reset-admin NAME [--password-stdin]
                   set a new password for an admin who forgot theirs
   rotate NAME     give one secret a new random value and restart what uses it
-  rotate all      the same for all seven, one after the other
+  rotate tls      new TLS keys and certificates (same CA) for gateway, controlplane,
+                  prometheus and grafana, and restart them
+  rotate ca       a new local CA and new certificates; import certs/ca.crt again
+                  wherever you trusted the old one
+  rotate all      the seven secrets, then tls, one after the other (never the CA)
+  certs           show the local CA and each certificate: names and expiry dates
+  scan            scan our images, the other images we run and the git files
+                  (offline; exits 1 if something blocks)
+  scan --update-db
+                  download the scanner and its vulnerability database first (internet)
 
 Secrets (files in secrets/): ${SECRETS[*]}
 EOF
@@ -99,6 +136,7 @@ MODELS_DIR=$HOME/models
 EOF
   echo "Created .env (MODELS_DIR=$HOME/models; edit it if your model folder is elsewhere)."
   echo "Created secrets/ with ${#SECRETS[@]} random secrets (read one with: cat secrets/NAME)."
+  ensure_tls
 }
 
 # env_value NAME: NAME's value in .env (its first line), without surrounding quotes.
@@ -188,6 +226,296 @@ ensure_secret_files() {
   done
 }
 
+# ---- HTTPS with a local CA (Phase 5 step 6) ----
+# Made here with this machine's openssl: no image, no network. A private key is never printed.
+
+is_ipv4() {
+  local part
+  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  IFS=. read -ra parts <<<"$1"
+  for part in "${parts[@]}"; do ((10#$part <= 255)) || return 1; done
+}
+
+# TLS_EXTRA_NAMES (optional, in .env): host names and IPv4 addresses, separated by commas,
+# that the certificates should cover as well (to reach the stack from another machine).
+read_extra_names() {
+  local value entry
+  EXTRA_NAMES=()
+  [[ -f .env ]] || return 0
+  value="$(env_value TLS_EXTRA_NAMES)"
+  IFS=, read -ra entries <<<"$value"
+  for entry in "${entries[@]}"; do
+    entry="${entry//[[:space:]]/}"
+    [[ -n "$entry" ]] || continue
+    if ! is_ipv4 "$entry" &&
+      ! [[ "$entry" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+      echo "error: TLS_EXTRA_NAMES: \"$entry\" is not a host name or an IPv4 address" >&2
+      exit 1
+    fi
+    EXTRA_NAMES+=("$entry")
+  done
+}
+
+# The names a new CA may sign: the four services, localhost, 127.0.0.1 and TLS_EXTRA_NAMES.
+ca_constraints() {
+  local out="" name
+  for name in "${TLS_SERVICES[@]}" localhost; do out+="${out:+,}permitted;DNS:$name"; done
+  out+=",permitted;IP:127.0.0.1/255.255.255.255"
+  for name in "${EXTRA_NAMES[@]}"; do
+    if is_ipv4 "$name"; then
+      out+=",permitted;IP:$name/255.255.255.255"
+    else
+      out+=",permitted;DNS:$name"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+# leaf_san SERVICE: the names its certificate covers, in openssl's form.
+leaf_san() {
+  local out="DNS:$1,DNS:localhost" name
+  for name in "${EXTRA_NAMES[@]}"; do
+    if ! is_ipv4 "$name"; then out+=",DNS:$name"; fi
+  done
+  out+=",IP:127.0.0.1"
+  for name in "${EXTRA_NAMES[@]}"; do
+    if is_ipv4 "$name"; then out+=",IP:$name"; fi
+  done
+  printf '%s' "$out"
+}
+
+# cert_names FILE: the names in a certificate as "DNS:x IP:y", sorted.
+cert_names() {
+  openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr ',' '\n' |
+    sed -e 's/^ *//' -e 's/IP Address:/IP:/' | grep . | sort | paste -sd' ' || true
+}
+
+# ca_allows NAME: whether the local CA may sign a certificate for NAME.
+ca_allows() {
+  local wanted="DNS:$1"
+  if is_ipv4 "$1"; then wanted="IP:$1/255.255.255.255"; fi
+  openssl x509 -in certs/ca.crt -noout -ext nameConstraints 2>/dev/null | sed 's/^ *//' |
+    grep -qxF -- "$wanted"
+}
+
+# end_date FILE and days_left FILE: when a certificate ends (YYYY-MM-DD, UTC) and how many
+# days are left until then (rounded).
+end_epoch() { date -u -d "$(openssl x509 -in "$1" -noout -enddate | cut -d= -f2)" +%s; }
+end_date() { date -u -d "@$(end_epoch "$1")" +%F; }
+days_left() { echo $((($(end_epoch "$1") - $(date -u +%s) + 43200) / 86400)); }
+
+# tls_config FILE SAN: an openssl config for the CA and for certificates with names SAN.
+tls_config() {
+  cat >"$1" <<EOF
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = offserve local CA
+[ca_ext]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+nameConstraints = critical,$(ca_constraints)
+[leaf_ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = $2
+EOF
+}
+
+# new_key FILE: a new P-256 private key, mode 600.
+new_key() {
+  (
+    umask 077
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null
+  )
+}
+
+# make_ca KEY CRT: a new CA (5 years, CA-only, limited to our names).
+make_ca() {
+  local work
+  work="$(mktemp -d)"
+  tls_config "$work/openssl.cnf" "DNS:localhost"
+  new_key "$1" &&
+    openssl req -x509 -new -key "$1" -sha256 -days "$CA_DAYS" -config "$work/openssl.cnf" \
+      -extensions ca_ext -out "$2" 2>/dev/null &&
+    chmod 644 "$2"
+  local code=$?
+  rm -rf "$work"
+  return $code
+}
+
+# make_leaf SERVICE CA_KEY CA_CRT KEY CRT: a new key and a certificate for SERVICE (1 year),
+# signed by the CA, checked before it is used.
+make_leaf() {
+  local work code
+  work="$(mktemp -d)"
+  tls_config "$work/openssl.cnf" "$(leaf_san "$1")"
+  new_key "$4" &&
+    openssl req -new -key "$4" -subj "/CN=$1" -config "$work/openssl.cnf" -out "$work/csr" 2>/dev/null &&
+    openssl x509 -req -in "$work/csr" -CA "$3" -CAkey "$2" -days "$LEAF_DAYS" -sha256 \
+      -set_serial "0x$(openssl rand -hex 16)" -extfile "$work/openssl.cnf" -extensions leaf_ext \
+      -out "$5" 2>/dev/null &&
+    chmod 644 "$5" &&
+    openssl verify -CAfile "$3" "$5" >/dev/null 2>&1
+  code=$?
+  rm -rf "$work"
+  return $code
+}
+
+# leaf_problem SERVICE: why its key and certificate must be replaced, or nothing.
+leaf_problem() {
+  local key="secrets/$1_tls.key" crt="certs/$1.crt" left
+  if [[ ! -s "$key" || ! -s "$crt" ]]; then
+    echo "it was missing"
+  elif ! openssl x509 -in "$crt" -noout -checkend $((RENEW_DAYS * 86400)) >/dev/null 2>&1; then
+    left="$(days_left "$crt" 2>/dev/null || echo 0)"
+    if ((left > 0)); then echo "it had $left days left"; else echo "it had expired"; fi
+  elif ! openssl verify -CAfile certs/ca.crt "$crt" >/dev/null 2>&1; then
+    echo "it was not signed by the local CA"
+  elif [[ "$(openssl pkey -in "$key" -pubout 2>/dev/null)" != "$(openssl x509 -in "$crt" -noout -pubkey 2>/dev/null)" ]]; then
+    echo "its key did not match"
+  elif [[ "$(cert_names "$crt")" != "$(leaf_san "$1" | tr ',' '\n' | sort | paste -sd' ')" ]]; then
+    echo "its names changed"
+  fi
+}
+
+ca_key_matches() {
+  [[ "$(openssl pkey -in secrets/ca.key -pubout 2>/dev/null)" == \
+    "$(openssl x509 -in certs/ca.crt -noout -pubkey 2>/dev/null)" ]]
+}
+
+# remove_new_tls_files: what a rotation stopped half way left behind. What is in use stays.
+remove_new_tls_files() {
+  local name
+  rm -f secrets/ca.key.new certs/ca.crt.new
+  for name in "${TLS_SERVICES[@]}"; do rm -f "secrets/${name}_tls.key.new" "certs/$name.crt.new"; done
+}
+
+# Rules 1, 4 and 18: make the CA and certificates if they are missing; replace a certificate
+# that is missing, ends within RENEW_DAYS, has the wrong names or does not match the CA or its
+# key. A CA or certificate that is still good is never touched.
+ensure_tls() {
+  local name reason created=0 missing=()
+  read_extra_names
+  mkdir -p secrets certs
+  chmod 700 secrets
+  chmod 755 certs
+  remove_new_tls_files
+  if [[ ! -s secrets/ca.key || ! -s certs/ca.crt ]] || ! ca_key_matches; then
+    if ! make_ca secrets/ca.key.new certs/ca.crt.new; then
+      remove_new_tls_files
+      echo "error: could not make the local CA (openssl failed)" >&2
+      exit 1
+    fi
+    mv -f secrets/ca.key.new secrets/ca.key
+    mv -f certs/ca.crt.new certs/ca.crt
+    created=1
+  else
+    if ! openssl x509 -in certs/ca.crt -noout -checkend 0 >/dev/null 2>&1; then
+      echo "error: the local CA expired on $(end_date certs/ca.crt); run ./dev.sh rotate ca" >&2
+      exit 1
+    fi
+    for name in "${EXTRA_NAMES[@]}"; do
+      ca_allows "$name" || missing+=("$name")
+    done
+    if ((${#missing[@]})); then
+      local list
+      list="$(printf '%s, ' "${missing[@]}")"
+      echo "error: the local CA does not allow ${list%, } (from TLS_EXTRA_NAMES); run ./dev.sh rotate ca" >&2
+      exit 1
+    fi
+  fi
+  for name in "${TLS_SERVICES[@]}"; do
+    reason="$(leaf_problem "$name")"
+    [[ -n "$reason" ]] || continue
+    if ! make_leaf "$name" secrets/ca.key certs/ca.crt "secrets/${name}_tls.key.new" "certs/$name.crt.new"; then
+      remove_new_tls_files
+      echo "error: could not make the TLS certificate of $name (openssl failed)" >&2
+      exit 1
+    fi
+    mv -f "secrets/${name}_tls.key.new" "secrets/${name}_tls.key"
+    mv -f "certs/$name.crt.new" "certs/$name.crt"
+    RENEWED+=("$name")
+    # With a new CA every certificate is new; the "Created" line below says so once.
+    if ((created == 0)); then RENEW_REASON[$name]="$reason"; fi
+  done
+  if ((created)); then
+    echo "Created a local CA and TLS certificates for gateway, controlplane, prometheus and grafana (certificates in certs/, keys in secrets/)."
+  fi
+  if ! openssl x509 -in certs/ca.crt -noout -checkend $((CA_WARN_DAYS * 86400)) >/dev/null 2>&1; then
+    echo "warning: the local CA expires on $(end_date certs/ca.crt); run ./dev.sh rotate ca" >&2
+  fi
+}
+
+# Rules 20 and 21: new keys and certificates for the four services (with a new CA if the
+# argument is "ca"). Everything new is made as .new files and checked first; if anything
+# fails they are deleted and nothing has changed.
+rotate_certificates() {
+  local name ca_key=secrets/ca.key ca_crt=certs/ca.crt ok=1
+  remove_new_tls_files
+  if [[ "$1" == ca ]]; then
+    ca_key=secrets/ca.key.new
+    ca_crt=certs/ca.crt.new
+    make_ca "$ca_key" "$ca_crt" || ok=0
+  fi
+  for name in "${TLS_SERVICES[@]}"; do
+    ((ok)) || break
+    make_leaf "$name" "$ca_key" "$ca_crt" "secrets/${name}_tls.key.new" "certs/$name.crt.new" || ok=0
+  done
+  if ((ok == 0)); then
+    remove_new_tls_files
+    echo "error: could not make the new certificates; nothing was changed" >&2
+    exit 1
+  fi
+  if [[ "$1" == ca ]]; then
+    mv -f secrets/ca.key.new secrets/ca.key
+    mv -f certs/ca.crt.new certs/ca.crt
+  fi
+  for name in "${TLS_SERVICES[@]}"; do
+    mv -f "secrets/${name}_tls.key.new" "secrets/${name}_tls.key"
+    mv -f "certs/$name.crt.new" "certs/$name.crt"
+  done
+}
+
+# Rule 24: how to trust the CA in Windows (browsers). dev.sh never changes a trust store.
+print_trust_hint() {
+  if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
+    local winpath="\\\\wsl\$\\${WSL_DISTRO_NAME}${PWD//\//\\}\\certs\\ca.crt"
+    cat <<EOF
+Trust the local CA in Windows browsers (once; in PowerShell or cmd on Windows):
+  certutil -user -addstore Root "$winpath"
+EOF
+  else
+    echo "Trust the local CA in your browser: import $PWD/certs/ca.crt as a trusted root."
+  fi
+}
+
+cmd_certs() {
+  local name allowed
+  if [[ ! -s certs/ca.crt ]]; then
+    echo "No local CA yet: ./dev.sh init or ./dev.sh up makes one." >&2
+    exit 1
+  fi
+  allowed="$(openssl x509 -in certs/ca.crt -noout -ext nameConstraints | sed -n '/Permitted:/,$p' |
+    tail -n +2 | sed -e 's/^ *//' -e 's/^DNS://' -e 's/^IP://' -e 's|/255.255.255.255$||' | paste -sd, | sed 's/,/, /g')"
+  echo "local CA (certs/ca.crt): expires $(end_date certs/ca.crt) ($(days_left certs/ca.crt) days left); may sign $allowed"
+  for name in "${TLS_SERVICES[@]}"; do
+    if [[ ! -s "certs/$name.crt" ]]; then
+      echo "$name: no certificate yet (./dev.sh up makes one)"
+      continue
+    fi
+    echo "$name (certs/$name.crt): expires $(end_date "certs/$name.crt") ($(days_left "certs/$name.crt") days left); names $(
+      openssl x509 -in "certs/$name.crt" -noout -ext subjectAltName | tail -n +2 |
+        sed -e 's/^ *//' -e 's/DNS://g' -e 's/IP Address://g'
+    )"
+  done
+}
+
 # compose without its progress lines ("Container ... Started"), for the steps of rotate.
 qcompose() { compose --progress quiet "$@"; }
 
@@ -240,6 +568,11 @@ restart_for() {
     # Grafana sets its admin password only when it creates its database: a new container.
     grafana_admin_password)
       qcompose up -d --no-deps --force-recreate grafana >/dev/null 2>&1 && RESTARTED="restarted grafana"
+      ;;
+    # New certificates: the four HTTPS services read theirs when they start.
+    tls | ca)
+      qcompose restart "${TLS_SERVICES[@]}" >/dev/null &&
+        RESTARTED="restarted gateway, controlplane, prometheus and grafana"
       ;;
   esac
 }
@@ -302,12 +635,20 @@ cmd_up() {
   move_env_secrets
   check_permissions
   ensure_secret_files
+  ensure_tls
   if ((NO_BUILD)); then
     require_images
   fi
   if compgen -G "secrets/*.new" >/dev/null; then
     finish_interrupted_rotations
   fi
+  # A service already running with a certificate that was just replaced keeps the old one
+  # until it restarts. Note which container runs now; up may recreate it anyway.
+  local name
+  declare -A running=()
+  for name in "${RENEWED[@]}"; do
+    running[$name]="$(DOCKER_GID=0 compose ps -q "$name" 2>/dev/null || true)"
+  done
   # --remove-orphans: the prometheus-token service of Phase 5 step 3 is gone (rule 11).
   if ((NO_BUILD)); then
     compose up -d --no-build --pull never --remove-orphans
@@ -316,10 +657,17 @@ cmd_up() {
   fi
   # Its volume, which held a copy of the metrics token, is not used any more.
   docker volume rm offserve_promsecrets >/dev/null 2>&1 || true
+  for name in "${RENEWED[@]}"; do
+    if [[ -n "${running[$name]}" && "${running[$name]}" == "$(DOCKER_GID=0 compose ps -q "$name" 2>/dev/null || true)" ]]; then
+      compose restart "$name" >/dev/null 2>&1 || true
+    fi
+    [[ -n "${running[$name]}" && -n "${RENEW_REASON[$name]:-}" ]] || continue
+    echo "Renewed the TLS certificate of $name (${RENEW_REASON[$name]}); restarted $name"
+  done
 
-  local port controlplane_url
+  local port controlplane_url cacert="$PWD/certs/ca.crt"
   port="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
-  controlplane_url="http://127.0.0.1:${port:-8080}"
+  controlplane_url="https://127.0.0.1:${port:-8080}"
 
   echo "Waiting for the gateway, the control plane, Prometheus and Grafana (up to $((WAIT_SECONDS / 60)) min)..."
   local start=$SECONDS gateway controlplane prometheus grafana
@@ -328,10 +676,11 @@ cmd_up() {
     controlplane="starting"
     prometheus="starting"
     grafana="starting"
-    curl -fs -o /dev/null --max-time 3 "$GATEWAY_URL/healthz" && gateway="ok"
-    curl -fs -o /dev/null --max-time 3 "$controlplane_url/healthz" && controlplane="ok"
-    curl -fs -o /dev/null --max-time 3 "$PROMETHEUS_URL/-/ready" && prometheus="ok"
-    curl -fs -o /dev/null --max-time 3 "$GRAFANA_URL/api/health" && grafana="ok"
+    # Over HTTPS, trusting only the local CA (never -k).
+    curl -fs --cacert "$cacert" -o /dev/null --max-time 3 "$GATEWAY_URL/healthz" && gateway="ok"
+    curl -fs --cacert "$cacert" -o /dev/null --max-time 3 "$controlplane_url/healthz" && controlplane="ok"
+    curl -fs --cacert "$cacert" -o /dev/null --max-time 3 "$PROMETHEUS_URL/-/ready" && prometheus="ok"
+    curl -fs --cacert "$cacert" -o /dev/null --max-time 3 "$GRAFANA_URL/api/health" && grafana="ok"
     if [[ "$gateway" == "ok" && "$controlplane" == "ok" && "$prometheus" == "ok" &&
       "$grafana" == "ok" ]]; then
       break
@@ -360,8 +709,8 @@ offserve is up.
   Grafana:              $GRAFANA_URL (this machine only; user admin,
                         password: cat secrets/grafana_admin_password)
 
-Use the CLI:
-  export PLATFORM_URL="$controlplane_url"; alias platform='uv run --project cli platform'
+Use the CLI (HTTPS, trusting the local CA in certs/):
+  export PLATFORM_URL="$controlplane_url" PLATFORM_CA_FILE="$cacert"; alias platform='uv run --project cli platform'
 
 The first time only, create the first admin (asks for a username and a password):
   platform admin init --admin-token-file secrets/admin_token
@@ -380,7 +729,9 @@ Create a team and an API key for it:
 
 Then try it:
   OFFSERVE_API_KEY=<key> uv run examples/chat.py
+
 EOF
+  print_trust_hint
 }
 
 cmd_down() {
@@ -448,21 +799,39 @@ cmd_rotate() {
     exit 1
   fi
   if [[ "$1" == all ]]; then
-    names=("${SECRETS[@]}")
-  elif [[ " ${SECRETS[*]} " == *" $1 "* ]]; then
+    names=("${SECRETS[@]}" tls)
+  elif [[ " ${SECRETS[*]} tls ca " == *" $1 "* ]]; then
     names=("$1")
   else
-    echo "error: unknown secret $1 (one of: ${SECRETS[*]}, or all)" >&2
+    echo "error: unknown secret $1 (one of: ${SECRETS[*]}, tls, ca, or all)" >&2
     exit 1
   fi
   require_env
   move_env_secrets
   check_permissions
   ensure_secret_files "${names[@]}"
+  # A new CA replaces everything, so it needs no working CA (and may add TLS_EXTRA_NAMES).
+  if [[ "${names[*]}" == ca ]]; then
+    read_extra_names
+  else
+    ensure_tls
+  fi
   DOCKER_GID="${DOCKER_GID:-$(docker_socket_group)}"
   export DOCKER_GID
   finish_interrupted_rotations
   for name in "${names[@]}"; do
+    if [[ "$name" == tls || "$name" == ca ]]; then
+      rotate_certificates "$name"
+      refresh_copies
+      restart_for "$name"
+      echo "Rotated $name; $RESTARTED"
+      if [[ "$name" == ca ]]; then
+        echo "The local CA is new: import certs/ca.crt again wherever you trusted the old one."
+        print_trust_hint
+      fi
+      record_rotation "$name" || audit_failed=1
+      continue
+    fi
     write_secret "$name.new" "$(random_secret)"
     if [[ -n "${DB_ROLE[$name]:-}" ]]; then
       ensure_postgres
@@ -477,15 +846,130 @@ cmd_rotate() {
     restart_for "$name"
     rm -f "secrets/$name.new"
     echo "Rotated $name; $RESTARTED"
-    # Rule 16: who did it (their login name on this machine), and which secret; never the value.
-    ensure_postgres
-    if ! qcompose run --rm --no-deps -T -e OFFSERVE_ROTATED_BY="$(id -un)" controlplane \
-      python -m controlplane.features.audit.rotation "$name" >/dev/null; then
-      echo "warning: the rotation of $name could not be recorded in the audit log" >&2
-      audit_failed=1
-    fi
+    record_rotation "$name" || audit_failed=1
   done
   ((audit_failed == 0)) || exit 1
+}
+
+# Rule 16: who did it (their login name on this machine), and which secret; never the value.
+record_rotation() {
+  ensure_postgres
+  if ! qcompose run --rm --no-deps -T -e OFFSERVE_ROTATED_BY="$(id -un)" controlplane \
+    python -m controlplane.features.audit.rotation "$1" >/dev/null; then
+    echo "warning: the rotation of $1 could not be recorded in the audit log" >&2
+    return 1
+  fi
+}
+
+# ---- the image and secret scan (Phase 5 step 6, rules 26 to 33) ----
+# Trivy runs offline (no network, no database update), never gets the Docker socket, and reads
+# each image from a `docker save` file in a private temporary folder, mounted read-only.
+cmd_scan() {
+  local update=0 image n=0 updated age work
+  while (($#)); do
+    case "$1" in
+      --update-db) update=1 ;;
+      *)
+        usage >&2
+        exit 1
+        ;;
+    esac
+    shift
+  done
+  # Rule 32: every exception needs a reason and an end date at most 90 days ahead.
+  python3 deploy/scan/evaluate.py check-ignore .trivyignore.yaml || exit 1
+
+  local cache=offserve_trivy-cache
+  if [[ -n "${TRIVY_CACHE_DIR:-}" ]]; then
+    mkdir -p "$TRIVY_CACHE_DIR"
+    cache="$(cd "$TRIVY_CACHE_DIR" && pwd)"
+  fi
+  if ((update)); then
+    # Rules 26 and 27: the only steps that use the internet. Trivy skips the download if its
+    # database is less than a day old. The files are made readable for the offline runs.
+    if ! docker pull "$TRIVY_IMAGE"; then
+      echo "error: could not download the Trivy image; check the internet connection" >&2
+      exit 1
+    fi
+    echo "Updating the vulnerability database (about 155 MB to download; skipped if less than a day old)..."
+    if ! docker run --rm --pull never --security-opt no-new-privileges:true -v "$cache:/cache" \
+      --entrypoint /bin/sh "$TRIVY_IMAGE" -c \
+      "trivy --cache-dir /cache image --download-db-only --db-repository $TRIVY_DB_REPOSITORY --no-progress --quiet && chmod -R a+rX /cache"; then
+      echo "error: could not download the vulnerability database; check the internet connection" >&2
+      exit 1
+    fi
+  fi
+  if ! docker image inspect "$TRIVY_IMAGE" >/dev/null 2>&1; then
+    echo "error: the Trivy image is not on this machine; run ./dev.sh scan --update-db once with internet" >&2
+    exit 1
+  fi
+  local trivy=(docker run --rm --pull never --network none --user "$(id -u):$(id -g)" --read-only
+    --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true -e HOME=/tmp
+    -v "$cache:/cache:ro")
+
+  # Rule 28: the database's date; old is only a warning, none stops.
+  updated="$("${trivy[@]}" "$TRIVY_IMAGE" --cache-dir /cache version --format json 2>/dev/null |
+    python3 -c 'import json, sys; print((json.load(sys.stdin).get("VulnerabilityDB") or {}).get("UpdatedAt", ""))' 2>/dev/null || true)"
+  if [[ -z "$updated" ]]; then
+    echo "error: no vulnerability database; run ./dev.sh scan --update-db once with internet" >&2
+    exit 1
+  fi
+  age=$((($(date -u +%s) - $(date -u -d "$updated" +%s)) / 86400))
+  echo "Vulnerability database: ${updated:0:10} ($age days old)"
+  if ((age > DB_WARN_DAYS)); then
+    echo "warning: the vulnerability database is $age days old; run ./dev.sh scan --update-db with internet to refresh it" >&2
+  fi
+
+  for image in "${SCAN_OURS[@]}"; do
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+      echo "error: image $image is not on this machine; run ./dev.sh up first" >&2
+      exit 1
+    fi
+  done
+
+  work="$(mktemp -d)"
+  chmod 700 "$work"
+  # shellcheck disable=SC2064  # the folder's name is known now
+  trap "rm -rf '$work'" EXIT
+  local scan_args=(-v "$work:/scan:ro" -v "$PWD/.trivyignore.yaml:/config/.trivyignore.yaml:ro"
+    "$TRIVY_IMAGE" --cache-dir /cache)
+  local common=(--skip-db-update --skip-java-db-update --offline-scan --cache-backend memory
+    --ignorefile /config/.trivyignore.yaml --format json --quiet)
+  local targets=() skipped=() kind
+  for image in "${SCAN_OURS[@]}" "${SCAN_THIRD_PARTY[@]}"; do
+    kind=third-party
+    [[ " ${SCAN_OURS[*]} " == *" $image "* ]] && kind=ours
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+      echo "$image: skipped (not on this machine)"
+      skipped+=(--skipped "$image")
+      continue
+    fi
+    n=$((n + 1))
+    echo "Scanning $image..."
+    if ! docker save -o "$work/image.tar" "$image" ||
+      ! "${trivy[@]}" "${scan_args[@]}" image --input /scan/image.tar --scanners vuln,secret \
+        "${common[@]}" >"$work/report-$n.json"; then
+      echo "error: the scan of $image failed; see the message above" >&2
+      exit 1
+    fi
+    rm -f "$work/image.tar"
+    targets+=(--target "$kind" "$image" "$work/report-$n.json")
+  done
+
+  # Rule 30: the files git tracks (never .env, secrets/ or anything else git ignores).
+  echo "Scanning the git-tracked files for secrets..."
+  mkdir "$work/src"
+  git ls-files -z | tar --null --ignore-failed-read -T - -cf - 2>/dev/null | tar -xf - -C "$work/src"
+  if ! "${trivy[@]}" "${scan_args[@]}" fs /scan/src --scanners secret "${common[@]}" >"$work/report-git.json"; then
+    echo "error: the scan of the git-tracked files failed; see the message above" >&2
+    exit 1
+  fi
+  targets+=(--target git "git-tracked files" "$work/report-git.json")
+
+  # Rules 31 and 33: the table, the JSON report, and exit 1 if something blocks.
+  mkdir -p reports
+  python3 deploy/scan/evaluate.py report --out "reports/scan-$(date +%Y%m%d-%H%M).json" \
+    --database-date "$updated" "${targets[@]}" "${skipped[@]}"
 }
 
 case "${1:-}" in
@@ -495,6 +979,8 @@ case "${1:-}" in
   logs) shift; cmd_logs "$@" ;;
   reset-admin) shift; cmd_reset_admin "$@" ;;
   rotate) shift; cmd_rotate "$@" ;;
+  certs) cmd_certs ;;
+  scan) shift; cmd_scan "$@" ;;
   -h | --help | help | "") usage ;;
   *)
     usage >&2

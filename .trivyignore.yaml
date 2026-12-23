@@ -1,0 +1,16 @@
+# Exceptions for ./dev.sh scan (Phase 5 step 6, rule 32): findings Trivy should not report.
+# Each entry needs `statement` (why it is safe to ignore) and `expired_at` (a date at most 90
+# days ahead; after it, the finding is reported again). ./dev.sh scan refuses this file if an
+# entry lacks either. For example:
+#
+# vulnerabilities:
+#   - id: CVE-2026-12345
+#     statement: Only in the TIFF reader, which the gateway never loads.
+#     expired_at: 2027-03-01
+# secrets:
+#   - id: aws-access-key-id
+#     paths: ["docs/example.md"]
+#     statement: The documentation's well-known example key, not a real one.
+#     expired_at: 2027-03-01
+vulnerabilities: []
+secrets: []

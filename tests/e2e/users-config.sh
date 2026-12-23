@@ -55,7 +55,8 @@ devsh() {
 
 # ---- rule 27: what ./dev.sh up prints ----
 devsh "" up
-setup="export PLATFORM_URL=\"http://127.0.0.1:8099\"; alias platform='uv run --project cli platform'"
+# HTTPS with the local CA since Phase 5 step 6 (rule 10).
+setup="export PLATFORM_URL=\"https://127.0.0.1:8099\" PLATFORM_CA_FILE=\"$TMP/run/certs/ca.crt\"; alias platform='uv run --project cli platform'"
 if [[ "$CODE" == 0 && "$OUT" == *"$setup"* ]]; then
   pass "rule 27: up prints the one-line terminal setup"
 else

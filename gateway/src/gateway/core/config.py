@@ -10,7 +10,10 @@ class Settings(BaseSettings):
 
     database_url: str = ""
     # Where the gateway asks which models are deployed and where they run.
-    controlplane_url: str = "http://controlplane:8080"
+    controlplane_url: str = "https://controlplane:8080"
+    # The local CA's certificate (Phase 5 step 6). When set, the control plane's certificate
+    # must be signed by it; nothing else is trusted. Empty: the system's trust store.
+    ca_file: str = ""
     routes_refresh_seconds: float = 2
     # Sent with each route list request (Phase 5 step 3 rule 5).
     routes_token: SecretStr = Field(min_length=32)

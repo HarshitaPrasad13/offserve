@@ -37,7 +37,9 @@ def create_app(
         key_loader = postgres_key_loader(settings.database_url)
     if route_loader is None:
         route_loader = controlplane_route_loader(
-            settings.controlplane_url, settings.routes_token.get_secret_value()
+            settings.controlplane_url,
+            settings.routes_token.get_secret_value(),
+            ca_file=settings.ca_file,
         )
 
     @contextlib.asynccontextmanager

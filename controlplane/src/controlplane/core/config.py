@@ -73,7 +73,10 @@ class Settings(DatabaseSettings):
     # Rollouts (Phase 4 step 5). The eval gate's margin below the old version's score, and
     # where the gateway's /metrics page is (the canary checks read it directly).
     eval_gate_margin: float = Field(default=10.0, ge=0, le=100)
-    gateway_url: str = "http://gateway:8000"
+    gateway_url: str = "https://gateway:8000"
+    # The local CA's certificate (Phase 5 step 6). When set, the gateway's certificate must be
+    # signed by it; nothing else is trusted. Empty: the system's trust store.
+    ca_file: str = ""
 
     # Deployment manager. 0 turns the background loop off (tests drive it by hand).
     reconcile_interval_seconds: float = Field(default=5.0, ge=0)

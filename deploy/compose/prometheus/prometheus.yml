@@ -1,7 +1,8 @@
 # Prometheus config for the offserve stack. Prometheus reads each target's /metrics page every
-# 15 seconds over the Docker network. Both pages need METRICS_TOKEN (Phase 5 step 3). It is
-# never written here: the prometheus-token service copies it from .env into a file that only
-# Prometheus can read, and Prometheus reads that file at each scrape.
+# 15 seconds over the Docker network. Both pages need the metrics token (Phase 5 step 3). It
+# is never written here: the secrets service copies secrets/metrics_token into a file that
+# only Prometheus can read, and Prometheus reads that file at each scrape. Both are read over
+# HTTPS, trusting only the local CA and checking the name (Phase 5 step 6).
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
@@ -13,6 +14,9 @@ rule_files:
 scrape_configs:
   # The gateway: every request users make goes through it.
   - job_name: gateway
+    scheme: https
+    tls_config:
+      ca_file: /etc/offserve/certs/ca.crt
     authorization:
       credentials_file: /run/secrets/metrics_token
     static_configs:
@@ -20,6 +24,9 @@ scrape_configs:
 
   # The control plane: deployment states, restarts and its deployment loop (Phase 3 step 6).
   - job_name: controlplane
+    scheme: https
+    tls_config:
+      ca_file: /etc/offserve/certs/ca.crt
     authorization:
       credentials_file: /run/secrets/metrics_token
     static_configs:
