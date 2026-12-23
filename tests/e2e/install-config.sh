@@ -244,6 +244,18 @@ kill "$LISTENER" 2>/dev/null || true
 wait "$LISTENER" 2>/dev/null || true
 refused "rule 9: no Python 3.12 for the CLI" "3\.12" install --bundle "$T" --dir "$D" "${GOOD[@]}" \
   --python "$TMP/bin/python-3.11"
+# rule 9 (bug fix): a port whose last connections are still closing (TIME_WAIT, about a minute,
+# for example just after another install was removed) is free: Docker can listen on it. Here
+# 18030 had one connection, closed first by its server, which (like Docker's port proxy) set
+# SO_REUSEADDR; the next check (Python) stops it.
+python3 -c '
+import socket
+server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", 18030)); server.listen()
+client = socket.create_connection(("127.0.0.1", 18030))
+conn, _ = server.accept(); conn.close(); client.recv(1); client.close(); server.close()'
+refused "rule 9: a port just freed (connections still closing) counts as free" "3\.12" \
+  install --bundle "$T" --dir "$D" "${GOOD[@]}" --python "$TMP/bin/python-3.11"
 # rule 9 (bug fix): "Compose v2" means the docker compose plugin, version 2 or newer (this
 # machine has v5.8.1); only its absence or a version before 2 is refused.
 FAKE_COMPOSE_VERSION=v5.8.1 refused "rule 9: Compose v5.8.1 passes the Docker check (the next check, Python, stops it)" \
@@ -317,6 +329,9 @@ text = text.replace("@@TRUSTED_KEY@@", open(sys.argv[2]).read().strip()).replace
 open(sys.argv[3], "w").write(text)
 EOF
 write_bundle 9.9.9
+# A config file a service reads as its own user (Prometheus reads prometheus.yml as nobody).
+mkdir -p "$T/repo/deploy/compose/prometheus"
+printf 'global: {}\n' >"$T/repo/deploy/compose/prometheus/prometheus.yml"
 (cd "$T" && find . -type f ! -name MANIFEST ! -name MANIFEST.sigstore.json | sed 's|^\./||' | LC_ALL=C sort |
   xargs -d '\n' sha256sum) >"$TMP/MANIFEST" && mv "$TMP/MANIFEST" "$T/MANIFEST"
 python3 - "$T/MANIFEST" "$TMP/sign.key" "$T/MANIFEST.sigstore.json" <<'EOF'
@@ -347,6 +362,21 @@ has "rule 7: a verified bundle is handed to its installer" "$OUTPUT" "^Verified:
 check "rule 7: ... whose refusal is the verifier's exit code (2)" 2 "$CODE"
 has "rule 7: ... (here: the gateway port is taken)" "$OUTPUT" "18000"
 check "rule 7: ... and the verifier's temporary folder is gone" "" "$(ls -A "$TMP" | grep '^\.offserve-verify' || true)"
+# rule 11 (bug fix): the verifier unpacks with umask 077 (its folder is private), but the
+# installed program and model files get normal modes, so the services' own users can read them:
+# folders 755, files 644, programs 755. (The install then stops at loading the stand-in images.)
+CODE=0
+OUTPUT="$(cd "$TMP" && PATH="$TMP/bin:$PATH" FAKE_LOG="$LOG" FAKE_IMAGES="$TMP/images-ok.json" \
+  bash "$TMP/verify.sh" --install "$D" "${GOOD[@]}" "$TMP/good.tar" 2>&1 <<<"a-long-test-password")" || CODE=$?
+has "rule 11: the verified bundle's files were copied" "$OUTPUT" "^Verified: offserve-9.9.9"
+check "rule 11: program folders, config files and programs get normal modes (755, 644, 755)" \
+  "755 755 644 755 755" \
+  "$(stat -c %a "$D/deploy" "$D/deploy/compose/prometheus" "$D/deploy/compose/prometheus/prometheus.yml" \
+    "$D/dev.sh" "$D/deploy/install/install.sh" 2>/dev/null | paste -sd' ')"
+check "rule 11: model folders and files too (755, 755, 644)" "755 755 644" \
+  "$(stat -c %a "$D/models" "$D/models/m" "$D/models/m/one.gguf" 2>/dev/null | paste -sd' ')"
+check "rule 11: secrets/ stays private (700)" 700 "$(stat -c %a "$D/secrets" 2>/dev/null || echo none)"
+rm -rf "$D"
 vinstall "$TMP/good.tar" --colour blue
 check "rule 7: an option the installer does not know cannot be checked (exit 2)" 2 "$CODE"
 

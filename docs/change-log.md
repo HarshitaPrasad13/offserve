@@ -128,6 +128,18 @@ for 15 seconds; and one uninstall check compared the wrong value. Also, at the u
 dev.sh's developer setup text is now hidden during an install, an upgrade or a rollback (rule 15),
 and the final bundles are named rc.4 and rc.5 (rule 29); the first rc.2 and rc.3 were deleted.
 
+**Rehearsal through the real signed bundles (rc.4 and rc.5, Wi-Fi on).** The earlier rehearsals
+had unpacked the bundles with a plain `tar`; this one went through the real verifiers, and the
+install stopped because Prometheus could not read its own settings file. The verifier unpacks
+into a private folder, so every file there is readable only by its owner, and the installer
+copied those private modes into the install folder; Prometheus runs as another user and was
+refused. Now the installer gives the program and model files the usual modes (folders and
+programs readable and runnable by everyone, other files readable by everyone), while `secrets/`,
+`.env` and the backups stay private. A second small bug came up while repeating the run: right
+after an install was removed, its ports were briefly reported as "in use" because their last
+connections were still closing; the port check now treats such a port as free, as Docker does,
+and still refuses a port another program listens on.
+
 ### Files changed
 - `controlplane/src/controlplane/runtime/docker_driver.py`: labels each model container with its install and acts only on its own install's containers (the rule 1 bug fix).
 - `controlplane/src/controlplane/runtime/engines.py`: model container names now start with the install's name.
@@ -138,9 +150,9 @@ and the final bundles are named rc.4 and rc.5 (rule 29); the first rc.2 and rc.3
 - `controlplane/tests/integration/test_docker_driver.py`: its test containers now belong to a test install of their own, so they can never touch a real one.
 - `deploy/compose/compose.yaml`: image names with a version tag, network names from the project name, ports and the gateway's address from `.env`, and the install's name for the control plane.
 - `dev.sh`: reads the project name, ports and version from `.env`; `down` removes only its own install's model containers; never builds when a bundle version is set; prints only `offserve is up.` when the installer runs it.
-- `deploy/install/install.sh`, `deploy/install/install.py`: new; the installer (install, upgrade, rollback, uninstall). After the rehearsals: accepts Docker Compose v2 or newer (this machine has v5.8.1), the purge message names every deleted volume, an upgrade stops the old version before replacing the program files, and `./dev.sh up`'s developer setup text is hidden while it runs.
+- `deploy/install/install.sh`, `deploy/install/install.py`: new; the installer (install, upgrade, rollback, uninstall). After the rehearsals: accepts Docker Compose v2 or newer (this machine has v5.8.1), the purge message names every deleted volume, an upgrade stops the old version before replacing the program files, `./dev.sh up`'s developer setup text is hidden while it runs, installed program and model files get the usual modes (not the verifier's private ones), and a port whose connections are still closing counts as free.
 - `bundle/verify-template.sh`: the new `--install DIR` option, which runs the installer only after every check passed.
-- `tests/e2e/install-config.sh`: new offline test (also in CI) for keeping installs apart, every refusal, and nothing changed before the checks; now also checks that Compose v5 is accepted and v1 refused.
+- `tests/e2e/install-config.sh`: new offline test (also in CI) for keeping installs apart, every refusal, and nothing changed before the checks; now also checks that Compose v5 is accepted and v1 refused, that installed files get the usual modes after a real verifier hand-over, and that a port just freed counts as free.
 - `tests/e2e/install-live.sh`: new live check: a test install from rc.2, upgrade to rc.3, rollback, upgrade again, then uninstall and purge, comparing the user's own install before and after. It now stops cleanly when the test install's folder is missing, uses rc.4 and rc.5, checks that dev.sh's setup text is hidden, waits out the key refresh before its first chat, and checks the uninstall correctly.
 - `tests/e2e/zero-outbound.sh`: the new `--dir` option runs the zero-outbound check against another install.
 - `tests/e2e/monitoring-config.sh`: expects our image names with their `:latest` tag now.

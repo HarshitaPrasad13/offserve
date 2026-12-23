@@ -253,6 +253,9 @@ def check_ports(ports: dict, listen: str | None) -> None:
             raise Stop(2, f"port {port} ({service}) is already published by a Docker container")
         address = (listen or "0.0.0.0") if service == "gateway" else "127.0.0.1"
         with socket.socket() as probe:
+            # As servers (and Docker) do: a port whose old connections are still closing is
+            # free; a port another program listens on still fails.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((address, port))
             except OSError:
@@ -427,7 +430,10 @@ def copy_program(bundle: Bundle, folder: Path) -> list:
     for rel in files:
         target = folder / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(bundle.source(rel), target)
+        source = bundle.source(rel)
+        shutil.copyfile(source, target)
+        # Programs 755, everything else 644, whatever modes the unpacked copy had.
+        target.chmod(0o755 if source.stat().st_mode & 0o100 else 0o644)
     (folder / "bin" / "platform").chmod(0o755)
     return files
 
@@ -460,6 +466,7 @@ def copy_models(bundle: Bundle, folder: Path) -> None:
         if sha256_file(partial) != model["sha256"]:
             partial.unlink()
             raise Stop(1, f"{model['file']}: its SHA-256 does not match models.json")
+        partial.chmod(0o644)
         partial.rename(target)
 
 
@@ -1048,6 +1055,10 @@ def uninstall(args) -> int:
 
 
 def main() -> int:
+    # The verifier runs us with umask 077 (its own folder is private). The install's program and
+    # model files must be readable by the services' own users (Prometheus runs as nobody), so new
+    # files and folders get the usual modes; secrets/, .env and backups set theirs explicitly.
+    os.umask(0o022)
     parser = argparse.ArgumentParser(prog="install.sh", description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     inst = commands.add_parser(
