@@ -1,6 +1,6 @@
 """Prometheus metrics for the gateway. Labels are only team and model (and, for the rollout
-numbers, model and state): never prompts, answers, keys, versions, paths, status codes or
-request IDs.
+numbers, model and state; for the upstream retries, model only): never prompts, answers, keys,
+versions, paths, status codes or request IDs.
 
 Each gateway app has its own registry, kept in this one process. That is why the gateway runs
 exactly one worker: a second worker would keep its own, separate counts.
@@ -99,6 +99,13 @@ class Metrics:
             registry=self.registry,
         )
 
+        self.upstream_retries = Counter(
+            "gateway_upstream_retries",
+            "Chats sent to the model server a second time because it dropped the first try "
+            "before answering.",
+            ("model",),
+            registry=self.registry,
+        )
         self.rollout_requests = Counter(
             "gateway_rollout_requests",
             "During a rollout's canary: chats finished, per side (stable or canary).",
@@ -188,6 +195,8 @@ class MetricsMiddleware:
             # A stream that failed after its 200 header: the gateway sent an error event.
             broke = status < 400 and ctx.error_code is not None
             self.metrics.record(team=team, model=model, seconds=seconds, status=status, broke=broke)
+            if ctx.upstream_retries:
+                self.metrics.upstream_retries.labels(model).inc(ctx.upstream_retries)
             if ctx.rollout_side is not None and model not in (NONE, OTHER):
                 self.metrics.record_rollout(model, ctx.rollout_side, seconds, status, broke)
 

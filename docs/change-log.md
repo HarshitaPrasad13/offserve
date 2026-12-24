@@ -6,6 +6,80 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Streamed chats no longer fail with 502 when the model server closes its connection
+
+**Date and time:** 2026-12-24 16:14 IST
+
+### What the user wanted
+The first short run of the new CPU benchmark showed a few chats through the gateway failing with
+502 (`upstream_error`, "model server error"), while the same chats sent straight to the model
+server never failed. The user wanted the real cause found and proven first: the exact error and
+where it happened, with nothing guessed. Then they wanted it fixed so that a chat is sent once
+more only when that is safe. That means at most one retry, only when the connection broke before
+any answer came back, and never after an answer had started. The fix also had to log each
+failure without any prompt, answer or key, count retries in a metric, and be checked live with
+0 failures before the full benchmark.
+
+### Agreed rules
+1. Bug fix: two streamed chats back to back through the gateway both get 200 with a complete answer, even when the model server closes the connection after each stream. The test uses a fake model server that behaves like llama.cpp: before the fix the second chat gets 502 `upstream_error`, after the fix it gets 200. (you; standard: CLAUDE.md bug-fix rule)
+2. For streamed chats the gateway sends `Connection: close` to the model server, so it never reuses a connection llama.cpp is about to close. Non-streamed chats keep reusing connections as now. (suggestion: removes the cause; the cost is one new TCP connection per streamed chat, on the internal network)
+3. A retry happens at most once, to the same model copy. It happens only when sending fails with a connection error before any response byte arrived: `RemoteProtocolError` (disconnected without a response), `ConnectError` (refused), or `ReadError`/`WriteError` before the status line. (you)
+4. Never retried: any timeout, since the server may still be working; any answer that has a status code, 5xx included; and anything after the response started. A stream that breaks midway ends with the error event, as it does today. (you: never after streaming started; suggestion: timeouts and status codes)
+5. If the retry also fails, the client gets the same error as today: 503 `upstream_unavailable` for a refused connection, 502 `upstream_error` for the rest. (suggestion: no change for clients)
+6. Each failed attempt is logged once as a warning, `upstream request failed`, with: the request id, the model, the error type (such as `RemoteProtocolError`), the stage (`before_response` or `during_stream`) and `retried` true/false. The existing mid-stream warning moves to this format. Never the prompt, the answer, the key, or the error's message text. (you; suggestion: no message text, because it can carry the model server's data)
+7. A new counter, `gateway_upstream_retries_total{model}`, counts retries, with the model as the only label. Unknown model names become `other`, as in the other metrics. (you)
+8. The keep-alive expiry is not changed, because the cause isn't stale idle connections (measured above). (you: only if stale)
+9. Gateway pytest tests check rules 1–7 against two raw-socket fake model servers: one that behaves like llama.cpp, and one that drops a connection without answering. They include that a timeout, a 500 and a mid-stream break are not retried. (standard: CLAUDE.md)
+10. Live check: rebuild only the gateway image with `./dev.sh up`. The dependency layers are cached, so nothing new should be downloaded; if a download starts, I stop and ask. Then rerun the gateway reproduction (3 × 48 chats on v2, 9 failures before) and the short benchmark; both must show 0 failures. I also read the retry counter. (you)
+11. Known limits gets a new line: a retry after the model server already received the request can make it work on the same chat twice, which wastes CPU time but changes no data. (suggestion)
+
+The user also asked for a known-limits note explaining that llama.cpp advertises keep-alive on
+streamed answers but closes the connection, and how the gateway works around it.
+
+### What changed
+**The cause, as measured.** A *connection* is the open line between the gateway and the model
+server; reusing one for the next chat ("keep-alive") saves setting up a new one. llama.cpp's
+streamed answers say `Keep-Alive: timeout=5, max=100` ("you may reuse this connection"), but
+llama.cpp closes the connection right after the last chunk. The gateway put such a connection
+back in its pool. When the next chat took it before the close arrived, the chat went out on a
+dying connection, and the gateway's HTTP library (httpx) raised `RemoteProtocolError: Server
+disconnected without sending a response` while sending, before any answer came back. A
+temporary instrumented copy of the gateway logged this error 7 times out of 7.
+
+Several checks ruled out other explanations. Non-streamed chats reused one connection 24 times
+in a row, while every streamed chat needed a new one. The failing connections had been idle
+for only 5 to 13 milliseconds, so this was not the 5-second idle limit: 42 tries at 4.990 to
+5.010 s of idle time never failed. Through the gateway, 9 of 144 streamed chats at 4 to 8
+parallel users failed this way.
+
+**The fix.** For streamed chats the gateway now tells the model server `Connection: close`, so
+it never reuses those connections. Normal chats still reuse theirs. As a safety net, if the
+model server drops a chat before any byte of an answer comes back, the gateway sends it once
+more to the same model server. It never retries after a timeout, after an error status, or
+once an answer has started. Each failed try is logged like this (no prompt, answer, key or
+error text):
+
+```
+{"level": "warning", "logger": "gateway.chat", "msg": "upstream request failed", "request_id": "…", "model": "qwen3-0.6b-gguf", "error": "RemoteProtocolError", "stage": "before_response", "retried": true}
+```
+
+Retries are counted in the new metric `gateway_upstream_retries_total` (label `model` only).
+
+**Checked live** after `./dev.sh up` rebuilt the gateway: the same reproduction (3 × 48
+streamed chats on version 2 at 4, 8 and 4 users) had **0 failures out of 144** (9 before), no
+`upstream request failed` warning, and no retries. So `Connection: close` alone removed the
+cause; the retry is only a safety net.
+
+### Files changed
+- `gateway/src/gateway/features/chat/service.py`: streamed chats send `Connection: close`; one retry when the connection broke before any answer; the new warning for every failed try, mid-stream failures included.
+- `gateway/src/gateway/core/request_context.py`: each request remembers how many times it was retried.
+- `gateway/src/gateway/features/metrics/service.py`: the new `gateway_upstream_retries_total` counter.
+- `gateway/tests/fakes/closing_server.py`: new; a fake model server on a real socket that closes connections the way llama.cpp does, or drops, breaks, delays or fails requests on purpose.
+- `gateway/tests/features/chat/test_upstream_retry.py`: new; tests for rules 1 to 7, including the 502 reproduction.
+- `docs/known-limits.md`: what llama.cpp does and how the gateway works around it, and that a retried chat can make the model server work twice. (It also has the "chats can fail for about 2 s after a deploy" line, written for the benchmark's wait.)
+
+---
+
 ## Time between tokens, in the gateway's numbers and on the dashboard
 
 **Date and time:** 2026-12-24 14:31 IST

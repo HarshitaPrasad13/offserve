@@ -43,6 +43,9 @@ class RequestContext:
     # Called with each gap (seconds) between two streamed content chunks, as they are passed on.
     # The metrics middleware sets it; the chat code never touches metrics itself.
     on_chunk_gap: Callable[[float], None] | None = None
+    # How many times the request was sent again after the model server dropped it before
+    # answering (at most 1). Counted in gateway_upstream_retries_total.
+    upstream_retries: int = 0
 
     def set_usage(self, usage: object) -> None:
         if isinstance(usage, dict):
