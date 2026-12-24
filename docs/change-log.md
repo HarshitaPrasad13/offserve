@@ -64,9 +64,16 @@ real Wi-Fi-off run.
 The new offline test failed 63 of its 103 checks before the change (the other 40 are refusals
 the old script already made, for other reasons) and passes all 103 after it.
 
+**A fix to the new test after its first CI run.** In CI (GitHub's automatic checks on every push)
+the test stopped at once with exit code 2 and printed nothing. It counts the report files the
+script leaves in `reports/`, and in a fresh copy of the project that folder does not exist yet
+(it is never committed), so its very first count failed and stopped the whole test. The test now
+counts zero files when the folder is missing. The live-check script itself was not at fault: it
+makes the folder when it needs it. Checked in a fresh copy of the project: 103 of 103 pass.
+
 ### Files changed
 - `tests/e2e/install-live.sh`: takes `--from`, `--to`, `--admin`, `--bundles` and `--wifi-on` instead of fixed versions and admin; `finish` reads the installed version from the test install.
-- `tests/e2e/install-live-args-check.sh`: new; offline test of the options and refusals (rules 1 to 6, 8 and 9).
+- `tests/e2e/install-live-args-check.sh`: new; offline test of the options and refusals (rules 1 to 6, 8 and 9). After the first CI run: it also works where `reports/` does not exist yet.
 - `.github/workflows/ci.yaml`: runs the new test.
 - `docs/signing.md`: the rehearsal step shows the command, with `--bundles` and `--wifi-on`.
 

@@ -20,9 +20,11 @@ cd "$(dirname "$0")/../.."
 SCRIPT="$PWD/tests/e2e/install-live.sh"
 FAILED=0
 TMP="$(mktemp -d)"
-REPORTS_BEFORE="$(ls reports/install-live-* 2>/dev/null | sort || true)"
+# reports/ is git-ignored, so a fresh checkout (CI) has none until the script makes it.
+report_files() { ls reports/install-live-* 2>/dev/null || true; }
+REPORTS_BEFORE="$(report_files | sort)"
 clean_reports() { # removes only the report files these runs made
-  comm -13 <(printf '%s\n' "$REPORTS_BEFORE") <(ls reports/install-live-* 2>/dev/null | sort) |
+  comm -13 <(printf '%s\n' "$REPORTS_BEFORE") <(report_files | sort) |
     while read -r f; do [[ -n "$f" ]] && rm -f "$f"; done
 }
 cleanup() {
@@ -63,9 +65,9 @@ run() { # ARGS... : runs the script; sets OUT (stdout and stderr) and CODE
 # how many there are now.
 reports_before() {
   clean_reports
-  ls reports/install-live-* 2>/dev/null | wc -l
+  report_files | wc -l
 }
-reports_now() { ls reports/install-live-* 2>/dev/null | wc -l; }
+reports_now() { report_files | wc -l; }
 USAGE='^usage: tests/e2e/install-live.sh offline --from VERSION --to VERSION --admin NAME'
 GOOD=(--from 1.0.0-rc.7 --to 1.0.0 --admin claude-temp10)
 
