@@ -2,23 +2,26 @@
 # The installer's live check (Phase 6 step 4, rules 27 to 30), on this machine's real Docker, in
 # a test install that is kept apart from your dev install: folder ~/offserve-test-install, project
 # offserve-t, ports 18000/18080/18090/18030 on 127.0.0.1, its own secrets, CA, models, volumes and
-# networks. Two parts:
+# networks. Two parts (run with --help for the options and an example):
 #
-#   tests/e2e/install-live.sh offline   with Wi-Fi OFF (proves none of it needs the internet):
-#       snapshot of your install; install 1.0.0-rc.6 (claude-temp8 as first admin); chat with the
-#       deployed model with a new team's key; upgrade to 1.0.0-rc.7 and check that users, teams,
-#       the key, models and the audit chain were kept; roll back to rc.6 and check again; upgrade
-#       to rc.7 again; revoke the key; compare your install with the snapshot.
-#   tests/e2e/install-live.sh finish    with Wi-Fi ON: deploys and undeploys qwen3-0.6b-gguf:2
-#       and :3 once each (zero-outbound needs them stopped; checks for 1.5 GiB of free memory
-#       first, and stops if there is less), then the zero-outbound test against offserve-t
-#       (it needs Wi-Fi on, so an attempt to go out could be seen), then uninstall (data kept),
-#       then uninstall --purge; compare your install with the snapshot again.
+#   tests/e2e/install-live.sh offline --from OLD --to NEW --admin NAME [--bundles DIR] [--wifi-on]
+#       with Wi-Fi OFF (proves none of it needs the internet): snapshot of your install; install
+#       OLD (NAME as first admin); chat with the deployed model with a new team's key; upgrade to
+#       NEW and check that users, teams, the key, models, the audit chain and the .env settings were
+#       kept; roll back to OLD and check again; upgrade to NEW again; revoke the key; compare your
+#       install with the snapshot. --wifi-on is for the rehearsal before signing (docs/signing.md):
+#       it skips only the Wi-Fi-off check, and says so in the first and last lines.
+#   tests/e2e/install-live.sh finish --admin NAME
+#       with Wi-Fi ON: deploys and undeploys qwen3-0.6b-gguf:2 and :3 once each (zero-outbound
+#       needs them stopped; checks for 1.5 GiB of free memory first, and stops if there is less),
+#       then the zero-outbound test against offserve-t (it needs Wi-Fi on, so an attempt to go out
+#       could be seen), then uninstall (data kept), then uninstall --purge; compare your install
+#       with the snapshot again. The installed version (NEW) is read from the test install.
 #
-# Needs: the signed bundles and verifiers ~/offserve-bundles/offserve-1.0.0-rc.{6,7}.{tar,verify.sh};
-# ~/.offserve-test/claude-temp8.pw (never printed); a Python 3.12 (uv's is found offline); your
-# stack running with a control plane from the current commit (./dev.sh up), so that it already
-# keeps to its own model containers (rule 1).
+# Needs: the signed bundles and verifiers DIR/offserve-{OLD,NEW}.{tar,verify.sh} (DIR is
+# ~/offserve-bundles unless --bundles); ~/.offserve-test/NAME.pw (never printed); a Python 3.12
+# (uv's is found offline); your stack running with a control plane from the current commit
+# (./dev.sh up), so that it already keeps to its own model containers (rule 1).
 #
 # The snapshot of your install (rule 28) is kept between the two parts in
 # ~/.offserve-test/install-live-snapshot.json (mode 600). For secrets/ it holds only each file's
@@ -26,19 +29,94 @@
 # secret) are compared by SHA-256. It is deleted when `finish` passes.
 set -euo pipefail
 
-cd "$(dirname "$0")/../.."
-SRC="$PWD"
-PART="${1:-}"
-[[ "$PART" == offline || "$PART" == finish ]] || {
-  echo "usage: tests/e2e/install-live.sh offline|finish" >&2
+# ---- the options (rules agreed 2026-12-24; checked by tests/e2e/install-live-args-check.sh) ----
+usage() {
+  cat <<'EOF'
+usage: tests/e2e/install-live.sh offline --from VERSION --to VERSION --admin NAME [--bundles DIR] [--wifi-on]
+       tests/e2e/install-live.sh finish --admin NAME
+EOF
+}
+help() {
+  usage
+  cat <<'EOF'
+
+  offline     with Wi-Fi off: install --from, upgrade to --to, roll back, upgrade again
+  finish      with Wi-Fi on: zero-outbound test and scan, uninstall, purge
+
+  --from VERSION   the version to install first (its signed bundle must be in --bundles)
+  --to VERSION     the version to upgrade to (its signed bundle must be in --bundles)
+  --admin NAME     the temporary admin; its password is in ~/.offserve-test/NAME.pw
+  --bundles DIR    where offserve-VERSION.tar and offserve-VERSION.verify.sh are
+                   (default: ~/offserve-bundles)
+  --wifi-on        rehearsal only: skip the Wi-Fi-off check (docs/signing.md)
+
+Example (the v1.0.0 release; give your own values):
+  tests/e2e/install-live.sh offline --from 1.0.0-rc.7 --to 1.0.0 --admin claude-temp10
+  tests/e2e/install-live.sh finish --admin claude-temp10
+EOF
+}
+bad_usage() {
+  echo "error: $1" >&2
+  usage >&2
   exit 2
 }
+bad_value() {
+  echo "error: $1" >&2
+  exit 2
+}
+SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+case "${1:-}" in
+  -h | --help)
+    help
+    exit 0
+    ;;
+  offline | finish) PART="$1" && shift ;;
+  "") bad_usage "give the part to run: offline or finish" ;;
+  *) bad_usage "the first word must be offline or finish, not $1" ;;
+esac
+unset OLD NEW ADMIN # never taken from the environment
+BUNDLES="$HOME/offserve-bundles"
+WIFI_ON=0
+while (($#)); do
+  case "$1" in
+    -h | --help)
+      help
+      exit 0
+      ;;
+    --from | --to | --admin | --bundles)
+      (($# >= 2)) || bad_usage "$1 needs a value"
+      [[ "$PART" == offline || "$1" == --admin ]] || bad_usage "$1 is not an option of finish"
+      case "$1" in
+        --from) OLD="$2" ;;
+        --to) NEW="$2" ;;
+        --admin) ADMIN="$2" ;;
+        --bundles) BUNDLES="$2" ;;
+      esac
+      shift 2
+      ;;
+    --wifi-on)
+      [[ "$PART" == offline ]] || bad_usage "--wifi-on is not an option of finish"
+      WIFI_ON=1
+      shift
+      ;;
+    -*) bad_usage "unknown option $1" ;;
+    *) bad_usage "unexpected word: $1" ;;
+  esac
+done
+if [[ "$PART" == offline ]]; then
+  [[ -v OLD && -v NEW && -v ADMIN ]] || bad_usage "offline needs --from, --to and --admin"
+  [[ "$OLD" =~ $SEMVER ]] || bad_value "--from must be a version like 1.0.0-rc.7"
+  [[ "$NEW" =~ $SEMVER ]] || bad_value "--to must be a version like 1.0.0-rc.7"
+else
+  [[ -v ADMIN ]] || bad_usage "finish needs --admin"
+fi
+[[ "$ADMIN" =~ ^[A-Za-z0-9_-]+$ ]] || bad_value "--admin must be a plain name (letters, digits, - and _)"
+[[ "$BUNDLES" == /* ]] || BUNDLES="$PWD/$BUNDLES"
+
+cd "$(dirname "$0")/../.."
+SRC="$PWD"
 D="$HOME/offserve-test-install"
 P=offserve-t
-BUNDLES="$HOME/offserve-bundles"
-OLD=1.0.0-rc.6
-NEW=1.0.0-rc.7
-ADMIN=claude-temp8
 PW="$HOME/.offserve-test/$ADMIN.pw"
 SNAP="$HOME/.offserve-test/install-live-snapshot.json"
 PORTS=(--project "$P" --gateway-port 18000 --controlplane-port 18080 --prometheus-port 18090
@@ -198,7 +276,9 @@ secrets_sum() { (cd "$D" && find secrets certs -type f -exec sha256sum {} + | so
 
 if [[ "$PART" == offline ]]; then
   # ---- prerequisites ----
-  if timeout 10 getent hosts example.com >/dev/null 2>&1; then
+  if ((WIFI_ON)); then
+    echo "REHEARSAL: Wi-Fi is not checked"
+  elif timeout 10 getent hosts example.com >/dev/null 2>&1; then
     die "the internet is reachable (example.com resolves); turn Wi-Fi OFF for this part"
   fi
   for v in "$OLD" "$NEW"; do
@@ -216,7 +296,7 @@ if [[ "$PART" == offline ]]; then
   chmod 600 "$SNAP"
   echo "Snapshot of your install taken ($SNAP)."
 
-  # ---- rules 7 to 16: install rc.6 ----
+  # ---- rules 7 to 16: install OLD ----
   echo "== install $OLD (this takes a few minutes) =="
   code=0
   bash "$BUNDLES/offserve-$OLD.verify.sh" --install "$D" "${PORTS[@]}" --python "$PY" --admin "$ADMIN" \
@@ -258,7 +338,7 @@ if [[ "$PART" == offline ]]; then
   printf '%s\n' "CONTROLPLANE_DEFAULT_BURST=33" "GATEWAY_READ_TIMEOUT=150" >>"$D/.env"
   ENV_BEFORE="$(grep -v '^OFFSERVE_VERSION=' "$D/.env")"
 
-  # ---- rules 17 to 22: upgrade to rc.7 ----
+  # ---- rules 17 to 22: upgrade to NEW ----
   echo "== upgrade to $NEW =="
   code=0
   bash "$BUNDLES/offserve-$NEW.verify.sh" --install "$D" --admin "$ADMIN" --password-stdin \
@@ -315,6 +395,7 @@ if [[ "$PART" == offline ]]; then
 else
   [[ -f "$SNAP" ]] || die "no snapshot ($SNAP); run the offline part first"
   [[ -d "$D" ]] || die "no test install in $D"
+  NEW="$(installed_version)" # rule 2: the version the offline part ended on
   # zero-outbound.sh needs qwen3-0.6b-gguf:2 and :3 registered and stopped; a fresh install only
   # registers them. Each is deployed once and undeployed, if free memory allows (1.5 GiB). If this
   # stops, so does the finish part: the test install is kept, for a look and a rerun.
@@ -351,14 +432,16 @@ else
   check "rule 25: purge ran (exit 0)" 0 "$code"
   check "rule 25: no volume, network or folder of offserve-t is left" "0 0 no" \
     "$(docker volume ls -q | grep -c "^${P}_" || true) $(docker network ls --format '{{.Name}}' | grep -c "^${P}_" || true) $([[ -e "$D" ]] && echo yes || echo no)"
-  check "rule 25: the images are still here" yes \
+  check "rule 25: the images are still here (offserve-gateway:$NEW)" yes \
     "$(docker image inspect "offserve-gateway:$NEW" >/dev/null 2>&1 && echo yes || echo no)"
   user_check "at the end"
   ((FAILED)) || rm -f "$SNAP"
 fi
 
+REHEARSAL=""
+((WIFI_ON)) && REHEARSAL=" (rehearsal, Wi-Fi on)"
 if ((FAILED)); then
-  echo "install-live $PART: FAILED (report: $REPORT)"
+  echo "install-live $PART: FAILED (report: $REPORT)$REHEARSAL"
   exit 1
 fi
-echo "install-live $PART: all checks passed (report: $REPORT)"
+echo "install-live $PART: all checks passed (report: $REPORT)$REHEARSAL"

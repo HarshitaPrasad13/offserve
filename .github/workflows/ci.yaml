@@ -98,6 +98,8 @@ jobs:
         run: tests/e2e/install-config.sh
       - name: "Live check: getting a test install ready for zero-outbound, memory check (Phase 6 step 4)"
         run: tests/e2e/install-live-prepare-check.sh
+      - name: "Live check: its options (--from, --to, --admin, --bundles, --wifi-on) and refusals (v1.0.0 release)"
+        run: tests/e2e/install-live-args-check.sh
       - name: "CPU benchmark: client, report maths, one version at a time, key handling (Phase 7 step 1)"
         run: tests/e2e/bench-config.sh
       - name: "Settings in .env: Compose passes them, fixed wiring, dev.sh warnings and early stop, docs (Phase 7)"

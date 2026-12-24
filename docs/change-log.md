@@ -6,6 +6,72 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## The installer's live check takes its versions and admin as options
+
+**Date and time:** 2026-12-24 22:27 IST
+
+### What the user wanted
+Before building the real v1.0.0 bundle, the user wanted the installer's live check
+(`tests/e2e/install-live.sh`, the test that installs a signed bundle, upgrades it, rolls it back
+and removes it) to stop having the versions and the temporary admin written into it. Until now
+they were fixed in the script as 1.0.0-rc.6, 1.0.0-rc.7 and `claude-temp8`, so every release meant
+editing the test, and the rehearsal before signing had to run an edited copy. The user wanted to
+give the version to install, the version to upgrade to and the admin each time, with today's
+values shown only as an example in the help. This change goes into the commit that the v1.0.0
+bundle is built from.
+
+### Agreed rules
+1. `tests/e2e/install-live.sh offline --from VERSION --to VERSION --admin NAME`: all three are required. If one is missing, it exits 2 with `error: offline needs --from, --to and --admin` plus the usage line, before any snapshot, install or report file. (you)
+2. `tests/e2e/install-live.sh finish --admin NAME`: the to-version is not needed, because the script reads it from the test install (`.offserve-install.json`) before uninstalling. That version is used for the "images are still here" check. (suggestion: one less option that could disagree with the first part)
+3. `--help` / `-h` prints the usage with today's values as examples only, `offline --from 1.0.0-rc.7 --to 1.0.0 --admin claude-temp10` and `finish --admin claude-temp10`, and exits 0. Nothing in the script uses them as defaults. (you)
+4. A version that is not X.Y.Z or X.Y.Z-pre (SemVer) exits 2 with `error: --from must be a version like 1.0.0-rc.7`. The same goes for `--to`. An admin name that is not a plain name (letters, digits, `-`, `_`) exits 2. (suggestion: catches typos before a 15-minute run)
+5. The existing early checks stay and now use the given values: the bundle or verifier is missing (`missing …/offserve-<from>.tar or its verifier`), or there is no `~/.offserve-test/<admin>.pw`. (suggestion)
+6. An unknown option, a missing value or an extra word exits 2 with the usage line. (standard: common command-line conventions)
+7. Every check, its output and the report are unchanged, except that they name the given versions and admin. (suggestion)
+8. `--bundles DIR` (default `~/offserve-bundles`) is the folder holding the bundles and verifiers. (suggestion: the rehearsal can use test-signed copies kept apart from real bundles, through this same script)
+9. `offline --wifi-on` skips only the Wi-Fi-off check. The first line says `REHEARSAL: Wi-Fi is not checked`, and the last line ends `(rehearsal, Wi-Fi on)`. (suggestion: `docs/signing.md` step 3 skips only that check, so rehearsals run the real script instead of an edited copy)
+10. Tests: a new `tests/e2e/install-live-args-check.sh` checks rules 1 to 6, 8 and 9 offline, with no Docker and a stand-in `getent`. It is run in CI and shown failing before the change. (standard: CLAUDE.md)
+11. The script's header, `docs/signing.md` (the rehearsal command) and one change-log entry show the new command lines. (suggestion)
+
+### What changed
+The live check is now told which bundles to use and which admin to log in as. Before:
+
+```
+tests/e2e/install-live.sh offline      # always rc.6 -> rc.7, always claude-temp8
+tests/e2e/install-live.sh finish
+```
+
+Now (the values are only an example; `--help` shows them):
+
+```
+tests/e2e/install-live.sh offline --from 1.0.0-rc.7 --to 1.0.0 --admin claude-temp10
+tests/e2e/install-live.sh finish --admin claude-temp10
+```
+
+There are no built-in versions: leaving one out stops at once with
+`error: offline needs --from, --to and --admin` and the usage line, before anything is touched.
+A mistyped version (`--from 1.0`) or an admin name with odd characters is refused the same way,
+as is an option the script does not know. A variable called `OLD`, `NEW` or `ADMIN` in your
+shell is never used.
+
+Two options are for the rehearsal before signing (see `docs/signing.md`): `--bundles DIR` reads
+the bundles from another folder (so test-signed copies stay away from the real ones), and
+`--wifi-on` runs the offline part with Wi-Fi on. That skips only the "Wi-Fi must be off" check
+and nothing else, and the output says so in its first line (`REHEARSAL: Wi-Fi is not checked`)
+and its last line (`... (rehearsal, Wi-Fi on)`), so a rehearsal report can never pass for the
+real Wi-Fi-off run.
+
+The new offline test failed 63 of its 103 checks before the change (the other 40 are refusals
+the old script already made, for other reasons) and passes all 103 after it.
+
+### Files changed
+- `tests/e2e/install-live.sh`: takes `--from`, `--to`, `--admin`, `--bundles` and `--wifi-on` instead of fixed versions and admin; `finish` reads the installed version from the test install.
+- `tests/e2e/install-live-args-check.sh`: new; offline test of the options and refusals (rules 1 to 6, 8 and 9).
+- `.github/workflows/ci.yaml`: runs the new test.
+- `docs/signing.md`: the rehearsal step shows the command, with `--bundles` and `--wifi-on`.
+
+---
+
 ## Settings in `.env` reach the control plane and the gateway, and upgrades keep them
 
 **Date and time:** 2026-12-24 21:36 IST

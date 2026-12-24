@@ -79,6 +79,19 @@ before any real bundles are built for signing, the whole live check is rehearsed
    installer, with Wi-Fi on: install, upgrade, rollback, upgrade again, **the zero-outbound test
    (which also runs `./dev.sh scan` in the install folder)**, uninstall and purge. No step may be
    skipped: only the "Wi-Fi must be off" check is left out, because a rehearsal runs with Wi-Fi on.
+   Keep the test copies in their own folder, and put a link to the already signed bundle you
+   upgrade from next to them. For example, for 1.0.0 upgraded from 1.0.0-rc.7, with the
+   temporary admin `claude-temp10`:
+
+   ```bash
+   tests/e2e/install-live.sh offline --from 1.0.0-rc.7 --to 1.0.0 --admin claude-temp10 \
+     --bundles ~/offserve-bundles-test --wifi-on
+   tests/e2e/install-live.sh finish --admin claude-temp10
+   ```
+
+   `--wifi-on` skips only the Wi-Fi check; the first line of the output says
+   `REHEARSAL: Wi-Fi is not checked` and the last line ends with `(rehearsal, Wi-Fi on)`. The real
+   live check later runs the same command without `--bundles` and `--wifi-on`, with Wi-Fi off.
 4. Only if every check passes: delete the test key and the test copies, build the real bundles
    from the same commit, and sign them.
 
