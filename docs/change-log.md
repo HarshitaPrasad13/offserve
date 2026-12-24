@@ -6,9 +6,59 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## The reader's documents: README, GPU runbook, demo, blog outlines, decision records (Phase 7, steps 2 to 5b)
+
+**Date and time:** 2026-12-24 20:17 IST
+
+### What the user wanted
+Someone who has never seen offserve should understand it in 5 minutes, see that it works and
+trust its numbers. The user asked for the documents that do that, all together in one commit:
+a final README; a runbook for one session on a rented GPU, clearly marked as not yet run, with
+the expected cost and time; a 5-to-10-minute demo walkthrough with a section on recording the
+video (which the user records); outlines of blog posts; and short decision records for the
+other big choices (Docker Compose and the CPU llama.cpp path, the rules for metric labels, the
+eval gate's margin, and how bundles are signed).
+
+No rules list was needed: these are documents only, and nothing about how offserve behaves
+changed.
+
+### What changed
+- **The README** now tells the whole story on one page: the problem in two sentences, what
+  offserve does, a picture of how the parts fit together, a quick start whose commands can be
+  copied as they are, the measured CPU numbers, the zero-outbound result, the biggest known
+  limits and links to everything else. Before, it was a single title line.
+- **A GPU runbook** plans one rented-GPU session: what to rent (a full virtual machine with one
+  24 GB NVIDIA GPU), every command, and the expected time (about 4 hours, stop at 6) and cost
+  (about $1.30 to $3.60 for 4 hours, from public price lists of October 2026). It starts with a
+  banner saying that nothing in it has been run. It also lists the work needed at home first,
+  because writing it showed that the benchmark script handles only llama.cpp, and that the
+  GPU memory setting cannot be changed from `.env`.
+- **A demo walkthrough**: eight short steps with Wi-Fi off (check and install the signed
+  bundle, the model, an app's chat, a bad version refused by the eval gate, the dashboard and the
+  audit log), then the zero-outbound test with Wi-Fi on. It ends with how to record the video
+  and what must never be on screen (passwords, keys, personal details).
+- **Three blog outlines**: proving zero outbound connections, eval-gated rollouts, and what the
+  CPU benchmark found. Each lists the measured evidence to quote and what not to claim.
+- **Four new decision records**, each with the options weighed and what the choice costs: the
+  CPU path with llama.cpp, the metric labels, the 10-point eval margin, and bundle signing. A
+  new index page lists them with the existing Compose-or-k3s record.
+- **Known limits** has one more line: most control plane settings (GPU and CPU memory, the
+  prompt cache size, the eval margin, the drain time) cannot be changed from `.env`; only
+  editing the Compose file changes them.
+
+### Files changed
+- `README.md`: the full front page described above.
+- `docs/gpu-runbook.md`: new; the plan for the rented-GPU session, marked untested.
+- `docs/demo.md`: new; the demo walkthrough and how to record it.
+- `docs/blog/README.md`, `docs/blog/zero-outbound.md`, `docs/blog/eval-gated-rollouts.md`, `docs/blog/cpu-benchmark-findings.md`: new; the post outlines and their index.
+- `docs/decisions/README.md`, `docs/decisions/cpu-llamacpp.md`, `docs/decisions/metric-labels.md`, `docs/decisions/eval-gate-margin.md`, `docs/decisions/bundle-signing.md`: new; the index and four decision records.
+- `docs/known-limits.md`: the new line about settings that `.env` does not reach.
+
+---
+
 ## llama.cpp's prompt cache is bounded and counted by the fit check
 
-**Date and time:** 2026-12-24 18:55 IST
+**Date and time:** 2026-12-24 18:55 IST (re-run added 20:01 IST)
 
 ### What the user wanted
 The first full benchmark showed llama.cpp's memory growing to 4 GiB for a model of 0.3 GB,
@@ -84,7 +134,23 @@ Results, exactly as measured:
 Before the fix, the first 48 chats alone added 292 MiB, and growth went on to 4 GiB in the
 benchmark.
 
-The full benchmark is run again next, and `docs/benchmarks.md` is updated from it (rule 11).
+**The full benchmark was run again** (rule 11) with the limit in place, on a clean copy of
+the committed code, so `docs/benchmarks.md` now describes the code to be released. All 1,440
+chats succeeded. Measured, as reported there:
+
+- The model container's peak memory was 851 / 1,119 / 950 MiB for versions 1 / 2 / 3, against
+  1,156 / 2,981 / 4,011 MiB in the first run. The lowest free memory on the laptop was
+  4,653 MiB, against 2,195 MiB before.
+- With one user the gateway adds 27 / 45 / 13 ms to the median time to the first token.
+- In 3 of the 15 gateway-or-direct pairs the gateway's median answer time was higher than
+  direct beyond the spread of the repeats (version 1 at 4 and 16 users, version 2 at 16 users).
+  The first run had none; the cause was not looked into, and the page says so.
+- At 8 and 16 users the median time to the first token is 4.0 to 17.1 s (it was up to 11.5 s),
+  because only 4 chats are written at once and the others wait.
+
+The first run's data stays in the repository, but is used only for the before-and-after memory
+comparison. The raw data was checked before it was added: it holds only the fixed test prompts'
+names and the measurements, no key, password, user name or answer text.
 
 ### Files changed
 - `controlplane/src/controlplane/core/config.py`: the new setting, with what the cache does.
@@ -97,6 +163,8 @@ The full benchmark is run again next, and `docs/benchmarks.md` is updated from i
 - `controlplane/tests/features/deployments/test_deploy.py`, `test_draining.py`, `controlplane/tests/features/fake_engine/test_fake_engine.py`: the expected memory numbers now include the 0.5 GB prompt cache.
 - `docs/phase-2.md`: the new setting in the settings table.
 - `docs/known-limits.md`: the prompt cache line now describes the bound, the fit check and the measured numbers.
+- `docs/benchmarks.md`: all numbers and tables now come from the re-run, with a short before-and-after memory comparison.
+- `docs/benchmarks/data/bench-20261224-132946.jsonl`, `.md`: new; the re-run's raw data (one line per chat) and its report.
 
 ---
 
