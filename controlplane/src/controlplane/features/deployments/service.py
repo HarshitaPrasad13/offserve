@@ -44,6 +44,8 @@ class DeployLimits:
     default_max_model_len: int
     gpu_overhead_bytes: int
     cpu_overhead_bytes: int
+    # llama.cpp's prompt cache (--cache-ram), counted for every llama.cpp model on the CPU.
+    llamacpp_cache_bytes: int = 0
     # Phase 4 step 5 rule 24: fake versions may be deployed only with this switch on.
     allow_fake_engine: bool = False
 
@@ -58,6 +60,7 @@ class DeployLimits:
         default_max_model_len: int,
         gpu_overhead_gb: float,
         cpu_overhead_gb: float,
+        llamacpp_cache_ram_mb: int = 0,
         allow_fake_engine: bool = False,
     ) -> "DeployLimits":
         return cls(
@@ -68,6 +71,7 @@ class DeployLimits:
             default_max_model_len=default_max_model_len,
             gpu_overhead_bytes=gb_to_bytes(gpu_overhead_gb),
             cpu_overhead_bytes=gb_to_bytes(cpu_overhead_gb),
+            llamacpp_cache_bytes=llamacpp_cache_ram_mb * 1024 * 1024,
             allow_fake_engine=allow_fake_engine,
         )
 
@@ -353,7 +357,12 @@ async def _check_cpu_fit(
     ref: str,
     max_model_len: int,
 ) -> None:
-    need = memory_need(shape_of(version), max_model_len, _cpu_overhead(version, limits))
+    need = memory_need(
+        shape_of(version),
+        max_model_len,
+        _cpu_overhead(version, limits),
+        _prompt_cache(version, limits),
+    )
     others = [
         (_ref_of(d), _cpu_need(d, limits).total_bytes)
         for d in await _deployments_holding_memory(session, Device.CPU, version.id)
@@ -367,6 +376,7 @@ def _cpu_need(deployment: Deployment, limits: DeployLimits) -> MemoryNeed:
         shape_of(deployment.version),
         deployment.max_model_len,
         _cpu_overhead(deployment.version, limits),
+        _prompt_cache(deployment.version, limits),
     )
 
 
@@ -374,6 +384,12 @@ def _cpu_overhead(version: ModelVersion, limits: DeployLimits) -> int:
     """A fake model server is a small Python program: its stored 0.1 GB is all it needs, with
     no engine overhead on top (step 5 rule 28)."""
     return 0 if version.format == Engine.FAKE.value else limits.cpu_overhead_bytes
+
+
+def _prompt_cache(version: ModelVersion, limits: DeployLimits) -> int:
+    """llama.cpp's prompt cache ("prompt cache memory" fix, rule 4). Every CPU model but the
+    fake engine runs on llama.cpp."""
+    return 0 if version.format == Engine.FAKE.value else limits.llamacpp_cache_bytes
 
 
 def _ref_of(deployment: Deployment) -> str:

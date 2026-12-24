@@ -6,6 +6,100 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## llama.cpp's prompt cache is bounded and counted by the fit check
+
+**Date and time:** 2026-12-24 18:55 IST
+
+### What the user wanted
+The first full benchmark showed llama.cpp's memory growing to 4 GiB for a model of 0.3 GB,
+because llama.cpp keeps a prompt cache whose default limit (8,192 MiB) is larger than this
+laptop's memory. The user wanted llama.cpp started with a bounded prompt cache, with a value
+chosen for this machine. The cache had to be counted by the deploy fit check, so that two
+versions still fit during a rollout, and its effect on repeated prompts explained. After the
+fix, the full benchmark is to be run again so that the published numbers describe v1.0.0.
+
+### Agreed rules
+1. Bug fix: llama.cpp's memory stays bounded. Model containers start with `--cache-ram 512`. The test checks the container's command: it fails before the fix and passes after. (you; suggestion: 512 MiB, the largest round value that keeps two versions inside the 4 GB budget)
+2. A new setting, `CONTROLPLANE_LLAMACPP_CACHE_RAM_MB` (MiB), defaults to 512; 0 turns the cache off. A negative or non-whole value makes the control plane refuse to start with a clear error. llama.cpp's own `-1` (unlimited) is refused because it can't be fit-checked. (suggestion)
+3. It applies to llama.cpp containers started after the change: deploy, redeploy and crash restart. Containers already running keep the old behaviour until they're redeployed. vLLM and the fake engine are unchanged; vLLM keeps its prefix cache inside its GPU share. (suggestion)
+4. Fit check: for llama.cpp versions, memory needed = weights + KV cache + overhead + prompt cache (the setting). This counts both for the version being deployed and for every CPU deployment already holding memory. The fake engine has no prompt cache. (you)
+5. The "does not fit" message names the cache, for example `needs 1.8 GB (weights 0.6 GB + KV cache 0.2 GB + overhead 0.5 GB + prompt cache 0.5 GB)`. The GPU message is unchanged. (suggestion)
+6. With the defaults, deploying v2 or v3 while v1 is deployed (as a rollout does) still fits. With the setting at 1024, the second version is refused with the message from rule 5. (you)
+7. What the cache does, explained in a code comment, `docs/benchmarks.md` and known limits: when a slot starts a new chat, llama.cpp saves that slot's previous prompt state into this cache. A later chat whose prompt starts the same way (the same system prompt, the next turn of a conversation, a repeated question) reloads that state instead of reading the prompt again, so its first token comes sooner. When the cache is full, older states are dropped (to be confirmed in the live check, rule 10). With 0, only the prompt still held in a slot can be reused. (you)
+8. Control-plane pytest tests cover rules 1–6: the container command, the setting's checks, the fit arithmetic, the messages, and the rollout pairs. (standard: CLAUDE.md)
+9. You run `./dev.sh up`, which rebuilds the control plane from cached layers; if a download starts, stop it. (you: no downloads without asking)
+10. Live check: redeploy `:1`, measure llama.cpp's own memory (cgroup `anon`) idle, then after every 48 direct chats at 4 users. It passes if growth stays at most 512 MiB + 10% and the memory levels off (48 chats add less than 32 MiB) within 240 chats. Before the fix, 48 chats added 292 MiB. (suggestion: proves the bound and the dropping of old states; amended by the user after the live check: it first said "after 48, 96 and 144 chats", and 144 was an estimate)
+11. Re-run the full benchmark as claude-temp9, under a separate `XDG_CONFIG_HOME`. The re-run replaces all tables and numbers in `docs/benchmarks.md`. The earlier run's two files stay in `docs/benchmarks/data/`, quoted only in one short "before the cache limit" memory comparison. (you: re-run and update; suggestion: keep the before/after memory evidence)
+12. Known limits: the "prompt cache can use gigabytes" line becomes "bounded at 512 MiB per llama.cpp model and counted by the fit check; changing the setting needs a redeploy". Plus one change-log entry. (suggestion)
+
+### What changed
+**The prompt cache.** When llama.cpp starts a new chat in one of its 4 *slots* (places where
+it writes an answer), it saves what it had worked out for that slot's previous prompt. A later
+chat whose prompt starts the same way reloads it instead of reading the whole prompt again.
+That happens with the same system prompt, the next turn of a conversation, or a repeated
+question, and its first token then comes sooner. llama.cpp's own limit for this cache is
+8,192 MiB, more than the whole laptop has. offserve now starts every llama.cpp model with
+`--cache-ram 512`; when the cache is full, llama.cpp drops the oldest saved prompt.
+
+The limit is a new control plane setting, `CONTROLPLANE_LLAMACPP_CACHE_RAM_MB` (default 512,
+0 = no cache). A value that is negative or not a whole number stops the control plane at start,
+naming the setting. A changed value applies to model containers started afterwards (deploy a
+running model again to apply it).
+
+**The fit check** (the check before a deploy that the model fits in the memory set aside for
+models, 4 GB by default) now counts the 0.5 GB prompt cache for every llama.cpp model. For
+example, a model that is too big now says:
+
+```
+qwen3-0.6b-gguf:1 does not fit: needs 5.4 GB (weights 0 GB + KV cache 4.4 GB + overhead 0.5 GB + prompt cache 0.5 GB), but the CPU memory for models is 4 GB. Try a smaller --max-model-len.
+```
+
+Two versions during a rollout still fit: version 1 with 2 or 3 needs 3.4 or 3.3 GB of the 4 GB.
+With a 1 GiB cache, version 2 next to version 1 would be refused, which is why 512 was chosen.
+
+**Checked live** after `./dev.sh up`, with version 1 deployed again (its container now shows
+`--cache-ram 512`), by measuring llama.cpp's own memory (not counting the model file) while
+sending chats directly at 4 users. All 240 chats succeeded:
+
+| Chats | llama.cpp's own memory | Growth over idle | Added by the last 48 |
+| --- | --- | --- | --- |
+| 0 (idle) | 283.4 MiB | | |
+| 48 | 564.4 MiB | 281.0 MiB | 281.0 MiB |
+| 96 | 719.0 MiB | 435.6 MiB | 154.6 MiB |
+| 144 | 800.9 MiB | 517.5 MiB | 81.9 MiB |
+| 192 | 832.0 MiB | 548.6 MiB | 27.5 MiB |
+| 240 | 829.4 MiB | 546.0 MiB | -2.6 MiB |
+
+Results, exactly as measured:
+
+- **The bound passed:** at most +549 MiB (548.6) of the 563 MiB allowed (512 MiB + 10%).
+  llama.cpp's log showed it dropping the oldest saved prompts (`removing oldest entry`, about
+  17 MiB each).
+- **The plateau check at 144 chats failed:** the 144-chat point of the rule as first written was
+  an estimate, and the last 48 chats before it still added +81.9 MiB (more than 32 MiB).
+- **The plateau came between 192 and 240 chats:** the batches ending there added +27.5 MiB,
+  then -2.6 MiB. The user accepted this result and amended rule 10 to "levels off within 240
+  chats", which it does.
+
+Before the fix, the first 48 chats alone added 292 MiB, and growth went on to 4 GiB in the
+benchmark.
+
+The full benchmark is run again next, and `docs/benchmarks.md` is updated from it (rule 11).
+
+### Files changed
+- `controlplane/src/controlplane/core/config.py`: the new setting, with what the cache does.
+- `controlplane/src/controlplane/runtime/engines.py`: llama.cpp containers start with `--cache-ram`.
+- `controlplane/src/controlplane/main.py`: passes the setting to the containers and to the fit check.
+- `controlplane/src/controlplane/features/deployments/fit_check.py`: the memory needed can include a prompt cache.
+- `controlplane/src/controlplane/features/deployments/service.py`: the fit check counts the prompt cache for llama.cpp models, new and already deployed.
+- `controlplane/src/controlplane/features/deployments/errors.py`: the "does not fit" message names the prompt cache.
+- `controlplane/tests/features/deployments/test_prompt_cache.py`: new; tests for rules 1 to 6.
+- `controlplane/tests/features/deployments/test_deploy.py`, `test_draining.py`, `controlplane/tests/features/fake_engine/test_fake_engine.py`: the expected memory numbers now include the 0.5 GB prompt cache.
+- `docs/phase-2.md`: the new setting in the settings table.
+- `docs/known-limits.md`: the prompt cache line now describes the bound, the fit check and the measured numbers.
+
+---
+
 ## CPU benchmark of the model through the gateway and direct (Phase 7, step 1)
 
 **Date and time:** 2026-12-24 17:37 IST

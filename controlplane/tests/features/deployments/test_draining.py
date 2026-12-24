@@ -456,7 +456,8 @@ async def test_drain_rule12_draining_deployment_counts_in_the_fit_check(
 ) -> None:
     await register_cpu_model(client, models_dir, name="a")
     await register_cpu_model(client, models_dir, name="b")
-    # 16384 tokens = 1.75 GB of KV cache + 0.5 GB overhead = 2.25 GB each; two need 4.5 GB.
+    # 16384 tokens = 1.75 GB of KV cache + 0.5 GB overhead + 0.5 GB llama.cpp prompt cache
+    # = 2.75 GB each (shown as 2.8 GB); two need 5.5 GB.
     await deploy(client, "a", "1", max_model_len=16384)
     await reconcile()
     await reconcile()
@@ -466,7 +467,7 @@ async def test_drain_rule12_draining_deployment_counts_in_the_fit_check(
     response = await deploy(client, "b", "1", max_model_len=16384)
 
     assert response.status_code == 422
-    assert "(a:1 uses 2.3 GB)" in response.json()["detail"]
+    assert "(a:1 uses 2.8 GB)" in response.json()["detail"]
 
 
 # ---- rule 14: the deployments gauge has an 8th state, draining ----

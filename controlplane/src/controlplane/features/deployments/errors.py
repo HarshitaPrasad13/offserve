@@ -53,9 +53,13 @@ class StillStopping(DeploymentError):
 
 
 def _parts(need: MemoryNeed) -> str:
+    cache = (
+        f" + prompt cache {format_gb(need.prompt_cache_bytes)}" if need.prompt_cache_bytes else ""
+    )
     return (
         f"needs {format_gb(need.total_bytes)} (weights {format_gb(need.weights_bytes)} + "
-        f"KV cache {format_gb(need.kv_cache_bytes)} + overhead {format_gb(need.overhead_bytes)})"
+        f"KV cache {format_gb(need.kv_cache_bytes)} + overhead {format_gb(need.overhead_bytes)}"
+        f"{cache})"
     )
 
 

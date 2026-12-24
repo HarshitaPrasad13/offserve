@@ -131,8 +131,9 @@ async def test_fake_rule28_a_fake_version_counts_as_0_1_gb_in_the_fit_check(
     from support import register_cpu_model
 
     await register_cpu_model(client, models_dir, version="1")
-    # The llama.cpp test model needs about 0.72 GB; 0.85 GB leaves room for 0.1 GB, not 0.6.
-    on = make_app(allow_fake_engine=True, cpu_memory_gb=0.85)
+    # The llama.cpp test model needs about 1.22 GB (0.72 GB + its 0.5 GB prompt cache since the
+    # "prompt cache memory" fix); 1.35 GB leaves room for 0.1 GB, not 0.6.
+    on = make_app(allow_fake_engine=True, cpu_memory_gb=1.35)
     async with await _client(on, client.headers) as c:
         await _register_fake(c, models_dir)
         first = await deploy(c, NAME, "1")

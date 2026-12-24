@@ -130,9 +130,10 @@ class LlamaCppAdapter(_HttpServerAdapter):
     busy_metrics = ("llamacpp:requests_processing", "llamacpp:requests_deferred")
     model_dir = "/model"
 
-    def __init__(self, image: str, install: str = "offserve") -> None:
+    def __init__(self, image: str, install: str = "offserve", cache_ram_mb: int = 512) -> None:
         self.image = image
         self.install = install
+        self.cache_ram_mb = cache_ram_mb
 
     def container_spec(self, plan: ServerPlan) -> ContainerSpec:
         model_file = f"{self.model_dir}/{PurePosixPath(plan.host_model_path).name}"
@@ -154,6 +155,9 @@ class LlamaCppAdapter(_HttpServerAdapter):
                 "--jinja",
                 # GET /metrics: how many requests it is running and queueing, for draining.
                 "--metrics",
+                # The prompt cache's size in MiB, bounded (CONTROLPLANE_LLAMACPP_CACHE_RAM_MB).
+                "--cache-ram",
+                str(self.cache_ram_mb),
             ),
             environment=OFFLINE_ENVIRONMENT,
             mounts=(Mount(source=plan.host_model_path, target=model_file),),
@@ -197,9 +201,10 @@ def build_adapters(
     llamacpp_image: str,
     fake_image: str = "python:3.12.16-slim-bookworm",
     install: str = "offserve",
+    llamacpp_cache_ram_mb: int = 512,
 ) -> dict[Engine, EngineAdapter]:
     return {
         Engine.VLLM: VllmAdapter(vllm_image, install),
-        Engine.LLAMACPP: LlamaCppAdapter(llamacpp_image, install),
+        Engine.LLAMACPP: LlamaCppAdapter(llamacpp_image, install, llamacpp_cache_ram_mb),
         Engine.FAKE: FakeAdapter(fake_image, install),
     }

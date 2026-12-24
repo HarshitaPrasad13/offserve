@@ -56,6 +56,15 @@ class Settings(DatabaseSettings):
     # Fixed extra memory each model server needs beyond weights and KV cache.
     gpu_overhead_gb: float = Field(default=0.5, ge=0)
     cpu_overhead_gb: float = Field(default=0.5, ge=0)
+    # llama.cpp's prompt cache, in MiB (its --cache-ram). When a slot starts a new chat,
+    # llama.cpp saves that slot's previous prompt state here; a later chat whose prompt starts
+    # the same way (same system prompt, the next turn, a repeated question) reloads it instead
+    # of reading the prompt again, so its first token comes sooner. Full: older states are
+    # dropped. llama.cpp's own default (8192) is more than a small machine has, so it is
+    # bounded, and the fit check counts it. 512 is the largest round value with which two
+    # versions of qwen3-0.6b-gguf still fit the default 4 GB during a rollout. 0 turns the cache
+    # off (only the prompt still in a slot is reused); llama.cpp's -1 (unlimited) is refused.
+    llamacpp_cache_ram_mb: int = Field(default=512, ge=0)
 
     # Docker runtime. host_models_dir is the same models folder as the Docker host sees it:
     # model containers are started by the host's Docker, so their mounts use host paths.

@@ -87,6 +87,7 @@ def create_app(
             settings.llamacpp_image,
             settings.fake_engine_image,
             settings.install_id,
+            settings.llamacpp_cache_ram_mb,
         ),
         probe=probe or http_health_probe(probe_client),
         host_models_dir=settings.host_models_dir,
@@ -148,6 +149,7 @@ def create_app(
         default_max_model_len=settings.default_max_model_len,
         gpu_overhead_gb=settings.gpu_overhead_gb,
         cpu_overhead_gb=settings.cpu_overhead_gb,
+        llamacpp_cache_ram_mb=settings.llamacpp_cache_ram_mb,
         allow_fake_engine=settings.allow_fake_engine,
     )
     install_error_handlers(app)

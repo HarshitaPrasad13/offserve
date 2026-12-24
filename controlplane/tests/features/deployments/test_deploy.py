@@ -202,12 +202,14 @@ async def test_rule_29_cpu_model_too_big_for_cpu_memory_is_refused(
     await register_cpu_model(client, models_dir)
 
     # 40960 tokens x 114 688 bytes = 4.4 GB of KV cache > 4 GB of CPU memory for models.
+    # (Plus llama.cpp's 0.5 GB prompt cache since the "prompt cache memory" fix, rule 5.)
     response = await deploy(client, "qwen3-0.6b-gguf", "1", max_model_len=40960)
 
     assert response.status_code == 422
     assert response.json()["detail"] == (
-        "qwen3-0.6b-gguf:1 does not fit: needs 4.9 GB (weights 0 GB + KV cache 4.4 GB + "
-        "overhead 0.5 GB), but the CPU memory for models is 4 GB. Try a smaller --max-model-len."
+        "qwen3-0.6b-gguf:1 does not fit: needs 5.4 GB (weights 0 GB + KV cache 4.4 GB + "
+        "overhead 0.5 GB + prompt cache 0.5 GB), but the CPU memory for models is 4 GB. "
+        "Try a smaller --max-model-len."
     )
 
 
@@ -216,17 +218,18 @@ async def test_rule_29_cpu_memory_used_by_other_cpu_models_counts(
 ) -> None:
     await register_cpu_model(client, models_dir, name="a")
     await register_cpu_model(client, models_dir, name="b")
-    # 16384 tokens = 1.75 GB of KV cache, + 0.5 GB overhead = 2.25 GB each; two need 4.5 GB.
-    # (Shown rounded to one decimal, so 1.75 shows as 1.8 and 2.25 plus the file as 2.3.)
+    # 16384 tokens = 1.75 GB of KV cache, + 0.5 GB overhead + 0.5 GB prompt cache (since the
+    # "prompt cache memory" fix) = 2.75 GB each; two need 5.5 GB. (Shown rounded to one
+    # decimal, so 1.75 shows as 1.8, and 2.75 plus the file as 2.8.)
     assert (await deploy(client, "a", "1", max_model_len=16384)).status_code == 201
 
     response = await deploy(client, "b", "1", max_model_len=16384)
 
     assert response.status_code == 422
     assert response.json()["detail"] == (
-        "b:1 does not fit: needs 2.3 GB (weights 0 GB + KV cache 1.8 GB + overhead 0.5 GB), "
-        "but only 1.7 GB of the 4 GB CPU memory for models is free (a:1 uses 2.3 GB). "
-        "Try a smaller --max-model-len."
+        "b:1 does not fit: needs 2.8 GB (weights 0 GB + KV cache 1.8 GB + overhead 0.5 GB + "
+        "prompt cache 0.5 GB), but only 1.2 GB of the 4 GB CPU memory for models is free "
+        "(a:1 uses 2.8 GB). Try a smaller --max-model-len."
     )
 
 
