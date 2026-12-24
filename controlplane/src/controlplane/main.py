@@ -6,7 +6,8 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import Depends, FastAPI
 
-from controlplane.core.config import Settings
+from controlplane.core import site_settings
+from controlplane.core.config import SITE_SETTINGS, Settings
 from controlplane.core.db import create_engine, create_sessionmaker
 from controlplane.core.http_errors import install_error_handlers
 from controlplane.core.permissions import ADMIN_PREFIX
@@ -56,8 +57,9 @@ def create_app(
     """Build the app. Tests pass a fake `driver`, `probe`, `busy_probe`, `eval_asker`,
     `clock` and `gateway_metrics` instead of Docker, HTTP and the real time."""
     # Settings() raises if CONTROLPLANE_ADMIN_TOKEN, _ROUTES_TOKEN or _METRICS_TOKEN is missing
-    # or too short, so the app refuses to start without safe tokens.
-    settings = settings or Settings()
+    # or too short, so the app refuses to start without safe tokens. A wrong value in .env stops
+    # it with one line naming the setting (Phase 7).
+    settings = settings or site_settings.load(Settings, SITE_SETTINGS)
     engine = create_engine(settings.database_url)
     sessionmaker = create_sessionmaker(engine)
     if driver is None:

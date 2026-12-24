@@ -6,7 +6,8 @@ from collections.abc import AsyncIterator, Callable
 import httpx
 from fastapi import FastAPI
 
-from gateway.core.config import Settings
+from gateway.core import site_settings
+from gateway.core.config import SITE_SETTINGS, Settings
 from gateway.core.errors import install_error_handlers
 from gateway.core.logging import setup_logging
 from gateway.core.request_context import RequestContextMiddleware
@@ -29,7 +30,8 @@ def create_app(
     route_loader: RouteLoader | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
-    settings = settings or Settings()
+    # A wrong value in .env stops the start with one line naming the setting (Phase 7).
+    settings = settings or site_settings.load(Settings, SITE_SETTINGS)
     setup_logging()
     if key_loader is None:
         if not settings.database_url:

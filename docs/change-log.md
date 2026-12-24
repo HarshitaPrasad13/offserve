@@ -6,6 +6,126 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Settings in `.env` reach the control plane and the gateway, and upgrades keep them
+
+**Date and time:** 2026-12-24 21:36 IST
+
+### What the user wanted
+While writing the GPU runbook it turned out that a site could not change most control plane
+settings: the memory the deploy check counts with, the eval gate's margin, the prompt cache size,
+the drain time. Setting them in `.env` (the settings file in the stack's folder) did nothing,
+because the Compose file (the file that describes the services Docker starts) passed the control
+plane only a fixed list. Changing them meant editing that Compose file, which every upgrade
+replaces, so a site would lose its changes at each upgrade. The user wanted this fixed before the
+v1.0.0 release: every setting a site may need can be set in `.env`, and an upgrade never loses
+them. The user then asked for the same treatment of the gateway's settings in the same change,
+for the same reason, with internal wiring kept fixed.
+
+### Agreed rules
+1. Bug fix: each of these settings, written in `.env` as `CONTROLPLANE_<NAME>=value`, reaches the control plane after the next `./dev.sh up`: `GPU_MEMORY_GB`, `CPU_MEMORY_GB`, `GPU_SHARE_LIMIT`, `DEFAULT_GPU_SHARE`, `DEFAULT_MAX_MODEL_LEN`, `GPU_OVERHEAD_GB`, `CPU_OVERHEAD_GB`, `LLAMACPP_CACHE_RAM_MB`, `EVAL_GATE_MARGIN`, `DRAIN_TIMEOUT_SECONDS`, `ALLOW_FAKE_ENGINE` (already works), `DEFAULT_BURST`, `DEFAULT_REFILL_PER_SECOND`. The test, with `CONTROLPLANE_CPU_MEMORY_GB=1`, expects the fit check to say 1 GB; it fails before and passes after. (you; suggestion for the last two: a team's default rate limit)
+2. A setting missing from `.env`, or written with no value (`CONTROLPLANE_GPU_MEMORY_GB=`), keeps its default; defaults live only in the control plane, not repeated in the Compose file. (suggestion: one place to change a default)
+3. These stay fixed and cannot be set from `.env`: the database address, tokens, network, install id, gateway address and CA file (internal wiring), the model folders (that is `MODELS_DIR`), the engine images (pinned, shipped in the bundle and scanned; another image would be none of these), and the deployment loop's interval (0 stops the loop; tests only). (suggestion)
+4. `./dev.sh up` (and so the installer) warns about any other `CONTROLPLANE_*` line in `.env` (except `CONTROLPLANE_PORT`): `warning: .env: CONTROLPLANE_GPU_MEMORY is not a setting offserve reads; ignored`, and goes on. (suggestion: catches typos)
+5. A wrong value (not a number, out of range): the control plane does not start, and `./dev.sh up` exits 1 as soon as it has stopped (instead of waiting up to 180 s for the timeout), printing `error: .env: CONTROLPLANE_GPU_MEMORY_GB must be greater than 0`. The installer's start and an upgrade's start fail the same way, with the message, and the upgrade prints its rollback command as today. (suggestion)
+6. The allowed ranges stay as they are today, and `docs/phase-2.md` gets a "range" column (memory over 0, shares over 0 and at most 1, margin 0 to 100, whole numbers where they are whole today). (suggestion)
+7. An upgrade changes only the `OFFSERVE_VERSION` line of `.env`; every other line stays byte for byte, and the control plane uses the same values after the upgrade. A rollback restores the `.env` from before the upgrade. (you)
+8. `./dev.sh init` and the installer write a new `.env` with a commented-out list of these settings and their defaults, so nothing changes until a line is uncommented. An existing `.env` is never rewritten. (suggestion: shows a site what it may set)
+9. A changed value applies at the next `./dev.sh up`, which restarts the control plane; model containers already running keep their start options (the cache size) until deployed again. (standard: Compose recreates a service whose environment changed)
+10. None of these settings is a secret; secrets stay files in `secrets/`, and no secret is in any container's environment. (you: Phase 5 rule)
+11. Tests first, shown failing: pytest for rules 2, 5 and 6; a new `tests/e2e/settings-config.sh` (offline, in CI) using `docker compose config` for rules 1, 3 and 9 and stand-ins for rules 4, 5 and 8; `install-config.sh` for rule 7. (standard: CLAUDE.md)
+12. Live check after the user's `./dev.sh up`: with `CONTROLPLANE_CPU_MEMORY_GB=1`, deploying `qwen3-0.6b-gguf:2` is refused naming 1 GB; with the line removed, it is as before; with `CONTROLPLANE_GPU_MEMORY_GB=0`, `./dev.sh up` stops with the rule 5 message. (suggestion)
+13. `docs/phase-2.md` and `docs/install.md` say the settings go in `.env`; the known-limits line becomes "Fixed in Phase 7"; the README bullet is removed; the GPU runbook marks the to-do done; one change-log entry. (suggestion)
+
+The user also asked (you) for rules 1 to 10 to apply to the gateway's settings, written as
+`GATEWAY_<NAME>` in `.env`, with its internal wiring kept fixed as in rule 3. The gateway's
+settings a site may change: `DEFAULT_MAX_TOKENS`, `MAX_TOKENS_CAP`, `MAX_BODY_BYTES`,
+`CONNECT_TIMEOUT`, `READ_TIMEOUT`, `NOT_READY_RETRY_AFTER_SECONDS`, `ROUTES_REFRESH_SECONDS` and
+`KEY_REFRESH_SECONDS`. Fixed: its database address, the control plane's address, the CA file and
+the tokens. `GATEWAY_PORT` and `GATEWAY_LISTEN` are not warned about. As rule 6 keeps ranges as
+they were, and the gateway's settings had none, they are only checked for the kind of value (a
+whole number, or a number).
+
+### What changed
+**Settings now live in `.env`.** A new `.env` (from `./dev.sh init` or the installer) ends with
+the list of everything a site may change, each line commented out (it starts with `#`, so it is
+only a note) and showing its default:
+
+```
+# CONTROLPLANE_GPU_MEMORY_GB=4
+# CONTROLPLANE_EVAL_GATE_MARGIN=10
+# GATEWAY_MAX_BODY_BYTES=1048576
+...
+```
+
+To change one, remove the `# ` and write the new value, then run `./dev.sh up`; the service is
+restarted with it. An existing `.env` is not rewritten; the same list is in
+`deploy/settings.env.example`, and `docs/phase-2.md` says what each setting means and allows.
+
+**Mistakes are caught.** A wrong value stops `./dev.sh up` at once, instead of after a 3-minute
+wait, with one line per wrong setting:
+
+```
+error: .env: CONTROLPLANE_GPU_MEMORY_GB must be greater than 0
+The control plane or the gateway did not start because of a setting in .env (allowed values: docs/phase-2.md). Fix it, then run ./dev.sh up again.
+```
+
+A name offserve does not read (a typo, or one of the fixed settings) gives
+`warning: .env: CONTROLPLANE_GPU_MEMORY is not a setting offserve reads; ignored`, and the start
+goes on.
+
+**Upgrades keep them.** An upgrade only changes the version line of `.env`, so the settings stay,
+and the new version uses them. A rollback puts back the `.env` from before the upgrade. The live
+installer test (`tests/e2e/install-live.sh`, run before each release) now also writes two
+settings before the upgrade and checks them after the upgrade, the rollback and the second
+upgrade.
+
+**Two older checks follow the new rule 2.** An empty value is no longer refused: the prompt cache
+setting written as `CONTROLPLANE_LLAMACPP_CACHE_RAM_MB=` keeps its default 512, and the fake engine
+switch arrives empty from Compose and stays off (its default).
+
+**Checked live** on this laptop, as the temporary admin claude-temp10 (with its own login
+folder, logged out afterwards):
+
+- With `CONTROLPLANE_CPU_MEMORY_GB=1`, the control plane got the value, and deploying version 2
+  was refused: `qwen3-0.6b-gguf:2 does not fit: needs 1.6 GB (...), but only 0 GB of the 1 GB CPU
+  memory for models is free (qwen3-0.6b-gguf:1 uses 1.8 GB)`. Version 1 kept running.
+- With the line removed, the budget was 4 GB again (a too-large deploy said "of the 4 GB CPU
+  memory"), and nothing was deployed.
+- With `CONTROLPLANE_GPU_MEMORY_GB=0`, `./dev.sh up` stopped after 11 s with exit code 1 and the
+  line `error: .env: CONTROLPLANE_GPU_MEMORY_GB must be greater than 0`; the running model was not
+  touched.
+- `.env` was then put back exactly as it was; the stack came up, version 1 was ready and the audit
+  chain was intact (200 entries).
+
+Before the fix, the new tests failed (all of the new checks in `settings-config.sh`, 41 of 82
+new control plane tests, 20 of 36 new gateway tests, 2 installer checks); after it, they all
+pass, as do the whole gateway (230), CLI (156) and control plane (509, 11 skipped) suites and
+every offline check script.
+
+### Files changed
+- `deploy/settings.env.example`: new; the list of settings a site may change, each commented out with its default.
+- `deploy/compose/compose.yaml`: passes each of those settings from `.env` to the control plane or the gateway, empty when `.env` leaves it out.
+- `controlplane/src/controlplane/core/config.py`, `gateway/src/gateway/core/config.py`: the list of site settings, and an empty value keeps the default.
+- `controlplane/src/controlplane/core/site_settings.py`, `gateway/src/gateway/core/site_settings.py`: new; turn a wrong value into one clear line naming the `.env` setting, and stop the start.
+- `controlplane/src/controlplane/main.py`, `gateway/src/gateway/main.py`: read the settings that way at start.
+- `dev.sh`: `init` adds the list to a new `.env`; `up` warns about unknown names and stops at once when a service refuses a value.
+- `deploy/install/install.py`: a new install's `.env` gets the list (instead of the single fake-engine line).
+- `cli/src/platform_cli/features/teams/commands.py`: the help of `teams create` says the default limits can be changed in `.env`.
+- `.env.example`: points to the list of settings.
+- `controlplane/tests/core/test_site_settings.py`, `gateway/tests/core/test_site_settings.py`: new; tests for rules 2, 5, 6, 8 and 10.
+- `controlplane/tests/features/deployments/test_prompt_cache.py`: an empty value is no longer expected to be refused (rule 2).
+- `tests/e2e/settings-config.sh`: new; offline checks for rules 1 to 5, 8, 9, 10 and 13.
+- `tests/e2e/install-config.sh`: the installer's new `.env`, the upgrade's change to it, and the rollback (rules 7 and 8).
+- `tests/e2e/install-live.sh`: the live upgrade test keeps and uses two settings (rule 7).
+- `tests/e2e/rollouts-config.sh`: the fake engine switch may arrive empty from Compose (rule 2).
+- `.github/workflows/ci.yaml`: runs the new check.
+- `docs/phase-2.md`: the settings tables, with ranges, for the control plane and the gateway, and how to change them.
+- `docs/install.md`: a "Settings" section for sites.
+- `docs/known-limits.md`: the limit is marked fixed; a new line says the gateway's settings have no range checks.
+- `docs/gpu-runbook.md`, `docs/decisions/eval-gate-margin.md`, `README.md`: no longer say the settings cannot be changed.
+
+---
+
 ## offserve's code is under the Apache License 2.0
 
 **Date and time:** 2026-12-24 20:27 IST

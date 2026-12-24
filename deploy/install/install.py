@@ -540,8 +540,11 @@ def write_env(folder: Path, state: dict) -> None:
         f"PROMETHEUS_PORT={ports['prometheus']}",
         f"GRAFANA_PORT={ports['grafana']}",
         f'OFFSERVE_CLI="{state["python"]} {folder / "bin" / "platform"}"',
-        "CONTROLPLANE_ALLOW_FAKE_ENGINE=false",
     ]
+    # The settings a site may change, all commented out (Phase 7, ".env settings" rule 8).
+    template = folder / "deploy" / "settings.env.example"
+    if template.is_file():
+        lines += ["", *template.read_text().splitlines()]
     env = folder / ".env"
     env.write_text("\n".join(lines) + "\n")
     env.chmod(0o600)

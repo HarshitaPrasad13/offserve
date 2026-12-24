@@ -5,13 +5,33 @@ from controlplane.core.secret_files import SecretFiles
 
 # Settings that may come from files named by CONTROLPLANE_<NAME>_FILE (Phase 5 step 5).
 SECRET_SETTINGS = ("admin_token", "routes_token", "metrics_token")
+# Settings a site may change in .env (Phase 7): Compose passes exactly these from .env, and
+# deploy/settings.env.example lists them with their defaults. The rest is internal wiring.
+SITE_SETTINGS = (
+    "gpu_memory_gb",
+    "cpu_memory_gb",
+    "gpu_share_limit",
+    "default_gpu_share",
+    "default_max_model_len",
+    "gpu_overhead_gb",
+    "cpu_overhead_gb",
+    "llamacpp_cache_ram_mb",
+    "eval_gate_margin",
+    "drain_timeout_seconds",
+    "allow_fake_engine",
+    "default_burst",
+    "default_refill_per_second",
+)
 
 
 class DatabaseSettings(BaseSettings):
     """The settings Alembic needs. Kept separate so migrations never need the admin token."""
 
     # hide_input_in_errors: a bad value (e.g. a too-short token) is never echoed in the error.
-    model_config = SettingsConfigDict(env_prefix="CONTROLPLANE_", hide_input_in_errors=True)
+    # env_ignore_empty: a setting .env leaves out arrives empty from Compose and keeps its default.
+    model_config = SettingsConfigDict(
+        env_prefix="CONTROLPLANE_", hide_input_in_errors=True, env_ignore_empty=True
+    )
 
     database_url: str
 

@@ -55,5 +55,4 @@ qwen3-0.6b-gguf:3 scored 12.5 on general v1, below the pass mark 45.0 (qwen3-0.6
 - The gate measures only what the 40 questions ask. It is a floor against broken versions, not
   proof that a version is as good. The canary that follows watches errors and speed on real
   chats.
-- In the Compose stack, `CONTROLPLANE_EVAL_GATE_MARGIN` is not passed through from `.env` yet,
-  so changing it means editing `deploy/compose/compose.yaml`.
+- A site can change the margin in `.env` (`CONTROLPLANE_EVAL_GATE_MARGIN`, 0 to 100).

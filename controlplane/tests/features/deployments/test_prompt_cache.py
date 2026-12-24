@@ -73,7 +73,9 @@ class TestSetting:
         monkeypatch.setenv("CONTROLPLANE_LLAMACPP_CACHE_RAM_MB", "0")
         assert Settings().llamacpp_cache_ram_mb == 0
 
-    @pytest.mark.parametrize("bad", ["-1", "1.5", "abc", ""])
+    # An empty value is no longer refused: since the ".env settings" change (Phase 7, rule 2) it
+    # keeps the default, which test_site_settings.py checks.
+    @pytest.mark.parametrize("bad", ["-1", "1.5", "abc"])
     def test_rule2_negative_or_not_whole_is_refused_naming_the_setting(
         self, monkeypatch: pytest.MonkeyPatch, bad: str
     ) -> None:

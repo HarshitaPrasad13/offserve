@@ -375,7 +375,7 @@ EOF
   local ports='{"gateway": 18100, "controlplane": 18101, "prometheus": 18102, "grafana": 18103}'
   local common='"project": "offserve-t", "ports": '"$ports"', "python": "python3", "program_files": ["dev.sh", "bin/platform"], "status": "installed"'
   printf '{"version": "9.9.9", %s, "history": []}\n' "$common" >"$RB/backups/9.9.9-x/.offserve-install.json"
-  printf 'COMPOSE_PROJECT_NAME=offserve-t\nOFFSERVE_VERSION=9.9.9\n' >"$RB/backups/9.9.9-x/.env"
+  printf 'COMPOSE_PROJECT_NAME=offserve-t\nOFFSERVE_VERSION=9.9.9\nCONTROLPLANE_GPU_MEMORY_GB=24\nGATEWAY_READ_TIMEOUT=300\n' >"$RB/backups/9.9.9-x/.env"
   printf 'dump\n' >"$RB/backups/9.9.9-x/db.dump"
   tar -cf "$RB/backups/9.9.9-x/program.tar" -C "$RB" dev.sh bin/platform
   printf '{"version": "9.9.10", "previous_version": "9.9.9", "last_backup": "%s", "ready_before": ["m:1"], %s, "history": []}\n' \
@@ -392,6 +392,8 @@ rollback_run() {
 make_rollback_folder
 FAKE_READY_AFTER=2 rollback_run --admin claude-temp8 --password-stdin
 check "rule 23: a rollback whose model comes back ends well (exit 0)" 0 "$CODE"
+check "settings rule 7: a rollback restores the .env from before the upgrade, settings included" \
+  "$(cat "$RB/backups/9.9.9-x/.env")" "$(cat "$RB/.env")"
 has "rule 23: ... after waiting for the model that was ready before the upgrade" "$OUTPUT" '^Ready again: m:1$'
 check "rule 23: ... and says \"Rolled back\" only after that" "Ready again: m:1|Rolled back" \
   "$(grep -E '^(Ready again|Rolled back)' <<<"$OUTPUT" | sed 's/^\(Rolled back\).*/\1/' | paste -sd'|')"
@@ -469,6 +471,41 @@ check "rule 11: secrets/ stays private (700)" 700 "$(stat -c %a "$D/secrets" 2>/
 rm -rf "$D"
 vinstall "$TMP/good.tar" --colour blue
 check "rule 7: an option the installer does not know cannot be checked (exit 2)" 2 "$CODE"
+
+# ---- ".env settings" rules 7 and 8 (Phase 7): the .env the installer writes and upgrades ----
+# The installer's own steps, run on a scratch folder: a new install's .env (rule 8), then the
+# upgrade's change to it (rule 7), after a site has set two settings.
+ENVD="$TMP/envcheck"
+ENVFILE="$ENVD/.env"
+mkdir -p "$ENVD/deploy"
+cp "$SRC/deploy/settings.env.example" "$ENVD/deploy/" 2>/dev/null || true
+python3 -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import install
+ports = {"gateway": 18000, "controlplane": 18080, "prometheus": 18090, "grafana": 18030}
+install.write_env(Path(sys.argv[2]), {"project": "offserve-t", "version": "9.9.9", "ports": ports,
+                                      "listen": None, "python": sys.argv[3]})' \
+  "$SRC/deploy/install" "$ENVD" "$TMP/bin/python-3.12" >"$TMP/envcheck.out" 2>&1 || true
+template_lines() { grep -E '^# (CONTROLPLANE|GATEWAY)_' "$SRC/deploy/settings.env.example" 2>/dev/null || true; }
+if [[ -f "$ENVFILE" && -n "$(template_lines)" ]] && grep -qxFf <(template_lines) "$ENVFILE" &&
+  [[ "$(grep -cE '^# (CONTROLPLANE|GATEWAY)_' "$ENVFILE")" == "$(template_lines | grep -c .)" ]]; then
+  pass "settings rule 8: a new install's .env has the commented list of settings"
+else
+  fail "settings rule 8: a new install's .env has the commented list of settings"
+fi
+lacks "settings rule 8: ... and sets none of them (only the ports)" \
+  "$(grep -vE '^(CONTROLPLANE_PORT|GATEWAY_PORT|GATEWAY_LISTEN)=' "$ENVFILE" 2>/dev/null || true)" \
+  '^(CONTROLPLANE|GATEWAY)_'
+printf '%s\n' "CONTROLPLANE_GPU_MEMORY_GB=24" "GATEWAY_READ_TIMEOUT=300" "# a site's own note" >>"$ENVFILE"
+before="$(grep -v '^OFFSERVE_VERSION=' "$ENVFILE" || true)"
+python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import install; install.set_env_version(Path(sys.argv[2]), "9.9.10")' \
+  "$SRC/deploy/install" "$ENVD" 2>/dev/null || true
+check "settings rule 7: an upgrade changes OFFSERVE_VERSION in .env ..." "OFFSERVE_VERSION=9.9.10" \
+  "$(grep '^OFFSERVE_VERSION=' "$ENVFILE" || true)"
+check "settings rule 7: ... and keeps every other line, the settings included" "$before" \
+  "$(grep -v '^OFFSERVE_VERSION=' "$ENVFILE" || true)"
 
 # ---- rules 31 and 32 ----
 check "rule 31: CI runs this test" yes \

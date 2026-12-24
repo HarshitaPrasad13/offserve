@@ -195,9 +195,41 @@ cmd_init() {
 # Settings only. The secrets are files in secrets/ (never commit either).
 MODELS_DIR=$HOME/models
 EOF
+  # The settings a site may change, all commented out (Phase 7, ".env settings" rule 8).
+  if [[ -f deploy/settings.env.example ]]; then
+    { echo; cat deploy/settings.env.example; } >>.env
+  fi
   echo "Created .env (MODELS_DIR=$HOME/models; edit it if your model folder is elsewhere)."
   echo "Created secrets/ with ${#SECRETS[@]} random secrets (read one with: cat secrets/NAME)."
   ensure_tls
+}
+
+# ---- settings in .env (Phase 7, ".env settings" rules 4 and 5) ----
+# The names offserve reads from .env: the settings listed in deploy/settings.env.example, and
+# the ports and listen address that Compose itself uses.
+known_settings() {
+  echo CONTROLPLANE_PORT GATEWAY_PORT GATEWAY_LISTEN
+  sed -nE 's/^# ((CONTROLPLANE|GATEWAY)_[A-Z0-9_]+)=.*/\1/p' deploy/settings.env.example 2>/dev/null || true
+}
+
+# warn_unknown_settings: a warning for each CONTROLPLANE_ or GATEWAY_ line in .env that offserve
+# does not read (a typo, or internal wiring that cannot be changed); ./dev.sh goes on.
+warn_unknown_settings() {
+  local known name
+  # Without the list (an old install folder), every name would look unknown: say nothing.
+  [[ -f deploy/settings.env.example ]] || return 0
+  known=" $(known_settings | tr '\n' ' ') "
+  while IFS= read -r name; do
+    [[ "$known" == *" $name "* ]] ||
+      echo "warning: .env: $name is not a setting offserve reads; ignored" >&2
+  done < <(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((CONTROLPLANE|GATEWAY)_[A-Za-z0-9_]+)=.*/\2/p' .env)
+}
+
+# settings_errors: the lines in which the control plane or the gateway refused a value from .env
+# (empty while there are none).
+settings_errors() {
+  DOCKER_GID=0 compose logs --no-log-prefix controlplane gateway 2>/dev/null | grep -E '^error: \.env: ' |
+    awk '!seen[$0]++' || true
 }
 
 # env_value NAME: NAME's value in .env (its first line), without surrounding quotes.
@@ -693,6 +725,7 @@ cmd_up() {
     shift
   done
   require_env
+  warn_unknown_settings
   # An install made from the offline bundle (OFFSERVE_VERSION in .env; Phase 6 step 4) runs
   # the images it loaded and never builds: building needs the internet.
   if [[ "$OFFSERVE_VERSION" != latest ]]; then
@@ -739,7 +772,7 @@ cmd_up() {
   controlplane_url="https://127.0.0.1:${port:-8080}"
 
   echo "Waiting for the gateway, the control plane, Prometheus and Grafana (up to $((WAIT_SECONDS / 60)) min)..."
-  local start=$SECONDS gateway controlplane prometheus grafana
+  local start=$SECONDS gateway controlplane prometheus grafana errors
   while true; do
     gateway="starting"
     controlplane="starting"
@@ -753,6 +786,14 @@ cmd_up() {
     if [[ "$gateway" == "ok" && "$controlplane" == "ok" && "$prometheus" == "ok" &&
       "$grafana" == "ok" ]]; then
       break
+    fi
+    # A wrong value in .env stops the control plane or the gateway at once: say so now, instead
+    # of waiting for the time limit.
+    errors="$(settings_errors)"
+    if [[ -n "$errors" ]]; then
+      printf '%s\n' "$errors" >&2
+      echo "The control plane or the gateway did not start because of a setting in .env (allowed values: docs/phase-2.md). Fix it, then run ./dev.sh up again." >&2
+      exit 1
     fi
     if ((SECONDS - start >= WAIT_SECONDS)); then
       echo "Timed out: gateway=$gateway controlplane=$controlplane prometheus=$prometheus grafana=$grafana. Check ./dev.sh logs" >&2

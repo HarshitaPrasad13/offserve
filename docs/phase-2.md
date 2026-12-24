@@ -78,20 +78,59 @@ platform status                              # restarting, then loading, then re
 
 ## Settings
 
-All are environment variables of the control plane service (prefix `CONTROLPLANE_`):
+A site can change the settings below in `.env`, the settings file in the stack's folder
+(Phase 7). `./dev.sh init` and the installer write the whole list into a new `.env`, each line
+commented out with its default; the same list is in `deploy/settings.env.example`. To change
+one, remove the `# ` in front of its line, write the new value and run `./dev.sh up`, which
+restarts the service:
 
-| Setting | Default | What it means |
-| --- | --- | --- |
-| `GPU_MEMORY_GB` | 4 | GPU memory the fit check counts with |
-| `CPU_MEMORY_GB` | 4 | Memory all CPU (llama.cpp) models may use together |
-| `DEFAULT_GPU_SHARE` | 0.6 | `--gpu-share` when it is not given |
-| `GPU_SHARE_LIMIT` | 0.9 | Most of the GPU all GPU models may take together |
-| `DEFAULT_MAX_MODEL_LEN` | 2048 | `--max-model-len` when it is not given |
-| `GPU_OVERHEAD_GB` / `CPU_OVERHEAD_GB` | 0.5 | Extra memory each model server needs |
-| `LLAMACPP_CACHE_RAM_MB` | 512 | Phase 7: llama.cpp's prompt cache in MiB (its `--cache-ram`), counted by the fit check for each llama.cpp model; 0 turns it off. Applies to model containers started after a change (deploy again to apply it). |
-| `DRAIN_TIMEOUT_SECONDS` | 60 | Phase 4: longest wait for running answers before an undeployed model is stopped anyway (0 = stop at once) |
-| `VLLM_IMAGE` | `vllm/vllm-openai:v0.33.0` | Image for GPU models |
-| `LLAMACPP_IMAGE` | `ghcr.io/ggml-org/llama.cpp:server-b11977` | Image for CPU models |
+```bash
+# in .env
+CONTROLPLANE_GPU_MEMORY_GB=24
+```
+
+A setting left out (or written with no value) keeps its default. A wrong value stops `./dev.sh up`
+with one line naming it, for example
+`error: .env: CONTROLPLANE_GPU_MEMORY_GB must be greater than 0`. A name offserve does not read
+(a typo, or one of the fixed settings below) gives a warning, and is ignored. Upgrades keep `.env`
+as it is.
+
+**Control plane** (each name starts with `CONTROLPLANE_`):
+
+| Setting | Default | Range | What it means |
+| --- | --- | --- | --- |
+| `GPU_MEMORY_GB` | 4 | over 0 | GPU memory the fit check counts with |
+| `CPU_MEMORY_GB` | 4 | over 0 | Memory all CPU (llama.cpp) models may use together |
+| `DEFAULT_GPU_SHARE` | 0.6 | over 0, at most 1 | `--gpu-share` when it is not given |
+| `GPU_SHARE_LIMIT` | 0.9 | over 0, at most 1 | Most of the GPU all GPU models may take together |
+| `DEFAULT_MAX_MODEL_LEN` | 2048 | a whole number, at least 1 | `--max-model-len` when it is not given |
+| `GPU_OVERHEAD_GB` / `CPU_OVERHEAD_GB` | 0.5 | 0 or more | Extra memory each model server needs |
+| `LLAMACPP_CACHE_RAM_MB` | 512 | a whole number, 0 or more | Phase 7: llama.cpp's prompt cache in MiB (its `--cache-ram`), counted by the fit check for each llama.cpp model; 0 turns it off. Applies to model containers started after a change (deploy again to apply it). |
+| `DRAIN_TIMEOUT_SECONDS` | 60 | 0 or more | Phase 4: longest wait for running answers before an undeployed model is stopped anyway (0 = stop at once) |
+| `EVAL_GATE_MARGIN` | 10 | 0 to 100 | Phase 4: how many points below the old version's score a new version may score and still pass the eval gate |
+| `ALLOW_FAKE_ENGINE` | false | true or false | Phase 4: allow the fake test engine (`*.fake.json`); for tests only |
+| `DEFAULT_BURST` | 20 | a whole number, at least 1 | The rate limit's burst for a new team when `teams create` gives none |
+| `DEFAULT_REFILL_PER_SECOND` | 2 | over 0 | The rate limit's refill per second for a new team when `teams create` gives none |
+
+**Gateway** (each name starts with `GATEWAY_`). These have no range checks yet, only the kind
+of value: a whole number or a number.
+
+| Setting | Default | Kind | What it means |
+| --- | --- | --- | --- |
+| `DEFAULT_MAX_TOKENS` | 256 | whole number | `max_tokens` for a chat that gives none |
+| `MAX_TOKENS_CAP` | 1024 | whole number | The largest `max_tokens` a chat may ask for (more is refused with 400) |
+| `MAX_BODY_BYTES` | 1048576 | whole number | The largest request body, in bytes (more is refused with 413) |
+| `CONNECT_TIMEOUT` | 5 | number | Seconds to wait for a connection to a model server |
+| `READ_TIMEOUT` | 120 | number | Seconds to wait for the next part of a model server's answer |
+| `NOT_READY_RETRY_AFTER_SECONDS` | 5 | whole number | The `Retry-After` sent with 503 while a model is not ready yet |
+| `ROUTES_REFRESH_SECONDS` | 2 | number | How often the gateway reads the list of models again |
+| `KEY_REFRESH_SECONDS` | 5 | number | How often the gateway reads the API keys again (a revoked key works until then) |
+
+**Fixed**, not read from `.env`: the database addresses, the tokens, the networks, the install's
+name, the addresses of the gateway and the control plane, the certificates, the model folders
+(set with `MODELS_DIR`), the deployment loop's interval, and the engine images
+(`vllm/vllm-openai:v0.33.0`, `ghcr.io/ggml-org/llama.cpp:server-b11977`), which are pinned,
+shipped in the bundle and scanned.
 
 The platform never downloads images, because it must work offline. Load each image once
 with `docker pull <image>` before deploying a model that uses it.

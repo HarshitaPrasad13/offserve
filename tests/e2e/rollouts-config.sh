@@ -119,7 +119,9 @@ import json, sys
 env = json.loads(sys.argv[1])["services"]["controlplane"].get("environment", {})
 print(env.get("CONTROLPLANE_ALLOW_FAKE_ENGINE"))
 ' "$CONFIG")"
-if [[ "$FAKE_SWITCH" == false ]]; then
+# Since Phase 7 (".env settings" rule 2), a setting .env leaves out arrives empty, and the control
+# plane keeps its own default, false (its tests check that); before, Compose passed false.
+if [[ "$FAKE_SWITCH" == false || "$FAKE_SWITCH" == "" ]]; then
   pass "gate rule 24: the control plane gets CONTROLPLANE_ALLOW_FAKE_ENGINE=false by default"
 else
   fail "gate rule 24: the control plane gets CONTROLPLANE_ALLOW_FAKE_ENGINE=false by default ($FAKE_SWITCH)"

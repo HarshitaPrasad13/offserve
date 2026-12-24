@@ -100,6 +100,8 @@ jobs:
         run: tests/e2e/install-live-prepare-check.sh
       - name: "CPU benchmark: client, report maths, one version at a time, key handling (Phase 7 step 1)"
         run: tests/e2e/bench-config.sh
+      - name: "Settings in .env: Compose passes them, fixed wiring, dev.sh warnings and early stop, docs (Phase 7)"
+        run: tests/e2e/settings-config.sh
       - name: Install uv (examples/chat.py runs with it)
         run: |
           curl -LsSf https://astral.sh/uv/0.13.7/install.sh | sh

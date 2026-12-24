@@ -169,6 +169,22 @@ chat() { # prints the HTTP status of one short chat with the test team's key
 login() {
   platform login "$ADMIN" --password-stdin <"$PW" >/dev/null && LOGGED_IN=1
 }
+# ".env settings" rule 7: .env kept line for line (only OFFSERVE_VERSION changes), and the running
+# services use the settings in it.
+settings_checks() { # LABEL
+  check "settings rule 7: $1: .env holds the same lines (version aside)" \
+    "$ENV_BEFORE" "$(grep -v '^OFFSERVE_VERSION=' "$D/.env")"
+  check "settings rule 7: $1: the gateway runs with GATEWAY_READ_TIMEOUT=150 from .env" yes \
+    "$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \
+      "$(docker ps -q --filter label=com.docker.compose.project=$P --filter label=com.docker.compose.service=gateway)" 2>/dev/null |
+      grep -qx 'GATEWAY_READ_TIMEOUT=150' && echo yes || echo no)"
+  local team="live-burst-$((++SETTINGS_TEAMS))"
+  platform teams create "$team" >/dev/null 2>&1 || true
+  has "settings rule 7: $1: a new team gets the default burst 33 from .env" \
+    "$(platform teams list 2>&1)" "^$team +33 "
+}
+SETTINGS_TEAMS=0
+
 data_checks() { # LABEL
   if login; then pass "$1: $ADMIN can log in"; else fail "$1: $ADMIN can log in"; fi
   has "$1: the audit chain is intact" "$(platform audit verify 2>&1)" '^ok: [0-9]+ entries, chain intact'
@@ -237,6 +253,11 @@ if [[ "$PART" == offline ]]; then
   data_checks "after the install"
   BEFORE_SECRETS="$(secrets_sum)"
 
+  # ".env settings" rule 7 (Phase 7): settings a site wrote in .env survive the upgrade, the
+  # rollback and the second upgrade, and the new version uses them.
+  printf '%s\n' "CONTROLPLANE_DEFAULT_BURST=33" "GATEWAY_READ_TIMEOUT=150" >>"$D/.env"
+  ENV_BEFORE="$(grep -v '^OFFSERVE_VERSION=' "$D/.env")"
+
   # ---- rules 17 to 22: upgrade to rc.7 ----
   echo "== upgrade to $NEW =="
   code=0
@@ -256,6 +277,7 @@ if [[ "$PART" == offline ]]; then
     "$(docker inspect --format '{{.Config.Image}}' "$(docker ps -q --filter label=com.docker.compose.project=$P --filter label=com.docker.compose.service=gateway)" 2>/dev/null)"
   data_checks "after the upgrade"
   user_check "after the upgrade"
+  settings_checks "after the upgrade"
 
   # ---- rule 23: roll back, then upgrade again ----
   echo "== rollback to $OLD =="
@@ -270,6 +292,8 @@ if [[ "$PART" == offline ]]; then
     "$(docker inspect --format '{{.Config.Image}}' "$(docker ps -q --filter label=com.docker.compose.project=$P --filter label=com.docker.compose.service=gateway)" 2>/dev/null)"
   LOGGED_IN=0
   data_checks "after the rollback"
+  check "settings rule 7: after the rollback, .env holds the same lines (version aside)" \
+    "$ENV_BEFORE" "$(grep -v '^OFFSERVE_VERSION=' "$D/.env")"
   echo "== upgrade to $NEW again =="
   code=0
   bash "$BUNDLES/offserve-$NEW.verify.sh" --install "$D" --admin "$ADMIN" --password-stdin \
@@ -278,6 +302,7 @@ if [[ "$PART" == offline ]]; then
   check "rule 20: the second upgrade ran (exit 0)" 0 "$code"
   LOGGED_IN=0
   data_checks "after the second upgrade"
+  settings_checks "after the second upgrade"
 
   # ---- the end of the offline part ----
   if [[ -n "$KEY_ID" ]] && platform keys revoke "$KEY_ID" >/dev/null 2>&1; then

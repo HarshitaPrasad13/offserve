@@ -73,6 +73,26 @@ cd ~/offserve
 ./dev.sh scan        # scan the images with the bundled scanner
 ```
 
+## Settings
+
+The install's `.env` (in its folder) lists the settings a site may change, such as the memory
+the deploy check counts with, the eval gate's margin or the gateway's request limits. Each line
+is commented out and shows its default. The same list is in `deploy/settings.env.example`, and
+what each one means and allows is in `docs/phase-2.md`. To change one, for example on a machine
+with a 24 GB GPU:
+
+```bash
+cd ~/offserve
+nano .env            # remove the "# " in front of CONTROLPLANE_GPU_MEMORY_GB and write 24
+./dev.sh up          # restarts the control plane with the new value
+```
+
+A wrong value stops `./dev.sh up` with a line such as
+`error: .env: CONTROLPLANE_GPU_MEMORY_GB must be greater than 0`; fix it and run `./dev.sh up`
+again. A misspelt name gives a warning and is ignored. An upgrade changes only the
+`OFFSERVE_VERSION` line of `.env`, so your settings stay; a rollback puts back the `.env` from
+before the upgrade.
+
 ## Upgrade
 
 Run the new bundle's verifier with the same folder:

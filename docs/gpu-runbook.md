@@ -56,11 +56,9 @@ These are gaps found while writing this page. Each one changes how offserve beha
 needs its rules agreed and its tests written first (see `CLAUDE.md`), then a commit, before the
 bundle is built.
 
-1. **Settings from `.env`.** The fit check's GPU memory (`CONTROLPLANE_GPU_MEMORY_GB`, 4 by
-   default) and the other control plane settings in [phase-2.md](phase-2.md) cannot be set from
-   `.env` today: the Compose file passes only a fixed list of settings to the control plane.
-   On a 24 GB GPU the fit check would still count 4 GB and refuse the 8B model. The Compose
-   file must pass `CONTROLPLANE_GPU_MEMORY_GB` (and the other sizing settings) through from `.env`.
+1. **Settings from `.env`.** Done (Phase 7): the fit check's GPU memory
+   (`CONTROLPLANE_GPU_MEMORY_GB`, 4 by default) and the other settings in
+   [phase-2.md](phase-2.md) are read from `.env` (step 4 below).
 2. **The benchmark script for vLLM.** `bench/run.sh` is written for `qwen3-0.6b-gguf` on
    llama.cpp: the model name is fixed, it reads the slot count from llama.cpp's `/props` page
    (vLLM has none), it calls the model server directly on port 8080 (vLLM listens on 8000), and
@@ -118,8 +116,9 @@ bash offserve-1.0.0.verify.sh --install ~/offserve offserve-1.0.0.tar
 The installer asks for the first admin's name and password. Choose a new password for this
 machine only; it is deleted with the machine.
 
-**4. Tell the fit check about the GPU** (needs change 1 above): in `~/offserve/.env` set
-`CONTROLPLANE_GPU_MEMORY_GB=24` (or the GPU's size), then `cd ~/offserve && ./dev.sh up`.
+**4. Tell the fit check about the GPU:** in `~/offserve/.env`, remove the `# ` in front of
+`CONTROLPLANE_GPU_MEMORY_GB` and write `24` (or the GPU's size), then
+`cd ~/offserve && ./dev.sh up`.
 
 **5. Download the vLLM image and the models.** This machine has internet, unlike a real site;
 the downloads are the only internet use. Each must be approved before the session (name,

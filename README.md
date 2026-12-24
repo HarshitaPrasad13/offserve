@@ -182,8 +182,6 @@ The biggest:
 - **The signing key lives on the development machine**, protected only by its password.
 - **The eval gate is a floor, not a proof:** 40 questions, and a new version may score up to 10
   points below the one it replaces ([why 10](docs/decisions/eval-gate-margin.md)).
-- **Some control plane settings** (GPU memory, the eval margin, the prompt cache size) cannot be
-  changed from `.env` yet.
 
 ## Read more
 

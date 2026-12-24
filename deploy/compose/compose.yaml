@@ -210,8 +210,22 @@ services:
       # over HTTPS, trusting only the local CA (Phase 5 step 6).
       CONTROLPLANE_GATEWAY_URL: https://gateway:8000
       CONTROLPLANE_CA_FILE: /etc/offserve/certs/ca.crt
-      # The fake test engine for rollouts. Off unless .env sets it to true.
-      CONTROLPLANE_ALLOW_FAKE_ENGINE: ${CONTROLPLANE_ALLOW_FAKE_ENGINE:-false}
+      # Settings a site may change in .env (Phase 7; the list, with defaults and comments, is
+      # deploy/settings.env.example). One left out of .env arrives empty, and the control plane
+      # then keeps its own default, so defaults live in one place. Upgrades keep .env.
+      CONTROLPLANE_GPU_MEMORY_GB: ${CONTROLPLANE_GPU_MEMORY_GB:-}
+      CONTROLPLANE_CPU_MEMORY_GB: ${CONTROLPLANE_CPU_MEMORY_GB:-}
+      CONTROLPLANE_GPU_SHARE_LIMIT: ${CONTROLPLANE_GPU_SHARE_LIMIT:-}
+      CONTROLPLANE_DEFAULT_GPU_SHARE: ${CONTROLPLANE_DEFAULT_GPU_SHARE:-}
+      CONTROLPLANE_DEFAULT_MAX_MODEL_LEN: ${CONTROLPLANE_DEFAULT_MAX_MODEL_LEN:-}
+      CONTROLPLANE_GPU_OVERHEAD_GB: ${CONTROLPLANE_GPU_OVERHEAD_GB:-}
+      CONTROLPLANE_CPU_OVERHEAD_GB: ${CONTROLPLANE_CPU_OVERHEAD_GB:-}
+      CONTROLPLANE_LLAMACPP_CACHE_RAM_MB: ${CONTROLPLANE_LLAMACPP_CACHE_RAM_MB:-}
+      CONTROLPLANE_EVAL_GATE_MARGIN: ${CONTROLPLANE_EVAL_GATE_MARGIN:-}
+      CONTROLPLANE_DRAIN_TIMEOUT_SECONDS: ${CONTROLPLANE_DRAIN_TIMEOUT_SECONDS:-}
+      CONTROLPLANE_ALLOW_FAKE_ENGINE: ${CONTROLPLANE_ALLOW_FAKE_ENGINE:-}
+      CONTROLPLANE_DEFAULT_BURST: ${CONTROLPLANE_DEFAULT_BURST:-}
+      CONTROLPLANE_DEFAULT_REFILL_PER_SECOND: ${CONTROLPLANE_DEFAULT_REFILL_PER_SECOND:-}
     volumes:
       # Read-only: the control plane can read and hash model files, never change them.
       - ${MODELS_DIR}:/models:ro
@@ -290,6 +304,16 @@ services:
       GATEWAY_ROUTES_TOKEN_FILE: /run/secrets/routes_token
       # What Prometheus and the control plane must send to read the gateway's /metrics.
       GATEWAY_METRICS_TOKEN_FILE: /run/secrets/metrics_token
+      # Settings a site may change in .env (Phase 7; see deploy/settings.env.example). One left
+      # out of .env arrives empty, and the gateway then keeps its own default.
+      GATEWAY_DEFAULT_MAX_TOKENS: ${GATEWAY_DEFAULT_MAX_TOKENS:-}
+      GATEWAY_MAX_TOKENS_CAP: ${GATEWAY_MAX_TOKENS_CAP:-}
+      GATEWAY_MAX_BODY_BYTES: ${GATEWAY_MAX_BODY_BYTES:-}
+      GATEWAY_CONNECT_TIMEOUT: ${GATEWAY_CONNECT_TIMEOUT:-}
+      GATEWAY_READ_TIMEOUT: ${GATEWAY_READ_TIMEOUT:-}
+      GATEWAY_NOT_READY_RETRY_AFTER_SECONDS: ${GATEWAY_NOT_READY_RETRY_AFTER_SECONDS:-}
+      GATEWAY_ROUTES_REFRESH_SECONDS: ${GATEWAY_ROUTES_REFRESH_SECONDS:-}
+      GATEWAY_KEY_REFRESH_SECONDS: ${GATEWAY_KEY_REFRESH_SECONDS:-}
     volumes:
       - secrets-gateway:/run/secrets:ro
       - ../../certs:/etc/offserve/certs:ro
