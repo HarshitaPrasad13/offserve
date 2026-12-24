@@ -6,6 +6,33 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## offserve's code is under the Apache License 2.0
+
+**Date and time:** 2026-12-24 20:27 IST
+
+### What the user wanted
+The repository had no licence, so nobody else could know whether they may use, copy or change
+offserve's code. Before the v1.0.0 release, the user wanted it put under the Apache License 2.0,
+with the copyright line "Harshita Prasad, 2026", and the README to say so.
+
+No rules list was needed: a licence file and a README section change nothing about how offserve
+behaves.
+
+### What changed
+The project now has a `LICENSE` file with the Apache License 2.0 (a common open-source licence:
+anyone may use, change and share the code, also commercially, if they keep the licence and the
+copyright notice, and say what they changed). The text is the official one, copied unchanged
+from the copy Ubuntu ships; only the copyright line at the end is filled in:
+`Copyright 2026 Harshita Prasad`. The README has a new last section, "Licence", which says
+this, and that the models, llama.cpp, vLLM and the other images offserve runs keep their own
+licences.
+
+### Files changed
+- `LICENSE`: new; the Apache License 2.0 with the copyright line filled in.
+- `README.md`: the new "Licence" section.
+
+---
+
 ## The reader's documents: README, GPU runbook, demo, blog outlines, decision records (Phase 7, steps 2 to 5b)
 
 **Date and time:** 2026-12-24 20:17 IST

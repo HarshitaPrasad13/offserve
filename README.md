@@ -202,3 +202,8 @@ The biggest:
 
 The gateway, control plane and CLI test suites, and offline checks of the scripts, run in CI on
 every push and every Monday.
+
+## Licence
+
+offserve's own code is under the Apache License 2.0: see [LICENSE](LICENSE). The models,
+llama.cpp, vLLM and the other images it runs keep their own licences.
