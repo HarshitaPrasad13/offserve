@@ -96,6 +96,8 @@ jobs:
         run: tests/e2e/signing-config.sh
       - name: "Installer: two installs kept apart, refusals before any change (Phase 6 step 4)"
         run: tests/e2e/install-config.sh
+      - name: "Live check: getting a test install ready for zero-outbound, memory check (Phase 6 step 4)"
+        run: tests/e2e/install-live-prepare-check.sh
       - name: Install uv (examples/chat.py runs with it)
         run: |
           curl -LsSf https://astral.sh/uv/0.13.7/install.sh | sh

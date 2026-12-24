@@ -66,6 +66,25 @@ the key off the development machine entirely, in one of two ways:
   the device and cannot be copied out; the device signs when asked. cosign can use one (its `--sk`
   option, for PIV security keys).
 
+## Before signing: the rehearsal
+
+A bundle that fails its live check after signing has to be thrown away and signed again. So
+before any real bundles are built for signing, the whole live check is rehearsed:
+
+1. Build test copies from the same commit the real bundles will come from.
+2. Sign them with a throwaway test key (made with openssl in a temporary folder, never committed,
+   deleted afterwards), and check them with a verifier that trusts only that key. The real
+   verifier must refuse them.
+3. Run the whole live check (`tests/e2e/install-live.sh`) on them through the real verifier and
+   installer, with Wi-Fi on: install, upgrade, rollback, upgrade again, **the zero-outbound test
+   (which also runs `./dev.sh scan` in the install folder)**, uninstall and purge. No step may be
+   skipped: only the "Wi-Fi must be off" check is left out, because a rehearsal runs with Wi-Fi on.
+4. Only if every check passes: delete the test key and the test copies, build the real bundles
+   from the same commit, and sign them.
+
+The zero-outbound test and the scan became required on 2026-12-24, after the live check of rc.6
+and rc.7 found a scan bug that the rehearsal, which had skipped them, had missed.
+
 ## Signing a bundle
 
 ```bash

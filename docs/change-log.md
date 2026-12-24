@@ -6,6 +6,163 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## `./dev.sh scan` works in an install folder (Phase 6, step 4)
+
+**Date and time:** 2026-12-24 13:32 IST
+
+### What the user wanted
+The live check showed that `./dev.sh scan` fails at a site: after scanning the images, it looks
+for secrets in "the files git tracks", and an installed folder is not a git repository. The
+install guide tells sites to use this command, so the user wanted it to work in an install
+folder too. There it should scan only the program files the install recorded, and never the
+install's own settings and secrets (`.env`, `secrets/`, `certs/`, `backups/`). No new bundles were
+to be built for this now: the fix reaches sites with the next bundle, and the final v1.0.0
+bundle gets the full live check.
+
+### Agreed rules
+1. Bug fix: in an install folder (one with `.offserve-install.json`), `./dev.sh scan` doesn't use git. After the images, it scans for secrets in the program files listed in that file, and the report calls this part "installed program files" instead of "git-tracked files". The test fails before the fix (`fatal: not a git repository`) and passes after it. (you)
+2. Never scanned, even if listed: `.env`, and anything under `secrets/`, `certs/` or `backups/`. (you)
+3. A listed file that is missing from the folder is skipped, with one warning line that counts them; the scan goes on. (suggestion: a deleted file can't hold a secret, and the image scans are still useful)
+4. A secret found in the installed program files makes the scan fail (exit 1), as it does for the git-tracked files today. (suggestion: they are the same files)
+5. In the development folder (it has `.git` and no `.offserve-install.json`), nothing changes: the git-tracked files are scanned as now. (suggestion: your dev install must not change)
+6. A folder with neither, or with an unreadable `.offserve-install.json`, stops at once with exit 1, before any image is scanned: `error: not a git repository or an offserve install folder; cannot list the program files to scan`. (suggestion: no point scanning images for minutes and then failing)
+7. Tests: an offline test with a stand-in `docker` and no daemon, added to CI. It checks the exact list of files handed to the scanner in an install folder, the exclusions, the missing-file warning, the dev folder unchanged, and the error case. (standard: build-plan 7.8)
+8. One real run on this laptop: the fixed `./dev.sh scan` in a temporary folder made to look like an install (the program files, a `.offserve-install.json`, and an `.env` naming your images), using your existing scanner database read-only. Then the folder is deleted. Nothing of your install changes. (suggestion: proves it with real Trivy without new bundles; the full proof comes with the v1.0.0 bundle)
+9. The "scan blocks only on our own images and git files" known limit also mentions the installed program files. The rc.6/rc.7 limit stays as written. (suggestion)
+
+### What changed
+In an install folder, `./dev.sh scan` now works without git. Before:
+
+```
+$ ./dev.sh scan          # in ~/offserve, installed from a bundle
+...
+fatal: not a git repository (or any of the parent directories): .git
+```
+
+Now it scans the images as before. Then, instead of the git-tracked files, it scans the program
+files that the install wrote down in `.offserve-install.json` when it was installed or upgraded.
+Even if that list names them, it never scans `.env` or anything in `secrets/`, `certs/` or
+`backups/`, nor any file outside the folder. The summary table calls this line
+`installed program files`. A secret found in those files makes the scan fail, just as a secret in
+the git-tracked files does. A recorded file that has since disappeared is skipped with one line,
+`warning: 1 program file listed in .offserve-install.json is missing; it was skipped`. A
+folder that is neither a git repository nor an install, or whose install record cannot be read,
+is refused at once, before minutes are spent scanning images. In the development folder nothing
+changes: it still scans the git-tracked files. The scan now works out which files to check at the
+very start, which is how it can refuse at once.
+
+**Checked for real on this laptop**, in a temporary folder made to look like an install: today's
+program files, a record of them, and an `.env` naming the `1.0.0-rc.7` images. The record also
+deliberately named `.env`, made-up files in `secrets/`, `certs/` and `backups/`, and one file that
+did not exist. The file in `secrets/` held a fake, AWS-style key. With the real scanner and its
+database (read-only), the scan finished with exit 0, "Nothing blocks". The `installed program
+files` line showed 0 secrets, and the missing file gave the one warning line. Scanned on its own,
+the fake key is found by the scanner (`aws-access-key-id`), so the 0 proves that `secrets/` was
+left out. The temporary folder was then deleted. The user's own install was not touched.
+
+The signed rc.6 and rc.7 bundles still have the old scan; that stays a known limit of those two
+bundles. The fix reaches sites with the next bundle.
+
+### Files changed
+- `dev.sh`: `scan` lists the files to check for secrets first (the install's recorded program files, or the git-tracked files, or stops), and its help line mentions the install case.
+- `tests/e2e/scan-config.sh`: new checks for a stand-in install folder (exact files scanned, exclusions, the missing-file warning, a secret blocks, the refusals) and for the dev folder staying the same.
+- `docs/known-limits.md`: the "scan blocks only on" limit now names the installed program files too.
+
+---
+
+## Live check of the installer with the signed rc.6 and rc.7 (Phase 6, step 4)
+
+**Date and time:** 2026-12-24 13:20 IST
+
+### What the user wanted
+The user wanted the installer's live check finished with real, signed bundles, without ever
+signing bundles that would then be thrown away. So first a rehearsal: test copies of 1.0.0-rc.6
+and rc.7, signed with a throwaway test key, run through the real verifier and installer. Only
+if that passed were the real bundles to be built and signed, then installed, upgraded and rolled
+back with Wi-Fi off (to prove none of it needs the internet), and finally checked with Wi-Fi on
+by the zero-outbound test, uninstalled and purged. When the last part could not run its
+zero-outbound test against a new install, the user wanted that fixed without any risk to their own
+install, including when this laptop is short of memory. The results were to be written down as
+they came out, including a bug the check found in `./dev.sh scan`. That bug was to be recorded as
+a limit of these two bundles and fixed separately. Every future rehearsal was to include the
+zero-outbound test and the scan, so that a bug like this is found before signing. The final
+v1.0.0 bundle at the end of the project gets the full live check again.
+
+### Agreed rules
+1. Bug fix: before zero-outbound, `install-live.sh finish` deploys `qwen3-0.6b-gguf:2` until ready, then undeploys it until stopped, then the same for `:3`, printing PASS or FAIL for each step. The failing "before" is today's report; the rerun must pass. (suggestion: gives zero-outbound what it expects, and leaves `:2`/`:3` in the same state zero-outbound leaves them at the end)
+2. If a version is already stopped (e.g. on a rerun), that step is skipped. (suggestion: so `finish` can be run again)
+3. `zero-outbound.sh` itself is not changed. (suggestion: accepting "never deployed" would also need its end-of-test comparison changed, since those versions end "stopped")
+4. Rerun: Claude makes a fresh install of rc.7 from the signed bundle as `offserve-t`, through its real verifier, with Wi-Fi on and the same options as the offline run (`claude-temp8` as first admin), then runs `install-live.sh finish`. (suggestion: installing without internet was already proven by the 53/53 run; this install is only what zero-outbound checks)
+5. The bundles are not rebuilt or re-signed: the live check runs zero-outbound from the repo, not from the bundle. (suggestion: the signed rc.6 and rc.7 stay valid)
+6. After the rerun passes: the change-log entry with the live results (53/53 offline, the first `finish` failure and why, the fix, the rerun result), then the commit message; then `claude-temp8` is disabled and its password file deleted. (standard: CLAUDE.md)
+7. Before each deploy in rule 1, and before zero-outbound starts, the free memory in WSL is checked; if less than 1.5 GiB is available, it stops with a clear message instead of deploying, and never undeploys anything of the user's install to make room. The free memory seen is reported in the change log. (you)
+
+### What changed
+**The rehearsal passed.** The test key from the day before was gone, so a new throwaway one was
+made (with openssl, in a temporary folder). The test copies of rc.6 and rc.7, both built from the
+commit with the rollback fix (d0f3cb8), were signed with it. The user's real verifier refused
+them, as it should. Through the real verifier and installer, the install, a chat with a new
+team's key, the upgrade, the rollback, the second upgrade, uninstall and purge all passed (53
+checks and 7). The rollback waited for the model (`Ready again: qwen3-0.6b-gguf:1`) before it
+said `Rolled back`, and the user's own install was unchanged at every step. The rehearsal skipped
+the zero-outbound test. The test key and test copies were then deleted, and the real rc.6 and
+rc.7 were built from the same commit, using the very same images, and signed by the user.
+
+**Wi-Fi off (run by the user): 53 of 53 checks passed.** Every step used the real signing key
+(fingerprint `79cc736b…c7b9`, verifier `8fbeb125…5495`). The install of rc.6, the chat, the
+upgrade to rc.7, the rollback to rc.6 (which waited for the model) and the second upgrade all
+worked with no internet. Users, the team, the key, the models and the audit chain survived each
+step, and the user's own install was unchanged.
+
+**Wi-Fi on, first try: the zero-outbound test could not start.** It needs `qwen3-0.6b-gguf:2`
+and `:3` to be "stopped", that is, deployed once and stopped again. A new install only registers
+them, so it stopped at once with `qwen3-0.6b-gguf:2 must be registered and stopped (it is:
+none)`. Uninstall and purge still ran and passed, so the test install was gone.
+
+**The fix.** Before the zero-outbound test, `install-live.sh finish` now deploys `:2` until it
+is ready and undeploys it until it is stopped, then does the same for `:3`, and skips a version
+that is already stopped. Before each deploy, and before the zero-outbound test, it looks at how
+much memory WSL has free ("MemAvailable", the memory Linux can still hand out). Below 1.5 GiB
+it stops with a message such as:
+
+```
+error: only 1.40 GiB of memory is available in WSL before deploying qwen3-0.6b-gguf:2; at least 1.5 GiB is needed. Nothing was deployed, and nothing of yours was stopped to make room. ...
+```
+
+It never stops anything to make room, and it only undeploys a version it has just deployed
+itself. If this preparation stops, the whole `finish` part stops and keeps the test install for a
+look. The zero-outbound test itself is unchanged, and the signed bundles were not rebuilt.
+
+**Wi-Fi on, second try (a new install of rc.7 from the signed bundle).**
+- Free memory in WSL: 5.12 GiB before deploying `:2`, 5.14 GiB before `:3`, 5.15 GiB before
+  the zero-outbound test. The four preparation steps passed.
+- **Zero-outbound: 0 outbound attempts from 8 containers in 10 minutes.** The watcher saw both
+  test probes, so it was really watching. 19 of its 20 checks passed.
+- **One failure: `./dev.sh scan` in the install folder.** The scan looks for secrets in "the
+  git-tracked files", which it lists with git. An install folder is not a git repository, so it
+  stopped with `fatal: not a git repository`. This is a real bug in rc.6 and rc.7: a site
+  following `docs/install.md` would hit it. The rehearsal had skipped the zero-outbound test,
+  which is the only step that runs the scan, so it was missed. The user chose to keep rc.6 and
+  rc.7, record the bug as a known limit of these two bundles only, and fix it as a separate change.
+- Uninstall, purge, "the images are kept" and "the user's own install is unchanged" all passed.
+
+**Afterwards:** the temporary admin `claude-temp8`, used by the live check, was disabled in the
+user's own install (a new login with it is refused), and its password file was deleted.
+
+**Rehearsals now include the zero-outbound test and the scan.** `docs/signing.md` describes the
+rehearsal before signing. No step of the live check may be skipped in it, except the check that
+Wi-Fi is off.
+
+### Files changed
+- `tests/e2e/install-live-prepare.sh`: new; gets a new test install ready for the zero-outbound test (deploys and undeploys `:2` and `:3`), and checks the free memory before each deploy and before the zero-outbound test.
+- `tests/e2e/install-live-prepare-check.sh`: new offline test of the above, with a stand-in CLI and a stand-in memory file (rules 1, 2 and 7).
+- `tests/e2e/install-live.sh`: `finish` now runs the preparation and the memory check before the zero-outbound test, and stops (keeping the test install) if either fails.
+- `.github/workflows/ci.yaml`: runs the new offline test.
+- `docs/known-limits.md`: the scan bug, as a limit of the rc.6 and rc.7 bundles only.
+- `docs/signing.md`: the rehearsal before signing, now with the zero-outbound test and the scan required.
+
+---
+
 ## Installing, upgrading and removing offserve from a bundle (Phase 6, step 4)
 
 **Date and time:** 2026-12-23 22:22 IST

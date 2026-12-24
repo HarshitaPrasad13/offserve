@@ -71,8 +71,8 @@ Usage: ./dev.sh <command>
                   wherever you trusted the old one
   rotate all      the seven secrets, then tls, one after the other (never the CA)
   certs           show the local CA and each certificate: names and expiry dates
-  scan            scan our images, the other images we run and the git files
-                  (offline; exits 1 if something blocks)
+  scan            scan our images, the other images we run and the git files (in an
+                  install folder: its program files) (offline; exits 1 if something blocks)
   scan --update-db
                   download the scanner and its vulnerability database first (internet)
   bundle --version X.Y.Z [--out DIR] [--plan] [--no-trivy] [--allow-dirty]
@@ -951,6 +951,58 @@ cmd_scan() {
     esac
     shift
   done
+  work="$(mktemp -d)"
+  chmod 700 "$work"
+  # shellcheck disable=SC2064  # the folder's name is known now
+  trap "rm -rf '$work'" EXIT
+
+  # The files to scan for secrets (scan fix, 2026-12-24), worked out before any image is scanned.
+  # An install folder (it has .offserve-install.json) has no git: the program files the install
+  # recorded, never .env, secrets/, certs/ or backups/, and nothing outside the folder; a missing
+  # one is skipped with a warning. The dev folder: the files git tracks (rule 30).
+  local files_label
+  if [[ -f .offserve-install.json ]]; then
+    files_label="installed program files"
+    if ! python3 - "$work/files.list" <<'PY'; then
+import json
+import os
+import sys
+
+try:
+    with open(".offserve-install.json") as state:
+        files = json.load(state)["program_files"]
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        raise ValueError
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+missing = 0
+with open(sys.argv[1], "wb") as out:
+    for rel in files:
+        parts = rel.split("/")
+        if rel == ".env" or parts[0] in ("secrets", "certs", "backups"):
+            continue
+        if rel.startswith("/") or ".." in parts:
+            continue
+        if not os.path.isfile(rel):
+            missing += 1
+            continue
+        out.write(rel.encode() + b"\0")
+if missing == 1:
+    print("warning: 1 program file listed in .offserve-install.json is missing; it was skipped", file=sys.stderr)
+elif missing:
+    print(f"warning: {missing} program files listed in .offserve-install.json are missing; they were skipped", file=sys.stderr)
+PY
+      echo "error: not a git repository or an offserve install folder; cannot list the program files to scan" >&2
+      exit 1
+    fi
+  elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    files_label="git-tracked files"
+    git ls-files -z >"$work/files.list"
+  else
+    echo "error: not a git repository or an offserve install folder; cannot list the program files to scan" >&2
+    exit 1
+  fi
+
   # Rule 32: every exception needs a reason and an end date at most 90 days ahead.
   python3 deploy/scan/evaluate.py check-ignore .trivyignore.yaml || exit 1
 
@@ -1002,10 +1054,6 @@ cmd_scan() {
     fi
   done
 
-  work="$(mktemp -d)"
-  chmod 700 "$work"
-  # shellcheck disable=SC2064  # the folder's name is known now
-  trap "rm -rf '$work'" EXIT
   local scan_args=(-v "$work:/scan:ro" -v "$PWD/.trivyignore.yaml:/config/.trivyignore.yaml:ro"
     "$TRIVY_IMAGE" --cache-dir /cache)
   local common=(--skip-db-update --skip-java-db-update --offline-scan --cache-backend memory
@@ -1031,15 +1079,16 @@ cmd_scan() {
     targets+=(--target "$kind" "$image" "$work/report-$n.json")
   done
 
-  # Rule 30: the files git tracks (never .env, secrets/ or anything else git ignores).
-  echo "Scanning the git-tracked files for secrets..."
+  # Rule 30 and the scan fix: the files listed above (never .env, secrets/ or anything else git
+  # ignores; in an install, never .env, secrets/, certs/ or backups/).
+  echo "Scanning the $files_label for secrets..."
   mkdir "$work/src"
-  git ls-files -z | tar --null --ignore-failed-read -T - -cf - 2>/dev/null | tar -xf - -C "$work/src"
+  tar --null --ignore-failed-read -T "$work/files.list" -cf - 2>/dev/null | tar -xf - -C "$work/src"
   if ! "${trivy[@]}" "${scan_args[@]}" fs /scan/src --scanners secret "${common[@]}" >"$work/report-git.json"; then
-    echo "error: the scan of the git-tracked files failed; see the message above" >&2
+    echo "error: the scan of the $files_label failed; see the message above" >&2
     exit 1
   fi
-  targets+=(--target git "git-tracked files" "$work/report-git.json")
+  targets+=(--target git "$files_label" "$work/report-git.json")
 
   # Rules 31 and 33: the table, the JSON report, and exit 1 if something blocks.
   mkdir -p reports

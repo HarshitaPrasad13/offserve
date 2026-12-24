@@ -9,7 +9,9 @@
 #       deployed model with a new team's key; upgrade to 1.0.0-rc.7 and check that users, teams,
 #       the key, models and the audit chain were kept; roll back to rc.6 and check again; upgrade
 #       to rc.7 again; revoke the key; compare your install with the snapshot.
-#   tests/e2e/install-live.sh finish    with Wi-Fi ON: the zero-outbound test against offserve-t
+#   tests/e2e/install-live.sh finish    with Wi-Fi ON: deploys and undeploys qwen3-0.6b-gguf:2
+#       and :3 once each (zero-outbound needs them stopped; checks for 1.5 GiB of free memory
+#       first, and stops if there is less), then the zero-outbound test against offserve-t
 #       (it needs Wi-Fi on, so an attempt to go out could be seen), then uninstall (data kept),
 #       then uninstall --purge; compare your install with the snapshot again.
 #
@@ -288,6 +290,20 @@ if [[ "$PART" == offline ]]; then
 else
   [[ -f "$SNAP" ]] || die "no snapshot ($SNAP); run the offline part first"
   [[ -d "$D" ]] || die "no test install in $D"
+  # zero-outbound.sh needs qwen3-0.6b-gguf:2 and :3 registered and stopped; a fresh install only
+  # registers them. Each is deployed once and undeployed, if free memory allows (1.5 GiB). If this
+  # stops, so does the finish part: the test install is kept, for a look and a rerun.
+  echo "== get the test install ready for the zero-outbound test =="
+  login || die "$ADMIN cannot log in to the test install"
+  code=0
+  tests/e2e/install-live-prepare.sh stopped "$D" qwen3-0.6b-gguf:2 qwen3-0.6b-gguf:3 || code=$?
+  if ((code == 0)); then
+    tests/e2e/install-live-prepare.sh memory "the zero-outbound test" || code=$?
+  fi
+  if ((code)); then
+    echo "install-live finish: stopped before the zero-outbound test; the test install is kept in $D (report: $REPORT)"
+    exit "$code"
+  fi
   echo "== zero-outbound test against $P (10 minutes) =="
   code=0
   tests/e2e/zero-outbound.sh --dir "$D" --user "$ADMIN" >"$TMP/zero.out" 2>&1 || code=$?

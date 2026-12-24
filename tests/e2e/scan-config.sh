@@ -365,6 +365,99 @@ if [[ "$CODE" == 1 && "$OUT" == *"has no statement"* && "$(line '(^| )save ')" =
 else
   fail "rule 32: a bad exceptions file stops the scan before anything is scanned (exit $CODE)"
 fi
+cp .trivyignore.yaml "$R/"
+check "scan fix rule 5: in the dev folder the secret scan is still of the git-tracked files" yes \
+  "$(scan >/dev/null; grep -qE '^git-tracked files +git ' <<<"$OUT" && echo yes || echo no)"
+
+# ---- the scan fix (2026-12-24): ./dev.sh scan in an install folder, which has no git ----
+# A stand-in install folder: no .git, an .offserve-install.json listing its program files.
+# It also lists files that must never be scanned (rule 2) and one that is missing (rule 3).
+I="$TMP/install"
+mkdir -p "$I/deploy/scan" "$I/gateway" "$I/bin" "$I/certs" "$I/backups/9.9.8-20261224" "$I/models"
+cp dev.sh "$I/"
+cp deploy/scan/evaluate.py "$I/deploy/scan/"
+cp .trivyignore.yaml "$I/"
+printf 'print("hi")\n' >"$I/gateway/app.py"
+printf 'zip\n' >"$I/bin/platform"
+printf 'COMPOSE_PROJECT_NAME=offserve-t\nOFFSERVE_VERSION=9.9.9\nMODELS_DIR=%s/models\n' "$I" >"$I/.env"
+mkdir -m 700 "$I/secrets" && printf 'secret' >"$I/secrets/admin_token"
+printf 'cert\n' >"$I/certs/ca.crt"
+printf 'dump\n' >"$I/backups/9.9.8-20261224/db.dump"
+printf 'not a program file\n' >"$I/notes.txt"
+cat >"$I/.offserve-install.json" <<'EOF'
+{"version": "9.9.9", "project": "offserve-t", "program_files": [".env", ".trivyignore.yaml",
+ "backups/9.9.8-20261224/db.dump", "bin/platform", "certs/ca.crt", "deploy/scan/evaluate.py",
+ "dev.sh", "gateway/app.py", "gone/removed.py", "secrets/admin_token"]}
+EOF
+INSTALL_OURS=(offserve-gateway:9.9.9 offserve-controlplane:9.9.9 offserve-migrate:9.9.9)
+iscan() { # like scan, in the install folder (or $2 if given) with the folder argument first
+  local folder="$1"
+  shift
+  : >"$TMP/docker.log"
+  rm -f "$TMP/save-modes" "$TMP/save-dirs" "$TMP/git-files"
+  CODE=0
+  (cd "$folder" && PATH="$TMP/bin:$PATH" ./dev.sh scan "$@") >"$TMP/out" 2>&1 || CODE=$?
+  OUT="$(cat "$TMP/out")"
+}
+present "$TRIVY" "${INSTALL_OURS[@]}" "${THIRD[@]:0:5}"
+iscan "$I"
+check "scan fix rule 1: in an install folder the scan succeeds (exit 0)" 0 "$CODE"
+if grep -q 'not a git repository' <<<"$OUT"; then
+  fail "scan fix rule 1: ... and never runs git (it said: not a git repository)"
+else
+  pass "scan fix rule 1: ... and never runs git"
+fi
+check "scan fix rule 1: the secret scan gets exactly the recorded program files that are there" \
+  "./.trivyignore.yaml ./bin/platform ./deploy/scan/evaluate.py ./dev.sh ./gateway/app.py" \
+  "$(paste -sd' ' "$TMP/git-files" 2>/dev/null || echo none)"
+if grep -qE '^installed program files +git ' <<<"$OUT" && ! grep -q 'git-tracked files' <<<"$OUT"; then
+  pass "scan fix rule 1: the report calls them \"installed program files\""
+else
+  fail "scan fix rule 1: the report calls them \"installed program files\""
+fi
+check "scan fix rule 1: the install's own images (:9.9.9) are scanned first" \
+  "${INSTALL_OURS[*]} ${THIRD[*]:0:5}" \
+  "$(grep -oE '(^| )save -o [^ ]+ [^ ]+' "$TMP/docker.log" | awk '{print $NF}' | paste -sd' ' || true)"
+if grep -qE '^\./(\.env|secrets/|certs/|backups/)' "$TMP/git-files" 2>/dev/null; then
+  fail "scan fix rule 2: .env, secrets/, certs/ and backups/ are never scanned, even if listed"
+else
+  pass "scan fix rule 2: .env, secrets/, certs/ and backups/ are never scanned, even if listed"
+fi
+check "scan fix rule 2: a file that is not a recorded program file is not scanned" no \
+  "$(grep -qx './notes.txt' "$TMP/git-files" 2>/dev/null && echo yes || echo no)"
+if grep -qx 'warning: 1 program file listed in .offserve-install.json is missing; it was skipped' <<<"$OUT"; then
+  pass "scan fix rule 3: a missing program file is skipped with one warning line"
+else
+  fail "scan fix rule 3: a missing program file is skipped with one warning line"
+fi
+cp "$TMP/fx/secret.json" "$TMP/fx/git.json"
+iscan "$I"
+check "scan fix rule 4: a secret in the installed program files blocks (exit 1)" 1 "$CODE"
+rm -f "$TMP/fx/git.json"
+NOWHERE="$TMP/nowhere"
+mkdir -p "$NOWHERE/deploy/scan"
+cp dev.sh "$NOWHERE/"
+cp deploy/scan/evaluate.py "$NOWHERE/deploy/scan/"
+cp .trivyignore.yaml "$NOWHERE/"
+present "$TRIVY" "${OURS[@]}"
+iscan "$NOWHERE"
+if [[ "$CODE" == 1 && "$OUT" == *"error: not a git repository or an offserve install folder; cannot list the program files to scan"* &&
+  "$(line '(^| )save ')" == 0 ]]; then
+  pass "scan fix rule 6: a folder with neither git nor an install record stops before any image is scanned"
+else
+  fail "scan fix rule 6: a folder with neither git nor an install record stops before any image is scanned (exit $CODE)"
+fi
+printf '{"version": "9.9.9", "program_' >"$NOWHERE/.offserve-install.json"
+iscan "$NOWHERE"
+if [[ "$CODE" == 1 && "$OUT" == *"error: not a git repository or an offserve install folder; cannot list the program files to scan"* &&
+  "$(line '(^| )save ')" == 0 ]]; then
+  pass "scan fix rule 6: an unreadable .offserve-install.json stops it the same way"
+else
+  fail "scan fix rule 6: an unreadable .offserve-install.json stops it the same way (exit $CODE)"
+fi
+check "scan fix rule 9: known-limits says the scan blocks on the installed program files too" yes \
+  "$(grep -E '^- \*\*The scan blocks only on our own images' docs/known-limits.md | grep -q 'installed program files' && echo yes || echo no)"
+
 check "rule 33: the scan adds no metrics (no Prometheus or service change)" "" \
   "$(grep -lE 'trivy|scan_' deploy/compose/prometheus/*.yml gateway/src controlplane/src -r 2>/dev/null | paste -sd' ' || true)"
 
