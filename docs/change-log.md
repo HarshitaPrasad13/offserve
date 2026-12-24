@@ -6,6 +6,105 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## CPU benchmark of the model through the gateway and direct (Phase 7, step 1)
+
+**Date and time:** 2026-12-24 17:37 IST
+
+### What the user wanted
+The user wanted honest, repeatable speed numbers that a reviewer can trust: a script that
+measures `qwen3-0.6b-gguf` versions 1, 2 and 3 on this laptop, one at a time, through the
+gateway and straight to the model server, to show what the gateway costs. It had to measure time
+to first token, time between tokens, writing speed, p50 and p95 latency, throughput at 1 to 16
+parallel users, and memory. It had to use fixed prompts, a warm-up, several repeats and
+temperature 0, and show the spread, not only the best run. The numbers had to be measured, never
+estimated, and say plainly that they are CPU-only. The script must never load more than two
+model versions, must stop below 1.5 GiB of free memory, and must never show or keep an API key.
+The results go in `docs/benchmarks.md` (from the full run only, after a short trial run), with
+the raw data copied into a folder that git keeps.
+
+### Agreed rules
+1. `bench/run.sh` measures `qwen3-0.6b-gguf` versions 1, 2 and 3 one at a time. Each version is measured through the gateway and directly to the model server, at 1, 2, 4, 8 and 16 parallel users. (you)
+2. Each row (version, path, users) shows: time to first token p50/p95, time between tokens p50/p95 (the gap between streamed chunks, measured by the client), total latency p50/p95, median tokens/s per request, and throughput (completion tokens/s over all users together). (you)
+3. p50 and p95 are taken over all requests of all repeats, using the nearest-rank percentile. Each row also shows the spread: the min and max of each repeat's p50 latency and throughput. (standard: nearest-rank percentile; you: report the spread)
+4. The prompts are 8 fixed prompts in `bench/prompts.jsonl`, sent with temperature 0, thinking off, streamed, max_tokens 128. Each repeat sends 16 requests (each prompt twice) through N workers that each start a new request when the last one finishes. (you: fixed prompts, temperature 0; suggestion: 128 tokens × 16 requests keeps a full run near 45 min)
+5. Each version gets 2 warm-up requests per path, which are not counted. Default 3 repeats. Gateway and direct take turns going first in each repeat. (you: warm-up, repeats; suggestion: taking turns evens out laptop speed drift)
+6. Both paths are measured from one client container on the internal model network, using an existing image and no download. So the gateway's extra time includes its TLS, key check and rate limit, while direct is plain HTTP. (suggestion: a fair comparison)
+7. Tokens are counted from the server's `usage` numbers. A request with an HTTP error, a broken stream or no usage counts as failed and is shown in its row. Any failure makes the run exit 1, but the numbers are still saved. (suggestion: no silent gaps)
+8. Memory per version is reported as two numbers. The first is the model container's peak from `docker stats`, sampled each second, which leaves out the memory-mapped model file (the doc says so). The second is WSL2 MemAvailable before deploy, idle with the model loaded, and lowest during the run. (you: memory; suggestion: each number's meaning stated)
+9. Before starting, any ready `qwen3-0.6b-gguf` version is undeployed. Each benchmarked version is undeployed and waited on until stopped before the next one is deployed, so at most one is loaded. At the end, the versions that were ready before are deployed again and waited on until ready, even after a failure or Ctrl-C. (you: never more than two; suggestion: one at a time, restore)
+10. MemAvailable is checked before each version and before each user level. Below 1.5 GiB the script prints `stopped: only X GiB free (need 1.5 GiB)` and exits 1, keeping what it measured and still restoring the models. (you)
+11. The script needs an admin's `platform login`. It makes one key for team `bench`, which it creates if missing with burst 64 and refill 64/s so rate limits never slow the bench. The key goes to the client only on standard input: never printed, written to a file, or put in environment variables or command arguments. It is revoked on every exit. (you: no stored keys, revoke; suggestion: team and limits)
+12. The script writes `reports/bench-<UTC time>.jsonl` (one line per request) and `reports/bench-<UTC time>.md` (tables). The report header lists: CPU model and cores/threads, WSL2 memory, kernel, Docker version, llama.cpp image, llama.cpp slot count (from `/props`), git commit plus "uncommitted changes" if any, each version's file and SHA-256, the date, and "CPU only, no GPU". (you)
+13. `docs/benchmarks.md` explains how to run the benchmark and what each number means. It copies the full run's tables unchanged, with no rounding or picking the best run. The full run's `.jsonl` and `.md` are copied into `docs/benchmarks/data/` (a folder git keeps; `reports/` is ignored) and linked from there, after checking that the `.jsonl` holds no key, token or user data. The short run is reported but not used in the doc. (you)
+14. The options `--versions`, `--users`, `--repeats`, `--requests` and `--max-tokens` allow shorter runs. `--help` lists them, and a bad value is refused with exit 2. (suggestion: quick re-checks)
+15. `tests/e2e/bench-config.sh` is offline, runs in CI and checks every rule above with stand-ins. (standard: build-plan "a test for every rule")
+16. Known limits gets three notes: the numbers are CPU-only; llama.cpp's slot count caps how many of the 8 users run at once, so the rest wait in its queue; the gateway path includes TLS and the direct path does not. (suggestion)
+17. After each deploy, before the warm-up, the script sends one short request through the gateway every second, for up to 30 s, until one succeeds. That request isn't counted. If none succeeds in 30 s, it stops with `error: the gateway did not serve qwen3-0.6b-gguf:N within 30 s`, exit 1, and still cleans up. The offline test checks both the wait and the timeout. (suggestion: allows for the gateway's 2 s route refresh and 5 s key refresh)
+
+The user also asked for a known-limits line: for up to about 2 s after a deploy or redeploy, the
+gateway can still use its previous route list, so chats can get 502 (or 404); a future fix is to
+refresh routes right after the control plane changes a deployment, or to retry once.
+
+### What changed
+There is now a benchmark script. With the stack up and an admin logged in:
+
+```bash
+bench/run.sh                 # the full run: 3 versions, 1-16 users, 3 repeats, about 55 min
+bench/run.sh --repeats 1     # a quick check, about 20 min
+```
+
+It deploys each version on its own, waits until the gateway really serves it, warms it up, and
+then sends 16 chats per measurement through the gateway and directly to the model server,
+taking turns. It checks free memory before each step, and at the end (or after an error or
+Ctrl-C) it revokes its key and puts back the model versions that were ready before. It writes
+the raw data (one line per chat: only the prompt's id and the times, never a prompt's text, an
+answer or a key) and a report with the tables.
+
+**What it found on the way.** The first quick run stopped at once with a 502, because the
+gateway had not yet picked up the freshly deployed model; the script now waits for that (rule
+17). The second quick run found 4 chats out of 480 failing with 502 through the gateway; that
+was a gateway bug, found, fixed and committed separately ("Streamed chats no longer fail with
+502", below). After the fix the quick run had 0 failures out of 480.
+
+**The full run** (2026-12-24, 11:05 to 12:00 UTC, gateway at commit `aca34e5`): all 1,440 chats
+succeeded. Some of the measured numbers:
+
+- One user: about 30, 41 and 38 tokens/s per answer for versions 1, 2 and 3.
+- Throughput peaks at 4 users (55.9 / 58.0 / 48.4 tokens/s), because llama.cpp writes only 4
+  answers at once. At 8 and 16 users only the waiting grows (median time to first token 4 to
+  11.5 s).
+- The gateway adds 12 to 46 ms to the median time to first token with one user. For whole
+  answers the gateway-minus-direct differences are inside the spread of the repeats.
+
+It also found that **llama.cpp's prompt cache grows the model container's memory**, to 4.0 GiB
+for version 3, because its default limit (8,192 MiB) is larger than this laptop's memory. A
+check by hand with the cache turned off showed the memory staying flat. That is now a known limit;
+changing how llama.cpp is started is left for a decision.
+
+One wording from rule 8 turned out wrong when measured: `docker stats` does not leave out the
+memory-mapped model file, only the part of the file cache Linux has not used lately (the idle
+container showed 280 MiB of its own memory plus 86 MiB of recently used file cache). The report
+says this correctly.
+
+`docs/benchmarks.md` explains every number in plain words, gives the hardware and versions, and
+copies the tables unchanged. The full run's raw data (3.1 MiB) and report are kept in
+`docs/benchmarks/data/`. CI runs the new offline test. The known-limits page has new notes on
+CPU-only numbers, llama.cpp's 4 slots, HTTPS in the gateway path, the 2 s after a deploy, and
+the prompt cache's memory, and its title now says "Phase 2 to Phase 7".
+
+### Files changed
+- `bench/run.sh`: new; runs the benchmark: versions one at a time, memory checks, the key, the waits, the reports, the cleanup.
+- `bench/client.py`: new; the client that sends the chats and times them, run in a throwaway container on the internal network.
+- `bench/summarize.py`: new; turns the raw data into the report's tables.
+- `bench/prompts.jsonl`: new; the 8 fixed prompts.
+- `tests/e2e/bench-config.sh`: new; the offline test for rules 1 to 17, with a fake model server and stand-ins for Docker and the CLI.
+- `.github/workflows/ci.yaml`: CI runs the new test.
+- `docs/benchmarks.md`: new; what was measured, how to read it, the results and how to run it.
+- `docs/benchmarks/data/bench-20261224-110555.jsonl` and `.md`: new; the full run's raw data and report.
+- `docs/known-limits.md`: the new notes listed above, and the title.
+
+---
+
 ## Streamed chats no longer fail with 502 when the model server closes its connection
 
 **Date and time:** 2026-12-24 16:14 IST
