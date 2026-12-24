@@ -6,6 +6,51 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Decision record: Docker Compose now, k3s later (Phase 6, step 5)
+
+**Date and time:** 2026-12-24 13:47 IST
+
+### What the user wanted
+The build plan's Phase 6 was meant to move offserve onto k3s (a small version of Kubernetes, the
+system that runs containers across machines). The project instead spent Phase 6 on the offline
+install, all on Docker Compose. The user wanted that choice written down as a decision record:
+what was decided and when, why (with this laptop's real numbers), exactly what a real k3s move
+would take, which options were weighed, what is given up for now, what would make the project
+revisit it, and how much of the current design would carry over. It had to be linked from the
+project's decisions log and the known-limits page, and kept under two pages. No code was to
+change.
+
+### What changed
+There is now a decision record, `docs/decisions/k3s.md`, the first in a new `docs/decisions/`
+folder. Its decision: offserve v1 stays on Docker Compose, and k3s is deferred. It gives this
+laptop's numbers, measured that day:
+- an Intel i5 with no NVIDIA GPU visible, so it runs on the CPU only;
+- WSL2 with Docker Desktop, and 7.6 GiB of memory in WSL;
+- the idle stack at about 0.67 GiB;
+- a second full install at about 1.1 GiB, with 5.12–5.15 GiB still free during the live checks.
+
+It compares three options: staying on Compose, k3s inside WSL2, and k3s on native Linux. k3s
+itself needs about 1.6 to 2 GB of memory, according to the k3s documentation. The record lists
+what a real move would need, from a Kubernetes driver and Helm charts to a changed bundle and
+installer. It names the known limits that stay open, and three triggers for revisiting: a GPU
+machine, a second node, or a site that requires Kubernetes. It also shows that almost all of the
+logic would carry over: the gateway, the control plane's loop, rollouts, evals, audit, and bundle
+signing.
+
+The project's decisions log has a new row pointing to it, and its open question "k3s from the
+start or Compose first?" is marked as decided. The "Docker only" known limit now links to the
+record.
+
+No rules were agreed for this change, because it changes documents only and nothing about how
+offserve behaves.
+
+### Files changed
+- `docs/decisions/k3s.md`: new; the decision record.
+- `docs/project-details.md`: a decisions-log row linking the record, the open question on k3s marked decided, and a line in its change history.
+- `docs/known-limits.md`: the "Docker only" limit links to the record.
+
+---
+
 ## `./dev.sh scan` works in an install folder (Phase 6, step 4)
 
 **Date and time:** 2026-12-24 13:32 IST

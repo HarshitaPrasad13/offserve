@@ -1,6 +1,6 @@
 # Known limits (Phase 2 to Phase 6)
 
-- **Docker only.** The stack runs with Docker Compose on one machine; there is no k3s setup yet (Phase 6).
+- **Docker only.** The stack runs with Docker Compose on one machine; there is no k3s setup. Moving to k3s is deferred: why, what it would take and when to revisit are in [decisions/k3s.md](decisions/k3s.md).
 - **The control plane has full control of Docker.** It starts model containers through the Docker socket (`/var/run/docker.sock`), which can do anything Docker can, including starting a container on any network, one with internet access too. The platform itself puts model containers only on the internal model network. This is a development shortcut; the Kubernetes driver replaces it in Phase 6.
 - **Fixed in Phase 6: A rebuild needs internet.** A site installed from a bundle never builds: the installer loads the ready-made images from the bundle and starts the stack with `docker compose up --no-build --pull never`, and its `./dev.sh up` never builds either (the folder's `.env` names a bundle version, not `latest`). On the development machine plain `./dev.sh up` still rebuilds and needs internet; offline there, use `./dev.sh up --no-build`.
 - **Fixed in Phase 6: Golden datasets are read from the repository folder.** The bundle carries `evals/` with the rest of the program files, listed and signed in its `MANIFEST`, and the installer copies it into the install folder, so a site gets the same datasets the release was tested with. A new dataset version still arrives only with a new bundle.
