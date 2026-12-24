@@ -5,6 +5,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from starlette.requests import Request
@@ -39,6 +40,9 @@ class RequestContext:
     error_code: str | None = None
     # During a rollout: "stable" or "canary", the side that answered (Phase 4 step 5).
     rollout_side: str | None = None
+    # Called with each gap (seconds) between two streamed content chunks, as they are passed on.
+    # The metrics middleware sets it; the chat code never touches metrics itself.
+    on_chunk_gap: Callable[[float], None] | None = None
 
     def set_usage(self, usage: object) -> None:
         if isinstance(usage, dict):

@@ -38,6 +38,9 @@ ROLLOUT_DURATION_BUCKETS = (
 TTFT_BUCKETS = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30)
 # Tokens per second. The CPU laptop writes 26 to 49; a GPU writes hundreds.
 SPEED_BUCKETS = (1, 2, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300)
+# Seconds between two streamed content chunks. 26 to 49 tokens/s on the CPU laptop is 20 to
+# 38 ms per token, so the steps are finest there.
+TBT_BUCKETS = (0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.075, 0.1, 0.25, 0.5, 1)
 
 
 class Metrics:
@@ -80,6 +83,13 @@ class Metrics:
             "Streamed chats that finished: (completion tokens - 1) / first-to-last chunk time.",
             LABELS,
             buckets=SPEED_BUCKETS,
+            registry=self.registry,
+        )
+        self.time_between_tokens = Histogram(
+            "gateway_time_between_tokens_seconds",
+            "Streamed chats: gap between two consecutive content chunks, recorded as each is sent.",
+            LABELS,
+            buckets=TBT_BUCKETS,
             registry=self.registry,
         )
         self.completion_tokens = Counter(
@@ -163,13 +173,14 @@ class MetricsMiddleware:
             return
         started = time.monotonic()
         crashed = False
+        ctx: RequestContext = scope["state"]["ctx"]
+        ctx.on_chunk_gap = self._gap_recorder(ctx)
         try:
             await self.app(scope, receive, send)
         except Exception:
             crashed = True  # RequestContextMiddleware turns this into a 500
             raise
         finally:
-            ctx: RequestContext = scope["state"]["ctx"]
             status = 500 if crashed or ctx.status is None else ctx.status
             team, model = ctx.team or NONE, self._model_label(ctx.model)
             self.metrics.record_tokens(team, model, ctx, status)
@@ -179,6 +190,20 @@ class MetricsMiddleware:
             self.metrics.record(team=team, model=model, seconds=seconds, status=status, broke=broke)
             if ctx.rollout_side is not None and model not in (NONE, OTHER):
                 self.metrics.record_rollout(model, ctx.rollout_side, seconds, status, broke)
+
+    def _gap_recorder(self, ctx: RequestContext) -> Callable[[float], None]:
+        """Records each gap right away, so a long answer shows while it is being written.
+        Team and model are known by the first gap (the stream starts after both checks)."""
+        child = None
+
+        def record(seconds: float) -> None:
+            nonlocal child
+            if child is None:
+                labels = (ctx.team or NONE, self._model_label(ctx.model))
+                child = self.metrics.time_between_tokens.labels(*labels)
+            child.observe(seconds)
+
+        return record
 
     def _model_label(self, model: str | None) -> str:
         if model is None:

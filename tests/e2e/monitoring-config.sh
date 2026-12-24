@@ -2,7 +2,8 @@
 # Checks the monitoring setup in the Compose file and config files, without starting anything.
 # Phase 3 step 2 rules 1-3, 9-13 and 15; step 3 rules 1-13 and 15 (not 5's live part, not 14);
 # step 6 rules 10 and 12; step 7 rules 1-12, 14 and 15 (step 7 rule 1 replaces step 3 rule 7's
-# "one graph"; the step 7 mount of the whole folder replaces step 2 rule 3's single file).
+# "one graph"; the step 7 mount of the whole folder replaces step 2 rule 3's single file);
+# time between tokens (Phase 7 prep) rules 12 to 14.
 # Since Phase 5 step 5 the Grafana password is the file secrets/grafana_admin_password, not a
 # line in .env: step 3 rules 3 to 5 are checked on the file.
 # Needs Docker and the prom/prometheus image. Never prints a password.
@@ -202,8 +203,9 @@ cat >"$EXPECTED_PANELS" <<'JSON'
   ["timeseries", "Errors per second by team", "reqps", ["sum by (team) (rate(gateway_server_errors_total[1m]))", "sum by (team) (rate(gateway_client_errors_total[1m]))"]],
   ["timeseries", "Server error rate by model", "percentunit", ["sum by (model) (rate(gateway_server_errors_total[1m])) / sum by (model) (rate(gateway_requests_total[1m]))"]],
   ["timeseries", "p95 request duration by model", "s", ["histogram_quantile(0.95, sum by (le, model) (rate(gateway_request_duration_seconds_bucket[5m])))"]],
-  ["timeseries", "p95 request duration by team", "s", ["histogram_quantile(0.95, sum by (le, team) (rate(gateway_request_duration_seconds_bucket[5m])))"]],
   ["timeseries", "p95 time to first token by model", "s", ["histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_to_first_token_seconds_bucket[5m])))"]],
+  ["timeseries", "Time between tokens by model (p50 and p95)", "s", ["histogram_quantile(0.5, sum by (le, model) (rate(gateway_time_between_tokens_seconds_bucket[5m])))", "histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_between_tokens_seconds_bucket[5m])))"]],
+  ["timeseries", "p95 request duration by team", "s", ["histogram_quantile(0.95, sum by (le, team) (rate(gateway_request_duration_seconds_bucket[5m])))"]],
   ["timeseries", "Median writing speed by model", "suffix: tokens/s", ["histogram_quantile(0.5, sum by (le, model) (rate(gateway_tokens_per_second_bucket[5m])))"]],
   ["timeseries", "Tokens written per second by model", "suffix: tokens/s", ["sum by (model) (rate(gateway_completion_tokens_total[1m]))"]],
   ["timeseries", "Deployments by state", "short", ["sum by (state) (controlplane_deployments)"]],
@@ -213,7 +215,7 @@ cat >"$EXPECTED_PANELS" <<'JSON'
   ["table", "Firing alerts", "short", ["ALERTS{alertstate=\"firing\"}"]]
 ]
 JSON
-check "step 7 rules 2 to 5: the 15 panels, their units and queries, in order" "same" \
+check "step 7 rules 2 to 5, TBT rules 12 and 14: the 16 panels, their units and queries, in order" "same" \
   "$(python3 -c '
 import json, sys
 try:
@@ -230,6 +232,14 @@ else:
         if g != w:
             print("first difference: got", json.dumps(g), "want", json.dumps(w)); break' \
     "$GRAFANA_DIR/dashboards/offserve.json" "$EXPECTED_PANELS")"
+# Time between tokens rule 13: TTFT and time between tokens side by side, every panel 8 high,
+# no overlaps, as [x, y, w] in panel order.
+check "TBT rule 13: the panel layout" \
+  '[[0, 0, 12], [12, 0, 12], [0, 8, 12], [12, 8, 12], [0, 16, 12], [12, 16, 12], [0, 24, 12], [12, 24, 12], [0, 32, 12], [12, 32, 12], [0, 40, 24], [0, 48, 12], [12, 48, 12], [0, 56, 12], [12, 56, 12], [0, 64, 24]]' \
+  "$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(json.dumps([[p["gridPos"]["x"], p["gridPos"]["y"], p["gridPos"]["w"]] for p in d.get("panels", [])]))' "$GRAFANA_DIR/dashboards/offserve.json" 2>/dev/null || echo "no file")"
 check "step 7 rule 2: the error rate panel draws a line at the 5% alert threshold" '["line", 0.05]' \
   "$(python3 -c '
 import json, sys

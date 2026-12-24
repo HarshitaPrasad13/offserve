@@ -4,6 +4,7 @@
 # step 6 rules 1, 2, 4, 10, 11 and 14-17 (step 6 rule 10 replaces step 2 rules 4 and 8);
 # step 7 rules 1, 11, 13 and 16 (step 7 rule 1 replaces step 3 rule 7's single graph);
 # Phase 5 step 3 rules 7, 12 and 15 (they replace step 6 rule 1's open /metrics).
+# Time between tokens (Phase 7 prep) rules 11, 12 and 15.
 # Step 5 needs one streamed chat since the gateway started: run tests/e2e/smoke.sh first.
 # It stops the gateway for about half a minute (step 2 rule 7), then starts it again.
 # It reads the Grafana password and the metrics token from secrets/ (Phase 5 step 5) but never
@@ -149,6 +150,17 @@ else
   echo "SKIP  step 5 rules 12 and 13: no finished streamed chat yet; run tests/e2e/smoke.sh first"
 fi
 
+# Time between tokens rules 11 and 15: collected with no config change. The series exists only
+# after a streamed chat with at least 2 content chunks (rule 10); smoke.sh makes one.
+if mcurl -fs --max-time 3 "$GATEWAY/metrics" | grep -q '^gateway_time_between_tokens_seconds_count'; then
+  wait_for "TBT rule 11: p95 time between tokens per model can be queried" 40 1 \
+    query 'clamp_max(count(histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_between_tokens_seconds_bucket[5m])))), 1)'
+  check "TBT rule 15: the time between tokens histogram has 14 buckets" "14" \
+    "$(query 'max(count by (team, model) (gateway_time_between_tokens_seconds_bucket))')"
+else
+  echo "SKIP  TBT rules 11 and 15: no streamed chat with 2+ chunks yet; run tests/e2e/smoke.sh first"
+fi
+
 # ---- Step 6: control plane metrics ----
 for page in "$GATEWAY/metrics" "$CONTROLPLANE/metrics"; do
   check "Phase 5 step 3 rule 15: $page without METRICS_TOKEN is 401" "401" \
@@ -231,8 +243,8 @@ else
     "$(gcurl "$GRAFANA/api/datasources/uid/prometheus/health" | json 'd["status"]')"
 
   dashboard="$(gcurl "$GRAFANA/api/dashboards/uid/offserve")"
-  check "step 7 rule 1: dashboard offserve is provisioned, with 15 panels" \
-    '["offserve", true, 15]' \
+  check "step 7 rule 1, TBT rule 15: dashboard offserve is provisioned, with 16 panels" \
+    '["offserve", true, 16]' \
     "$(json '[d["dashboard"]["title"], d["meta"]["provisioned"], len(d["dashboard"]["panels"])]' <<<"$dashboard")"
   # Rule 13: every panel's queries run through Grafana without an error ("No data" is fine).
   query_errors="$(python3 -c '

@@ -6,6 +6,79 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Time between tokens, in the gateway's numbers and on the dashboard
+
+**Date and time:** 2026-12-24 14:31 IST
+
+### What the user wanted
+Before Phase 7 step 1 (a benchmark), the user wanted one more number about how a streamed answer
+(an answer sent piece by piece as it is written) feels to a user: how long each pause between two
+pieces is. Writing speed (Phase 3 step 5) gives one average per answer; the pauses show whether
+an answer flows evenly or stutters. They wanted the gateway (the program every request passes
+through) to measure it and Grafana (the dashboard program) to show it next to time to first token.
+What clients receive must not change at all.
+
+### Agreed rules
+1. New histogram `gateway_time_between_tokens_seconds{team, model}`: for each streamed chat, one observation per gap between two consecutive content chunks the gateway sends. (you)
+2. A "content chunk" is the same as in step 5: any chunk except the usage-only chunk, `[DONE]` and the gateway's own error event. Gaps to or from those are not recorded. (suggestion: keeps it consistent with time to first token and writing speed)
+3. Each gap is measured at the moment the gateway passes a chunk on, and is added to the histogram right away. A long answer shows up while it is still being written. (you: "as they are sent")
+4. Only streamed chats with a 200 and at least 2 content chunks record anything. Non-streamed chats, errors before the stream starts, and streams with 0 or 1 content chunks record nothing. (suggestion: a single chunk has no gap)
+5. If a stream breaks or the client disconnects, the gaps already sent stay recorded. Nothing is recorded after the break. (suggestion: those gaps really happened)
+6. Buckets: 0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.075, 0.1, 0.25, 0.5 and 1 s, plus +Inf. (you: 26–49 tok/s is 20–38 ms, so the steps are finest there)
+7. Labels follow step 5 rule 9: `team` or `none`, and the model or `other` or `none`. There are no other labels, and no prompts, answers, keys or request IDs. (you)
+8. No rollout (stable/canary) version of this metric. (suggestion: nothing uses it)
+9. Clients receive exactly the same bytes as before, the usage chunk is still hidden unless they asked for it, and the access log is unchanged. (you)
+10. The series appears in `/metrics` only after the first recorded gap. (standard: prometheus-client behaviour)
+11. Prometheus collects it with no config change. (standard)
+12. New Grafana panel **"Time between tokens by model (p50 and p95)"**: `histogram_quantile(0.5 / 0.95, sum by (le, model) (rate(gateway_time_between_tokens_seconds_bucket[5m])))`, unit seconds, legend `p50 <model>` / `p95 <model>`. (you)
+13. Layout: TTFT and the new panel side by side at row 4. Below them, "p95 request duration by team" and "Median writing speed". Then "Tokens written per second" at full width. The control plane panels and alerts move down one row. The dashboard has 16 panels. (suggestion: a row holds only 2 panels, so something has to move to put the new panel next to TTFT)
+14. `tests/e2e/monitoring-config.sh` expects the 16 panels in the new order. (suggestion: it checks every panel offline and would fail otherwise)
+15. `tests/e2e/monitoring.sh`, after a streamed chat: the new histogram has 14 buckets, p95 per model can be queried, and the dashboard has 16 panels. With no gap recorded yet it prints `SKIP`. (you)
+
+### What changed
+The gateway's `/metrics` page has one new number, **`gateway_time_between_tokens_seconds`**. It
+is a histogram (a set of counters that say how many values fell below each limit): for every
+streamed chat, each pause between two pieces of the answer is added to it the moment the next
+piece is sent on to the client. An answer in 60 pieces adds 59 pauses. A long answer therefore
+shows up while it is still being written, and a broken or abandoned answer keeps the pauses it
+already had. Normal (non-streamed) chats add nothing. Answers look exactly as before, byte for
+byte.
+
+The Grafana dashboard has a 16th panel, "Time between tokens by model (p50 and p95)", beside
+"p95 time to first token by model". p50 is the typical pause (half the pauses are shorter); p95
+is the slow end (95% are shorter). To make room, the panels below it moved down one row; nothing
+was removed.
+
+To look at it yourself at `http://127.0.0.1:9090` after a few streamed chats:
+
+```
+histogram_quantile(0.95, sum by (le, model) (rate(gateway_time_between_tokens_seconds_bucket[5m])))
+```
+
+The pieces are chunks, not exactly tokens (word pieces): llama.cpp sends about one token per
+chunk, but vLLM may send several, so the numbers from different engines are not directly
+comparable. `docs/known-limits.md` says so.
+
+**Live check (on this laptop, as temporary admin `claude-temp9`, which stays active for the
+benchmark).** A temporary key was made for the existing team `metrics-test`. One streamed chat
+(60 chunks) added 59 pauses, about 26 ms each on average (about 38 tokens/s), with no extra
+labels. `tests/e2e/monitoring.sh` passed every check, including the two new ones and the 16
+panels. After two more streamed chats, the panel's queries gave p50 22.5 ms and p95 24.7 ms. The
+key was then revoked. Right after the revoke the key still worked once, which is the known
+5-second key refresh.
+
+### Files changed
+- `gateway/src/gateway/features/metrics/service.py`: adds the new histogram and its buckets, and gives each request a small recorder that adds its pauses with the right team and model.
+- `gateway/src/gateway/core/request_context.py`: each request can now carry that recorder, so the chat code can report a pause without knowing about metrics.
+- `gateway/src/gateway/features/chat/service.py`: measures the pause each time it passes a content chunk on. What it sends is unchanged.
+- `gateway/tests/features/metrics/test_metrics_tbt.py`: new. Tests for rules 1 to 10, each named after its rule.
+- `deploy/compose/grafana/dashboards/offserve.json`: the new panel, and the panels below it moved down one row.
+- `tests/e2e/monitoring-config.sh`: expects the 16 panels in their new order and checks the layout (rules 12 to 14).
+- `tests/e2e/monitoring.sh`: checks the new histogram in Prometheus and the 16 panels on the running stack (rules 11 and 15).
+- `docs/known-limits.md`: notes that the pauses are between chunks, not tokens, so engines are not directly comparable.
+
+---
+
 ## Decision record: Docker Compose now, k3s later (Phase 6, step 5)
 
 **Date and time:** 2026-12-24 13:47 IST

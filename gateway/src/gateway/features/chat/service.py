@@ -103,9 +103,12 @@ async def relay_events(
                     ctx.ttft_ms = ctx.ms_since_start()
                 usage_only = _record_usage(data, ctx)
                 if not usage_only:
-                    ctx.last_chunk_at = time.monotonic()
+                    now = time.monotonic()
+                    if ctx.last_chunk_at is not None and ctx.on_chunk_gap is not None:
+                        ctx.on_chunk_gap(now - ctx.last_chunk_at)
+                    ctx.last_chunk_at = now
                     if ctx.first_chunk_at is None:
-                        ctx.first_chunk_at = ctx.last_chunk_at
+                        ctx.first_chunk_at = now
                 elif not wants_usage:
                     continue
             yield f"data: {data}\n\n"
