@@ -5,12 +5,13 @@ Revises:
 Create Date: 2026-11-07
 """
 
-import os
 from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import ARRAY, UUID
+
+from controlplane.core.secret_files import secret_from_env
 
 revision: str = "0001"
 down_revision: str | None = None
@@ -21,9 +22,13 @@ GATEWAY_ROLE = "offserve_gateway"
 
 
 def upgrade() -> None:
-    password = os.environ.get("CONTROLPLANE_GATEWAY_DB_PASSWORD")
+    # From a file named by CONTROLPLANE_GATEWAY_DB_PASSWORD_FILE (secrets/gateway_db_password
+    # since Phase 5 step 5), or from CONTROLPLANE_GATEWAY_DB_PASSWORD.
+    password = secret_from_env("CONTROLPLANE_GATEWAY_DB_PASSWORD")
     if not password:
-        raise RuntimeError("CONTROLPLANE_GATEWAY_DB_PASSWORD is required (gateway role password)")
+        raise RuntimeError(
+            "CONTROLPLANE_GATEWAY_DB_PASSWORD_FILE is required (gateway role password)"
+        )
 
     op.create_table(
         "teams",

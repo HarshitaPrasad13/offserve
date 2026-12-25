@@ -63,19 +63,22 @@ async def test_rule_52_a_model_with_no_deployment_is_404(client) -> None:
 
 async def test_rule_53_deployed_but_not_ready_is_503_with_retry_after(make_client) -> None:
     client = await make_client(
-        route_loader=FakeRoutes([not_ready(MODEL, "loading"), not_ready("other-model", "failed")])
+        route_loader=FakeRoutes(
+            [not_ready(MODEL, "loading"), not_ready("other-model", "restarting")]
+        )
     )
 
     loading = await client.post(CHAT, headers=auth(), json=chat_body())
-    failed = await client.post(CHAT, headers=auth(), json=chat_body(model="other-model"))
+    restarting = await client.post(CHAT, headers=auth(), json=chat_body(model="other-model"))
 
     assert_error(loading, 503, "model_not_ready", "api_error")
     assert (
         loading.json()["error"]["message"] == "model 'qwen3-0.6b' is not ready yet (state: loading)"
     )
     assert loading.headers["retry-after"] == "5"
-    assert failed.json()["error"]["message"] == (
-        "model 'other-model' is not ready yet (state: failed)"
+    # A failed model gets its own 503 without Retry-After (Phase 4 drain rule 15).
+    assert restarting.json()["error"]["message"] == (
+        "model 'other-model' is not ready yet (state: restarting)"
     )
     assert fake_vllm.calls == []
 

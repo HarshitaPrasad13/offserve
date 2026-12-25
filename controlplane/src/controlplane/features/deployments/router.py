@@ -17,6 +17,7 @@ from controlplane.features.deployments.schemas import (
     RouteList,
     UndeployResult,
 )
+from controlplane.features.traffic.service import refuse_during_rollout
 
 router = APIRouter(prefix="/deployments", tags=["deployments"])
 # Read by the gateway on the internal network; it holds only model names and addresses.
@@ -31,7 +32,7 @@ def _now(request: Request) -> datetime:
     return request.app.state.clock()
 
 
-@router.post("")
+@router.post("", status_code=status.HTTP_201_CREATED)
 async def deploy(
     body: DeployRequestBody,
     request: Request,
@@ -57,8 +58,12 @@ async def deploy(
 
 @router.get("")
 async def list_deployments(session: AsyncSession = Depends(get_session)) -> DeploymentList:
+    splits = await service.traffic_splits(session)
     return DeploymentList(
-        data=[DeploymentItem.of(d) for d in await service.list_deployments(session)]
+        data=[
+            DeploymentItem.of(d, (splits.get(d.version.name) or {}).get(d.version.version))
+            for d in await service.list_deployments(session)
+        ]
     )
 
 
@@ -73,9 +78,13 @@ async def show_deployment(
 async def undeploy(
     name: str, version: str, request: Request, session: AsyncSession = Depends(get_session)
 ) -> UndeployResult:
+    # A rollout's two versions are stopped by the rollout itself (rollout rule 13).
+    await refuse_during_rollout(session, name, version)
     outcome = await service.undeploy(session, name, version, _now(request))
     return UndeployResult(
-        already_stopped=outcome.already_stopped, deployment=DeploymentItem.of(outcome.deployment)
+        already_stopped=outcome.already_stopped,
+        deployment=DeploymentItem.of(outcome.deployment),
+        drain_timeout_seconds=request.app.state.settings.drain_timeout_seconds,
     )
 
 

@@ -8,6 +8,7 @@ import pytest
 from fakes import fake_vllm
 from fakes.keys import fake_key_loader
 from fakes.routes import FakeRoutes, default_routes
+from fakes.tokens import METRICS_TOKEN, ROUTES_TOKEN
 from gateway.core.config import Settings
 from gateway.main import create_app
 from support import ServerThread
@@ -23,6 +24,13 @@ def vllm_url():
 def _reset_fake_vllm():
     fake_vllm.calls.clear()
     fake_vllm.stream_closed_early.clear()
+
+
+@pytest.fixture(autouse=True)
+def _internal_tokens(monkeypatch):
+    """The gateway needs both internal tokens to start (Phase 5 step 3 rule 4)."""
+    monkeypatch.setenv("GATEWAY_ROUTES_TOKEN", ROUTES_TOKEN)
+    monkeypatch.setenv("GATEWAY_METRICS_TOKEN", METRICS_TOKEN)
 
 
 @pytest.fixture

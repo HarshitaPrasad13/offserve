@@ -9,6 +9,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from controlplane.core.engines import FakeEngineOff, is_fake_path
 from controlplane.features.registry import inspection
 from controlplane.features.registry.errors import (
     LicenseMismatch,
@@ -28,6 +29,8 @@ class NewVersion:
     license: str | None
     description: str | None
     added_by: str
+    # Phase 4 step 5 rule 24: fake engine files only with CONTROLPLANE_ALLOW_FAKE_ENGINE.
+    allow_fake_engine: bool = False
 
 
 class FileProblem(StrEnum):
@@ -53,6 +56,8 @@ async def register_version(session: AsyncSession, models_dir: str, new: NewVersi
     The cheap checks (duplicates, licence) run first, so a mistake is reported at once instead
     of after minutes of hashing. No transaction is kept open while the files are hashed.
     """
+    if is_fake_path(new.path) and not new.allow_fake_engine:
+        raise FakeEngineOff()
     model = await _get_model(session, new.name)
     if model is not None and await _find_version(session, new.name, new.version):
         raise VersionAlreadyRegistered(new.name, new.version)

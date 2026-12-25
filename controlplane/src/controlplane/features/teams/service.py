@@ -35,7 +35,8 @@ async def create_team(
         .returning(Team.id)
     )
     created = inserted.scalar_one_or_none() is not None
-    await session.commit()
+    # Only a real change is saved (with its audit entry); a duplicate changes nothing.
+    await (session.commit() if created else session.rollback())
     return created
 
 
@@ -78,5 +79,6 @@ async def update_limits(
     if refill_per_second is not None:
         values["rate_limit_per_second"] = refill_per_second
     result = await session.execute(update(Team).where(Team.name == name).values(**values))
-    await session.commit()
-    return result.rowcount == 1
+    updated = result.rowcount == 1
+    await (session.commit() if updated else session.rollback())
+    return updated

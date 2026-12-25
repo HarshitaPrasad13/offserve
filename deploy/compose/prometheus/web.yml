@@ -1,0 +1,6 @@
+# Prometheus's own web server (Phase 5 step 6): HTTPS only, with the certificate ./dev.sh made
+# for it (signed by the local CA) and its private key (copied by the secrets service).
+tls_server_config:
+  cert_file: /etc/offserve/certs/prometheus.crt
+  key_file: /run/secrets/prometheus_tls.key
+  min_version: TLS12

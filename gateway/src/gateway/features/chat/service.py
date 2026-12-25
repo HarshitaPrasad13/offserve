@@ -2,6 +2,7 @@
 
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 
 import httpx
@@ -31,6 +32,66 @@ async def forward_chat(
         raise
 
 
+# Sending failed before any byte of an answer came back, so the model server cannot have sent
+# anything yet: safe to send once more (bug fix "502 after a streamed answer", rule 3). Never
+# timeouts: the server may still be working on the request (rule 4).
+RETRYABLE = (httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
+# httpcore's own words when the connection closed before the first byte of an answer. Other
+# RemoteProtocolErrors mean the server did send something (a broken status line or headers).
+NO_RESPONSE = "Server disconnected without sending a response"
+
+
+def _retryable(exc: httpx.HTTPError) -> bool:
+    if isinstance(exc, httpx.RemoteProtocolError):
+        return str(exc).startswith(NO_RESPONSE)
+    return isinstance(exc, RETRYABLE)
+
+
+def log_failure(ctx: RequestContext, exc: Exception, stage: str, retried: bool) -> None:
+    """One warning per failed attempt (rule 6): the error's type, never its message text, and
+    never the prompt, the answer or the key."""
+    log.warning(
+        "upstream request failed",
+        extra={
+            "fields": {
+                "request_id": ctx.request_id,
+                "model": ctx.model,
+                "error": type(exc).__name__,
+                "stage": stage,
+                "retried": retried,
+            }
+        },
+    )
+
+
+async def _send(
+    client: httpx.AsyncClient, lease: Lease, body: dict, stream: bool, ctx: RequestContext
+) -> httpx.Response:
+    """Sends the request and returns once the answer's status and headers are in.
+
+    llama.cpp answers a stream with `Keep-Alive`, then closes the connection right after it.
+    A pooled connection reused for the next chat then fails with "Server disconnected without
+    sending a response". So streamed chats ask for `Connection: close` (rule 2), and a request
+    that failed before any answer came back is sent once more, to the same copy (rules 3-5).
+    """
+    headers = {"X-Request-ID": ctx.request_id}
+    if stream:
+        headers["Connection"] = "close"
+    for attempt in (1, 2):
+        request = client.build_request(
+            "POST", lease.copy.url + CHAT_PATH, json=body, headers=headers
+        )
+        try:
+            return await client.send(request, stream=True)
+        except httpx.HTTPError as exc:
+            retry = attempt == 1 and _retryable(exc)
+            log_failure(ctx, exc, "before_response", retried=retry)
+            if not retry:
+                raise upstream_error(exc) from exc
+            ctx.upstream_retries += 1
+    raise AssertionError("unreachable")
+
+
 async def _forward(
     client: httpx.AsyncClient, lease: Lease, body: dict, stream: bool, ctx: RequestContext
 ) -> Response:
@@ -41,13 +102,7 @@ async def _forward(
         wants_usage = bool(options.get("include_usage"))
         body["stream_options"] = {**options, "include_usage": True}
 
-    request = client.build_request(
-        "POST", lease.copy.url + CHAT_PATH, json=body, headers={"X-Request-ID": ctx.request_id}
-    )
-    try:
-        upstream = await client.send(request, stream=True)
-    except httpx.HTTPError as exc:
-        raise upstream_error(exc) from exc
+    upstream = await _send(client, lease, body, stream, ctx)
 
     if stream and upstream.status_code == 200:
         return UpstreamStreamResponse(upstream, relay_events(upstream, ctx, wants_usage), lease)
@@ -55,6 +110,7 @@ async def _forward(
     try:
         content = await upstream.aread()
     except httpx.HTTPError as exc:
+        log_failure(ctx, exc, "during_stream", retried=False)
         raise upstream_error(exc) from exc
     finally:
         await upstream.aclose()
@@ -100,16 +156,22 @@ async def relay_events(
             if data != "[DONE]":
                 if ctx.ttft_ms is None:
                     ctx.ttft_ms = ctx.ms_since_start()
-                if _record_usage(data, ctx) and not wants_usage:
+                usage_only = _record_usage(data, ctx)
+                if not usage_only:
+                    now = time.monotonic()
+                    if ctx.last_chunk_at is not None and ctx.on_chunk_gap is not None:
+                        ctx.on_chunk_gap(now - ctx.last_chunk_at)
+                    ctx.last_chunk_at = now
+                    if ctx.first_chunk_at is None:
+                        ctx.first_chunk_at = now
+                elif not wants_usage:
                     continue
             yield f"data: {data}\n\n"
+        ctx.stream_finished = True
     except Exception as exc:
         err = upstream_error(exc)
         ctx.error_code = err.code
-        log.warning(
-            "upstream stream failed",
-            extra={"fields": {"request_id": ctx.request_id, "error": type(exc).__name__}},
-        )
+        log_failure(ctx, exc, "during_stream", retried=False)
         yield f"data: {json.dumps(error_body(err.status, err.code, err.message))}\n\n"
 
 

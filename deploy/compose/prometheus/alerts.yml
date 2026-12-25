@@ -1,0 +1,27 @@
+# Alert rules for the offserve stack (Phase 3 step 7). Prometheus checks them every 15 s and
+# shows them at http://127.0.0.1:9090/alerts: "pending" while the condition holds, "firing"
+# once it has held for the whole `for` time. Nothing is sent anywhere (no Alertmanager).
+# Unit tests: tests/e2e/prometheus/alerts.test.yml (run by tests/e2e/monitoring-config.sh).
+groups:
+  - name: offserve
+    rules:
+      # More than 5% of a model's requests failed on the platform's side (5xx, or a stream
+      # that broke), measured over 1 minute, for 2 minutes in a row. Teams are added together.
+      - alert: GatewayHighErrorRate
+        expr: |
+          sum by (model) (rate(gateway_server_errors_total[1m]))
+            / sum by (model) (rate(gateway_requests_total[1m]))
+          > 0.05
+        for: 2m
+        annotations:
+          summary: "Model {{ $labels.model }}: {{ $value | humanizePercentage }} of requests got a server error (5xx) in the last minute, for 2 minutes"
+
+      # A deployment that should be running has not been ready for 2 minutes. Versions of a
+      # model are added together. Large GPU models that load slowly may need a longer `for`.
+      - alert: DeploymentNotReady
+        expr: |
+          sum by (model) (controlplane_deployments{state=~"pending|loading|restarting|failed"})
+          > 0
+        for: 2m
+        annotations:
+          summary: "Model {{ $labels.model }} has {{ $value }} deployment(s) not ready (pending, loading, restarting or failed) for 2 minutes"

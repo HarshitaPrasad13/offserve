@@ -21,12 +21,22 @@ def loaded_routes(request: Request) -> RouteTable:
 
 
 def ready_route(request: Request, model: str, key: KeyRecord) -> ModelRoute:
-    """The route for `model`, or the error a user should see: 404, 403 or 503 (rules 52-56)."""
+    """The route for `model`, or the error a user should see: 404, 403 or 503 (rules 52-56;
+    Phase 4 drain rules 15 and 16)."""
     route = loaded_routes(request).lookup(model)
     if route is None:
         raise ApiError(404, "model_not_found", f"model '{model}' does not exist")
     if not key.allows(model):
         raise ApiError(403, "model_not_allowed", f"this API key may not use model '{model}'")
+    if not route.ready and route.state == "failed":
+        # Every copy has failed: it will not come back by itself, so no Retry-After
+        # (Phase 4 drain rule 15).
+        raise ApiError(
+            503,
+            "model_failed",
+            f"model '{model}' has failed and will not come back by itself; "
+            "an admin must deploy it again",
+        )
     if not route.ready:
         retry_after = request.app.state.settings.not_ready_retry_after_seconds
         raise ApiError(

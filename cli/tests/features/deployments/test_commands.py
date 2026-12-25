@@ -227,14 +227,15 @@ def test_rule_43_status_prints_the_table(cp):
         "VERSION",
         "ENGINE",
         "STATE",
+        "TRAFFIC",
         "RESTARTS",
         "SINCE",
         "REASON",
     ]
-    assert lines[1].split()[:7] == ["qwen3-0.6b", "1", "vllm", "failed", "3", "2m", "5s"]
+    assert lines[1].split()[:8] == ["qwen3-0.6b", "1", "vllm", "failed", "-", "3", "2m", "5s"]
     assert lines[1].endswith("failed 3 times in 10 minutes; last: boom")
     # A reason is shown only for failed deployments.
-    assert lines[2].split() == ["other", "1", "vllm", "restarting", "1", "2m", "5s", "-"]
+    assert lines[2].split() == ["other", "1", "vllm", "restarting", "-", "1", "2m", "5s", "-"]
 
 
 def test_rule_43_no_deployments_prints_only_the_header(cp):
@@ -248,6 +249,7 @@ def test_rule_43_no_deployments_prints_only_the_header(cp):
         "VERSION",
         "ENGINE",
         "STATE",
+        "TRAFFIC",
         "RESTARTS",
         "SINCE",
         "REASON",
@@ -370,3 +372,59 @@ def test_rule_48_undeploy_a_version_never_deployed(cp):
 
     assert result.exit_code == 1
     assert result.stderr == "error: request failed (404): qwen3-0.6b:1 is not deployed\n"
+
+
+# ---- Phase 4 step 1: draining (drain rule 13) ----
+
+
+def _draining_response(timeout: float = 60) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "already_stopped": False,
+            "deployment": _item("draining"),
+            "drain_timeout_seconds": timeout,
+        },
+    )
+
+
+def test_drain_rule13_undeploy_says_it_is_draining(cp):
+    cp.responses[("POST", DEPLOYMENT_PATH + "/undeploy")] = _draining_response()
+
+    result = runner.invoke(app, ["undeploy", "qwen3-0.6b:1"])
+
+    assert result.exit_code == 0
+    assert result.stdout == (
+        "draining qwen3-0.6b:1; running answers may finish first (at most 60 s)\n"
+    )
+
+
+def test_drain_rule13_undeploy_shows_the_configured_limit(cp):
+    cp.responses[("POST", DEPLOYMENT_PATH + "/undeploy")] = _draining_response(30)
+
+    result = runner.invoke(app, ["undeploy", "qwen3-0.6b:1"])
+
+    assert result.stdout == (
+        "draining qwen3-0.6b:1; running answers may finish first (at most 30 s)\n"
+    )
+
+
+def test_drain_rule13_undeploy_wait_returns_when_stopped(cp, fake_time):
+    cp.responses[("POST", DEPLOYMENT_PATH + "/undeploy")] = _draining_response()
+    _states(cp, _item("draining"), _item("draining"), _item("stopping"), _item("stopped"))
+
+    result = runner.invoke(app, ["undeploy", "qwen3-0.6b:1", "--wait"])
+
+    assert result.exit_code == 0
+    assert result.stdout == "qwen3-0.6b:1 is stopped\n"
+    assert result.stderr == (
+        "draining qwen3-0.6b:1; running answers may finish first (at most 60 s)\n"
+    )
+
+
+def test_drain_rule13_undeploy_help_no_longer_says_answers_are_cut_off():
+    result = runner.invoke(app, ["undeploy", "--help"])
+
+    assert result.exit_code == 0
+    assert "cut off" not in result.stdout
+    assert "finish" in result.stdout

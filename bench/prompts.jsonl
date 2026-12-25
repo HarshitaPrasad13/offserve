@@ -1,0 +1,8 @@
+{"id": "explain-dns", "prompt": "Explain in a short paragraph what DNS does when you open a website."}
+{"id": "list-fruits", "prompt": "List five fruits that are rich in vitamin C, one per line, with one sentence about each."}
+{"id": "write-email", "prompt": "Write a short, polite email asking a colleague to review a document by Friday."}
+{"id": "python-func", "prompt": "Write a Python function that returns the n-th Fibonacci number, and explain how it works."}
+{"id": "summarize", "prompt": "Summarize the main causes of the water cycle in a few sentences for a ten-year-old."}
+{"id": "compare", "prompt": "Compare trains and planes for a 500 km trip: cost, time and comfort."}
+{"id": "story", "prompt": "Tell a very short story about a robot that learns to paint."}
+{"id": "steps", "prompt": "Give step-by-step instructions for making a cup of tea."}

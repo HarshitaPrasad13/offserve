@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 
@@ -16,3 +17,7 @@ class ModelRoute:
     model: str
     state: str
     ready: tuple[ReadyCopy, ...]
+    # Percent of the chats per version (Phase 4 traffic split), or None: no split.
+    split: Mapping[str, int] | None = None
+    # The version that is a rollout's canary (Phase 4 step 5), or None: no rollout numbers.
+    canary: str | None = None

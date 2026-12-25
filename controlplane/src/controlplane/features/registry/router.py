@@ -2,9 +2,11 @@ from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from controlplane.core.db import get_session
-from controlplane.core.security import ADMIN_ACTOR
+from controlplane.core.security import CurrentUser, require_permission
 from controlplane.features.deployments import service as deployments
 from controlplane.features.deployments.states import State
+from controlplane.features.evals import service as evals
+from controlplane.features.evals.schemas import EvalScore
 from controlplane.features.registry import service
 from controlplane.features.registry.errors import VersionInUse
 from controlplane.features.registry.schemas import (
@@ -26,13 +28,18 @@ def _models_dir(request: Request) -> str:
 
 async def _detail(session: AsyncSession, found) -> ModelVersionDetail:
     return ModelVersionDetail.of_version(
-        found, await deployments.state_of_version(session, found.id)
+        found,
+        await deployments.state_of_version(session, found.id),
+        EvalScore.of(await evals.latest_finished_run(session, found.id)),
     )
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def register_model(
-    body: RegisterModelRequest, request: Request, session: AsyncSession = Depends(get_session)
+    body: RegisterModelRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    current: CurrentUser = Depends(require_permission),
 ) -> ModelVersionDetail:
     found = await service.register_version(
         session,
@@ -43,7 +50,8 @@ async def register_model(
             version=body.version,
             license=body.license,
             description=body.description,
-            added_by=ADMIN_ACTOR,
+            added_by=current.username,
+            allow_fake_engine=request.app.state.settings.allow_fake_engine,
         ),
     )
     return await _detail(session, found)

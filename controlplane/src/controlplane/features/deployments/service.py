@@ -7,7 +7,14 @@ from datetime import datetime
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from controlplane.core.engines import Device, Engine, device_for_engine, engine_for_format
+from controlplane.core import audit
+from controlplane.core.engines import (
+    Device,
+    Engine,
+    FakeEngineOff,
+    device_for_engine,
+    engine_for_format,
+)
 from controlplane.core.names import model_ref
 from controlplane.features.deployments import errors
 from controlplane.features.deployments.fit_check import (
@@ -20,6 +27,8 @@ from controlplane.features.deployments.models import Deployment
 from controlplane.features.deployments.states import HOLDS_MEMORY, Desired, State, move
 from controlplane.features.registry import service as registry
 from controlplane.features.registry.models import Model, ModelVersion
+from controlplane.features.rollouts.models import Rollout, RolloutState
+from controlplane.features.traffic.models import TrafficSplit
 from controlplane.runtime.driver import RuntimeDriver
 
 # Serialises deploy decisions, so two deploys at once cannot both take the last GPU memory.
@@ -35,6 +44,10 @@ class DeployLimits:
     default_max_model_len: int
     gpu_overhead_bytes: int
     cpu_overhead_bytes: int
+    # llama.cpp's prompt cache (--cache-ram), counted for every llama.cpp model on the CPU.
+    llamacpp_cache_bytes: int = 0
+    # Phase 4 step 5 rule 24: fake versions may be deployed only with this switch on.
+    allow_fake_engine: bool = False
 
     @classmethod
     def from_gb(
@@ -47,6 +60,8 @@ class DeployLimits:
         default_max_model_len: int,
         gpu_overhead_gb: float,
         cpu_overhead_gb: float,
+        llamacpp_cache_ram_mb: int = 0,
+        allow_fake_engine: bool = False,
     ) -> "DeployLimits":
         return cls(
             gpu_bytes=gb_to_bytes(gpu_memory_gb),
@@ -56,6 +71,8 @@ class DeployLimits:
             default_max_model_len=default_max_model_len,
             gpu_overhead_bytes=gb_to_bytes(gpu_overhead_gb),
             cpu_overhead_bytes=gb_to_bytes(cpu_overhead_gb),
+            llamacpp_cache_bytes=llamacpp_cache_ram_mb * 1024 * 1024,
+            allow_fake_engine=allow_fake_engine,
         )
 
 
@@ -97,6 +114,11 @@ class ModelRoute:
     model: str
     state: str
     ready: list[ReadyCopy]
+    # Percent of the chats per version, or None when the name has no traffic split.
+    split: dict[str, int] | None = None
+    # The version that is the canary of a rollout, for the gateway's rollout numbers (step 5
+    # rule 10), or None.
+    canary: str | None = None
 
 
 async def deploy(
@@ -105,11 +127,16 @@ async def deploy(
     limits: DeployLimits,
     request: DeployRequest,
     now: datetime,
+    *,
+    commit: bool = True,
 ) -> DeployOutcome:
+    """With commit=False the caller commits (a rollout saves its own changes with it)."""
     await session.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": DEPLOY_LOCK_ID})
     version = await registry.get_version(session, request.name, request.version)
     ref = model_ref(request.name, request.version)
     engine = engine_for_format(version.format)
+    if engine is Engine.FAKE and not limits.allow_fake_engine:
+        raise FakeEngineOff()
     device = device_for_engine(engine)
     if request.gpu_share is not None and device is not Device.GPU:
         raise errors.GpuShareNotForCpu(ref)
@@ -117,7 +144,9 @@ async def deploy(
     existing = await _deployment_for_version(session, version.id, for_update=True)
     if existing is not None and State(existing.state) in HOLDS_MEMORY:
         _check_same_settings(existing, request, ref)
-        await session.commit()
+        if commit:
+            audit.set_ok_status(session, 200)  # already deployed: answered with 200
+            await session.commit()
         return DeployOutcome(existing, created=False)
 
     max_model_len = request.max_model_len or min(limits.default_max_model_len, version.max_context)
@@ -141,25 +170,35 @@ async def deploy(
         move(deployment, State.PENDING, now)
     _reset_for_new_start(deployment, engine, max_model_len, gpu_share)
     session.add(deployment)
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return DeployOutcome(await get_deployment(session, request.name, request.version), True)
 
 
 async def undeploy(
-    session: AsyncSession, name: str, version: str, now: datetime
+    session: AsyncSession, name: str, version: str, now: datetime, *, commit: bool = True
 ) -> UndeployOutcome:
+    """With commit=False the caller commits."""
     deployment = await _locked_deployment(session, name, version)
     state = State(deployment.state)
     if state is State.STOPPED:
-        await session.commit()
+        if commit:
+            await session.commit()
         return UndeployOutcome(deployment, already_stopped=True)
     deployment.desired_state = Desired.STOPPED.value
     if state is State.FAILED:
         # A failed deployment has no container left to stop.
         move(deployment, State.STOPPED, now)
-    elif state is not State.STOPPING:
+    elif state is State.READY:
+        # It may be answering: let its running requests finish first (drain rule 1).
+        move(deployment, State.DRAINING, now)
+    elif state not in (State.DRAINING, State.STOPPING):
+        # Not serving yet, so nothing to wait for (drain rule 9).
         move(deployment, State.STOPPING, now)
-    await session.commit()
+    if commit:
+        await session.commit()
     return UndeployOutcome(deployment, already_stopped=False)
 
 
@@ -202,6 +241,8 @@ async def read_logs(
 
 async def routes(session: AsyncSession) -> list[ModelRoute]:
     """Every model name that is deployed, with the addresses of its ready copies (rule 50)."""
+    splits = await traffic_splits(session)
+    canaries = await _canaries(session)
     by_model: dict[str, list[Deployment]] = {}
     for deployment in await list_deployments(session):
         if deployment.desired_state == Desired.RUNNING.value:
@@ -214,16 +255,47 @@ async def routes(session: AsyncSession) -> list[ModelRoute]:
             for d in deployments
             if d.state == State.READY.value and d.base_url
         ]
-        # With nothing ready, the gateway's error names the state of the first copy.
-        state = State.READY.value if ready else deployments[0].state
-        result.append(ModelRoute(model=name, state=state, ready=ready))
+        # With nothing ready, the gateway's error names the state of a copy still coming up;
+        # "failed" only when every copy has failed (drain rules 15 and 16).
+        coming_up = [d.state for d in deployments if d.state != State.FAILED.value]
+        state = State.READY.value if ready else (coming_up or [State.FAILED.value])[0]
+        result.append(
+            ModelRoute(
+                model=name,
+                state=state,
+                ready=ready,
+                split=splits.get(name),
+                canary=canaries.get(name),
+            )
+        )
     return result
+
+
+async def _canaries(session: AsyncSession) -> dict[str, str]:
+    """Model name -> the new version of a rollout at `canary` or `finishing`."""
+    found = await session.scalars(
+        select(Rollout)
+        .where(Rollout.state.in_([RolloutState.CANARY.value, RolloutState.FINISHING.value]))
+        .execution_options(populate_existing=True)
+    )
+    return {rollout.name: rollout.new_version for rollout in found}
+
+
+async def traffic_splits(session: AsyncSession) -> dict[str, dict[str, int]]:
+    """Every traffic split, by model name: version -> percent (split rules 7 and 14)."""
+    found = await session.scalars(select(TrafficSplit).execution_options(populate_existing=True))
+    return {
+        split.version.name: {version.version: percent for version, percent in split.shares()}
+        for split in found
+    }
 
 
 def _check_same_settings(existing: Deployment, request: DeployRequest, ref: str) -> None:
     """Deploying again is fine; asking for different settings is refused (rules 33 and 34)."""
     if State(existing.state) is State.STOPPING:
         raise errors.StillStopping(ref)
+    if State(existing.state) is State.DRAINING:
+        raise errors.StillDraining(ref)
     if request.max_model_len is not None and request.max_model_len != existing.max_model_len:
         raise errors.SettingConflict(ref, "--max-model-len", str(existing.max_model_len))
     if request.gpu_share is not None and request.gpu_share != existing.gpu_share:
@@ -285,7 +357,12 @@ async def _check_cpu_fit(
     ref: str,
     max_model_len: int,
 ) -> None:
-    need = memory_need(shape_of(version), max_model_len, limits.cpu_overhead_bytes)
+    need = memory_need(
+        shape_of(version),
+        max_model_len,
+        _cpu_overhead(version, limits),
+        _prompt_cache(version, limits),
+    )
     others = [
         (_ref_of(d), _cpu_need(d, limits).total_bytes)
         for d in await _deployments_holding_memory(session, Device.CPU, version.id)
@@ -296,8 +373,23 @@ async def _check_cpu_fit(
 
 def _cpu_need(deployment: Deployment, limits: DeployLimits) -> MemoryNeed:
     return memory_need(
-        shape_of(deployment.version), deployment.max_model_len, limits.cpu_overhead_bytes
+        shape_of(deployment.version),
+        deployment.max_model_len,
+        _cpu_overhead(deployment.version, limits),
+        _prompt_cache(deployment.version, limits),
     )
+
+
+def _cpu_overhead(version: ModelVersion, limits: DeployLimits) -> int:
+    """A fake model server is a small Python program: its stored 0.1 GB is all it needs, with
+    no engine overhead on top (step 5 rule 28)."""
+    return 0 if version.format == Engine.FAKE.value else limits.cpu_overhead_bytes
+
+
+def _prompt_cache(version: ModelVersion, limits: DeployLimits) -> int:
+    """llama.cpp's prompt cache ("prompt cache memory" fix, rule 4). Every CPU model but the
+    fake engine runs on llama.cpp."""
+    return 0 if version.format == Engine.FAKE.value else limits.llamacpp_cache_bytes
 
 
 def _ref_of(deployment: Deployment) -> str:

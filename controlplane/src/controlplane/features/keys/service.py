@@ -1,6 +1,7 @@
 import hashlib
 import secrets
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -29,7 +30,12 @@ class TeamNotFoundError(Exception):
 
 
 async def create_key(
-    session: AsyncSession, *, team_name: str, allowed_models: list[str]
+    session: AsyncSession,
+    *,
+    team_name: str,
+    allowed_models: list[str],
+    key_id: uuid.UUID | None = None,
+    key: str | None = None,
 ) -> tuple[ApiKey, str]:
     """Create a key for an existing team. Returns the row and the full key.
 
@@ -39,8 +45,9 @@ async def create_key(
     team = await teams.get_team(session, team_name)
     if team is None:
         raise TeamNotFoundError(team_name)
-    key = generate_key()
+    key = key or generate_key()
     api_key = ApiKey(
+        id=key_id or uuid.uuid4(),
         team=team,
         prefix=key[:DISPLAY_PREFIX_LENGTH],
         key_hash=hash_key(key),
@@ -58,12 +65,17 @@ async def list_keys(session: AsyncSession) -> list[ApiKey]:
     return list(result.scalars())
 
 
-async def revoke_key(session: AsyncSession, key_id: uuid.UUID) -> ApiKey | None:
-    """Revoke the key. Revoking again keeps the first revoked_at. Returns None if unknown."""
+async def revoke_key(
+    session: AsyncSession,
+    key_id: uuid.UUID,
+    may_use_team: Callable[[str], bool] = lambda team: True,
+) -> ApiKey | None:
+    """Revoke the key. Revoking again keeps the first revoked_at. Returns None if the key is
+    unknown or belongs to a team the caller may not use."""
     api_key = (
         await session.execute(select(ApiKey).where(ApiKey.id == key_id).with_for_update(of=ApiKey))
     ).scalar_one_or_none()
-    if api_key is None:
+    if api_key is None or not may_use_team(api_key.team.name):
         return None
     if api_key.revoked_at is None:
         api_key.revoked_at = datetime.now(UTC)

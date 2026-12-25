@@ -285,11 +285,12 @@ Concepts come first (15-day plan in `01-curriculum.md`). Build start date: Vansh
 | 2 Nov 2026 | Offline-first (air-gapped) design | Matches YC RFS and regulated-industry needs; rare skill |
 | 3 Nov 2026 | Learn all concepts first in a 15-day plan | Vansham prefers full understanding before implementation |
 | 3 Nov 2026 | Add **connected mode** as a Version 2 item: one platform, two modes (air-gapped and connected) | Lets solo developers and small teams serve their own models over the internet; the core already fits, only install, certificates, ingress, abuse protection and setup weight differ; shows the design adapts to where it is installed |
+| 24 Dec 2026 | Stay on **Docker Compose** for v1; **k3s deferred** until a GPU machine, a second node or a site that requires Kubernetes ([decision record](decisions/k3s.md)) | The offline install, upgrade, rollback and zero-outbound test are proven on Compose; k3s would add about 1.6–2 GB of memory on a CPU-only 7.6 GiB WSL2 laptop and most of Phase 6 rebuilt, for features this machine cannot use yet |
  
 ## 18. Open questions (decide later)
 - Project name.
 - Python (FastAPI) or Go for the control plane and gateway?
-- v1 on k3s from the start, or Docker Compose first and k3s later? *(Also affects the light setup for connected mode.)*
+- v1 on k3s from the start, or Docker Compose first and k3s later? *(Also affects the light setup for connected mode.)* *Decided 24 Dec 2026: Compose for v1, k3s deferred; see the decisions log.*
 - Model file storage: plain disk or MinIO?
 - Which small models to use for development and demo?
 - Connected mode: how is the mode chosen (install flag, config file, or both)?
@@ -306,3 +307,4 @@ Concepts come first (15-day plan in `01-curriculum.md`). Build start date: Vansh
 |---|---|
 | 3 Nov 2026 | Document created from planning conversations (replaces the earlier scope doc) |
 | 3 Nov 2026 | Added connected mode (Version 2): summary, goal 7, new user type, key ideas (ingress/egress, platform mode), component J, request-flow note, tech stack row, hardware note, scope, v2 demo, build phase 8, decision, 3 open questions |
+| 24 Dec 2026 | Decisions log: Compose for v1, k3s deferred (decisions/k3s.md); open question on k3s marked decided |

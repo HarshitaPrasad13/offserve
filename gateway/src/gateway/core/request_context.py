@@ -5,6 +5,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from starlette.requests import Request
@@ -15,6 +16,8 @@ from gateway.core.errors import error_body
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 access_log = logging.getLogger("gateway.access")
 log = logging.getLogger("gateway")
+# Prometheus scrapes these every 15 s; an access line each would flood the log.
+NO_ACCESS_LOG = frozenset({"/metrics"})
 
 
 @dataclass
@@ -27,9 +30,22 @@ class RequestContext:
     model: str | None = None
     stream: bool | None = None
     ttft_ms: float | None = None
+    # time.monotonic() of the first and last streamed content chunk (not a usage-only chunk).
+    first_chunk_at: float | None = None
+    last_chunk_at: float | None = None
+    # True once the model server's stream ended normally (not broken, not abandoned).
+    stream_finished: bool = False
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     error_code: str | None = None
+    # During a rollout: "stable" or "canary", the side that answered (Phase 4 step 5).
+    rollout_side: str | None = None
+    # Called with each gap (seconds) between two streamed content chunks, as they are passed on.
+    # The metrics middleware sets it; the chat code never touches metrics itself.
+    on_chunk_gap: Callable[[float], None] | None = None
+    # How many times the request was sent again after the model server dropped it before
+    # answering (at most 1). Counted in gateway_upstream_retries_total.
+    upstream_retries: int = 0
 
     def set_usage(self, usage: object) -> None:
         if isinstance(usage, dict):
@@ -83,7 +99,8 @@ class RequestContextMiddleware:
             if not response_started:
                 await self._send_500(send_with_id)
         finally:
-            self._log_access(scope, ctx)
+            if scope["path"] not in NO_ACCESS_LOG:
+                self._log_access(scope, ctx)
 
     @staticmethod
     async def _send_500(send: Send) -> None:

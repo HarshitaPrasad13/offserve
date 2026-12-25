@@ -43,7 +43,8 @@ def create(
     burst: Burst = None,
     refill_per_second: RefillPerSecond = None,
 ) -> None:
-    """Create a team. Limits you leave out use the defaults (burst 20, refill 2/s)."""
+    """Create a team. Limits you leave out use the defaults (burst 20, refill 2/s, unless
+    CONTROLPLANE_DEFAULT_BURST or _REFILL_PER_SECOND in .env change them)."""
     team = call("POST", "/admin/teams", json={"name": name, **_limits(burst, refill_per_second)})
     typer.echo(f"created team {team['name']} ({_describe(team)})")
 

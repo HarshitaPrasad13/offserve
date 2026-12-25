@@ -109,7 +109,7 @@ async def test_rule_45_logs_of_a_version_never_deployed_say_not_deployed(
 
 
 async def test_rule_46_undeploy_stops_the_model(
-    client: AsyncClient, models_dir: Path, driver: FakeDriver, reconcile
+    client: AsyncClient, models_dir: Path, driver: FakeDriver, clock: FakeClock, reconcile
 ) -> None:
     await register_gpu_model(client, models_dir)
     await deploy(client, "qwen3-0.6b", "1")
@@ -117,13 +117,15 @@ async def test_rule_46_undeploy_stops_the_model(
     await reconcile()
 
     response = await undeploy(client, "qwen3-0.6b", "1")
-    stopping = await state_of(client, "qwen3-0.6b", "1")
+    draining = await state_of(client, "qwen3-0.6b", "1")
+    # A ready model drains first (Phase 4 drain rules 1 and 4): idle, it stops after 5 s.
+    clock.advance(seconds=5)
     await reconcile()
 
     assert response.status_code == 200
     assert response.json()["already_stopped"] is False
-    assert response.json()["deployment"]["state"] == "stopping"
-    assert stopping == "stopping"
+    assert response.json()["deployment"]["state"] == "draining"
+    assert draining == "draining"
     assert await state_of(client, "qwen3-0.6b", "1") == "stopped"
     assert driver.names() == []
 

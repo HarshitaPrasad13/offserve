@@ -13,6 +13,8 @@ class State(StrEnum):
     PENDING = "pending"
     LOADING = "loading"
     READY = "ready"
+    # Undeployed while serving: gets no new requests, finishes the running ones, then stops.
+    DRAINING = "draining"
     RESTARTING = "restarting"
     FAILED = "failed"
     STOPPING = "stopping"
@@ -31,7 +33,11 @@ ALLOWED_MOVES: dict[State, frozenset[State]] = {
     State.LOADING: frozenset(
         {State.READY, State.RESTARTING, State.FAILED, State.STOPPING, State.PENDING}
     ),
-    State.READY: frozenset({State.RESTARTING, State.FAILED, State.STOPPING, State.PENDING}),
+    State.READY: frozenset(
+        {State.RESTARTING, State.FAILED, State.DRAINING, State.STOPPING, State.PENDING}
+    ),
+    # Its running requests finished, its time ran out, or its container exited.
+    State.DRAINING: frozenset({State.STOPPING}),
     # Restarted, or the restart itself failed (wait again, or give up).
     State.RESTARTING: frozenset({State.LOADING, State.RESTARTING, State.FAILED, State.STOPPING}),
     # Only a new deploy or an undeploy changes a failed deployment.
@@ -42,7 +48,7 @@ ALLOWED_MOVES: dict[State, frozenset[State]] = {
 
 # States in which a deployment holds (or is about to hold) memory for its model.
 HOLDS_MEMORY = frozenset(
-    {State.PENDING, State.LOADING, State.READY, State.RESTARTING, State.STOPPING}
+    {State.PENDING, State.LOADING, State.READY, State.RESTARTING, State.DRAINING, State.STOPPING}
 )
 
 

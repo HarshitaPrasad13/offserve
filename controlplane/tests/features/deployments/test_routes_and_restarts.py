@@ -63,7 +63,9 @@ async def test_rule_53_failed_models_stay_in_the_routes_with_their_state(
         await reconcile()
         clock.advance(seconds=61)
 
-    assert await routes(client) == [{"model": "qwen3-0.6b", "state": "failed", "ready": []}]
+    assert await routes(client) == [
+        {"model": "qwen3-0.6b", "state": "failed", "ready": [], "split": None, "canary": None}
+    ]
 
 
 async def test_rule_54_two_ready_versions_of_one_name_are_both_listed(

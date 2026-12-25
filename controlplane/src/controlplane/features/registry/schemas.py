@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from controlplane.core.engines import engine_for_format
 from controlplane.core.names import ModelName, Version
+from controlplane.features.evals.schemas import EvalScore
 from controlplane.features.registry.models import ModelVersion
 from controlplane.features.registry.service import VerifyProblem
 
@@ -71,9 +72,12 @@ class ModelVersionDetail(ModelVersionItem):
     added_by: str
     files: list[ModelFileItem]
     deployment: DeploymentSummary | None
+    eval_score: EvalScore | None
 
     @classmethod
-    def of_version(cls, found: ModelVersion, deployment_state: str | None) -> "ModelVersionDetail":
+    def of_version(
+        cls, found: ModelVersion, deployment_state: str | None, eval_score: EvalScore | None = None
+    ) -> "ModelVersionDetail":
         return cls(
             **ModelVersionItem.of(found).model_dump(),
             description=found.model.description,
@@ -92,6 +96,7 @@ class ModelVersionDetail(ModelVersionItem):
                 for f in found.files
             ],
             deployment=DeploymentSummary(state=deployment_state) if deployment_state else None,
+            eval_score=eval_score,
         )
 
 

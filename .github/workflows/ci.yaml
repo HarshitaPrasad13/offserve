@@ -3,6 +3,10 @@ name: ci
 on:
   push:
   pull_request:
+  # Every Monday as well (Phase 5 step 6): the image scan then sees vulnerabilities published
+  # since the last push, even when the code has not changed.
+  schedule:
+    - cron: "17 3 * * 1"
 
 jobs:
   test:
@@ -42,3 +46,118 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest
+
+  # The scripts people run from the root of the project. A fresh checkout must be able to run
+  # them directly, so these steps check the file mode git stores, not a local chmod.
+  scripts:
+    name: scripts
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Rules 1 and 2: ./dev.sh help runs directly and prints its usage"
+        run: |
+          out="$(./dev.sh help)"
+          grep -qx 'Usage: ./dev.sh <command>' <<<"$out"
+      - name: "Rule 3: tests/e2e/smoke.sh is executable"
+        run: test -x tests/e2e/smoke.sh
+      - name: "dev.sh up --no-build (rules 1-8) and the Prometheus reload (Phase 3 step 7 rule 16)"
+        run: tests/e2e/dev-up-no-build.sh
+      - name: "Monitoring config, dashboard and alert rule tests (Phase 3 steps 2, 3, 6 and 7)"
+        run: tests/e2e/monitoring-config.sh
+      - name: "Safe rollouts config and docs (Phase 4 step 1 drain rule 17)"
+        run: tests/e2e/rollouts-config.sh
+      - name: "Named users: scripts and docs (Phase 5 step 1 rules 27, 28 and 30 to 32)"
+        run: tests/e2e/users-config.sh
+      - name: "smoke.sh picks a ready model and never deploys (smoke model rules 1 to 5)"
+        run: tests/e2e/smoke-config.sh
+      - name: "Audit log: .env upgrade, Compose user and known limits (Phase 5 step 2 rules 11, 12 and 19)"
+        run: tests/e2e/audit-config.sh
+      - name: "Internal tokens: .env, Compose, Prometheus token file and known limits (Phase 5 step 3)"
+        run: tests/e2e/endpoints-config.sh
+      - name: "Egress block: networks, ports and known limits (Phase 5 step 4 rules 1 to 5, 9 and 10)"
+        run: tests/e2e/egress-config.sh
+      - name: "Secret files: init, the .env upgrade, rotate, recovery, and git ignores secrets/ (Phase 5 step 5)"
+        run: tests/e2e/secrets-config.sh
+      # The HTTPS and scan checks read YAML files with PyYAML.
+      - name: "Install PyYAML if missing"
+        run: python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -q python3-yaml
+      - name: "HTTPS with a local CA: certificates, renewal, rotate tls/ca, Compose and config (Phase 5 step 6)"
+        run: tests/e2e/tls-config.sh
+      - name: "Image and secret scan: what blocks, exceptions, offline runs, this CI job (Phase 5 step 6)"
+        run: tests/e2e/scan-config.sh
+      - name: "Zero-outbound test: arguments, refusals, watcher and verdict on recorded inputs (Phase 6 step 1)"
+        run: tests/e2e/zero-outbound-config.sh
+      - name: "Offline bundle: inventory, refusals, contents, manifest, secret checks (Phase 6 step 2)"
+        run: tests/e2e/bundle-config.sh
+      - name: "Bundle signing: key, sign, verifier refusals, rotation (Phase 6 step 3)"
+        run: tests/e2e/signing-config.sh
+      - name: "Installer: two installs kept apart, refusals before any change (Phase 6 step 4)"
+        run: tests/e2e/install-config.sh
+      - name: "Live check: getting a test install ready for zero-outbound, memory check (Phase 6 step 4)"
+        run: tests/e2e/install-live-prepare-check.sh
+      - name: "Live check: its options (--from, --to, --admin, --bundles, --wifi-on) and refusals (v1.0.0 release)"
+        run: tests/e2e/install-live-args-check.sh
+      - name: "CPU benchmark: client, report maths, one version at a time, key handling (Phase 7 step 1)"
+        run: tests/e2e/bench-config.sh
+      - name: "Settings in .env: Compose passes them, fixed wiring, dev.sh warnings and early stop, docs (Phase 7)"
+        run: tests/e2e/settings-config.sh
+      - name: Install uv (examples/chat.py runs with it)
+        run: |
+          curl -LsSf https://astral.sh/uv/0.13.7/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: "examples/chat.py picks its model: OFFSERVE_MODEL or the first ready one (chat.py rules 1 to 7)"
+        run: tests/e2e/chat-example.sh
+      # The check runs the secrets service with images already here only (--pull never).
+      - name: "Load the Prometheus image for the secrets service check"
+        run: docker pull prom/prometheus:v3.17.0
+      - name: "Locked-down containers: users, read-only roots, per-service secrets, known limits (Phase 5 step 5)"
+        run: tests/e2e/hardening-config.sh
+      - name: "Metrics rule 11: known limits mark the gateway log flooding as fixed"
+        run: grep -q 'Fixed in Phase 3' docs/known-limits.md
+      - name: "Metrics rule 12: the gateway runs one worker, and known limits say metrics need it"
+        run: |
+          ! grep -q -- '--workers' gateway/Dockerfile
+          grep -qiE 'metrics.*(one|single) (gateway )?worker' docs/known-limits.md
+
+  # The image and secret scan (Phase 5 step 6, rules 26 to 33): fails the run on a CRITICAL or
+  # HIGH vulnerability with a fix in our images, or a secret in them or in the git files.
+  # Third-party images are not built here, so they are reported as skipped.
+  scan:
+    name: image scan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Install PyYAML if missing"
+        run: python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -q python3-yaml
+      - name: Build our three images
+        run: |
+          docker build -t offserve-gateway:latest gateway
+          docker build -t offserve-controlplane:latest -t offserve-migrate:latest controlplane
+      - name: Today's date (the cache key)
+        id: date
+        run: echo "today=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      # The database is about 155 MB to download: keep one copy a day. An older copy is
+      # restored on a new day, and Trivy downloads a fresh one only when it is due.
+      - name: Cache the Trivy database (one copy per date)
+        uses: actions/cache@v4
+        with:
+          path: .trivy-cache
+          key: trivy-db-${{ steps.date.outputs.today }}
+          restore-keys: trivy-db-
+      - name: "Scan with a fresh database (exits 1 if something blocks)"
+        env:
+          TRIVY_CACHE_DIR: ${{ github.workspace }}/.trivy-cache
+        run: ./dev.sh scan --update-db
+      - name: Keep the scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-report
+          path: reports/
+          if-no-files-found: ignore

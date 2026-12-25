@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for the whole stack. Needs `./dev.sh up`, .env, and the
-# Qwen3-0.6B files in MODELS_DIR/qwen3-0.6b (it registers and deploys them if needed).
+# End-to-end smoke test for the whole stack. Needs `./dev.sh up`, .env, a saved login of an
+# admin (`platform login`; the test creates teams), and a model that is already ready. It never
+# deploys or registers anything.
+#   tests/e2e/smoke.sh                        # the first ready model in `platform status`
+#   MODEL=qwen3-0.6b-gguf tests/e2e/smoke.sh  # a ready version of this model
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-GATEWAY="${OFFSERVE_GATEWAY_URL:-http://localhost:8000}"
-MODEL="qwen3-0.6b"
+GATEWAY="${OFFSERVE_GATEWAY_URL:-https://localhost:8000}"
+MODEL="${MODEL:-}"
 FAILED=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -15,10 +18,12 @@ if [[ ! -f .env ]]; then
   echo "No .env found. Run ./dev.sh init and ./dev.sh up first." >&2
   exit 1
 fi
-PLATFORM_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)"
 CONTROLPLANE_PORT="$(grep '^CONTROLPLANE_PORT=' .env | cut -d= -f2- || true)"
-PLATFORM_URL="http://127.0.0.1:${CONTROLPLANE_PORT:-8080}"
-export PLATFORM_ADMIN_TOKEN PLATFORM_URL
+PLATFORM_URL="https://127.0.0.1:${CONTROLPLANE_PORT:-8080}"
+# Phase 5 step 6: HTTPS only, trusting only the local CA (never -k).
+PLATFORM_CA_FILE="$PWD/certs/ca.crt"
+export PLATFORM_URL PLATFORM_CA_FILE
+curl() { command curl --cacert "$PLATFORM_CA_FILE" "$@"; }
 
 pass() { echo "PASS  $1"; }
 fail() {
@@ -73,20 +78,30 @@ chat_body() {
     "$1" "$2" "$3"
 }
 
+# Uses your own saved login: no password or admin token is read by this script.
+if ! platform users list >/dev/null 2>"$TMP/login.err"; then
+  cat "$TMP/login.err" >&2
+  echo "run platform login first (as an admin)" >&2
+  exit 1
+fi
+
+# The model to chat with: the first ready one, or a ready version of MODEL. Columns of
+# `platform status`: MODEL VERSION ENGINE STATE ...
+ready="$(platform status | awk -v want="$MODEL" \
+  'NR > 1 && $4 == "ready" && (want == "" || $1 == want) { print $1 ":" $2; exit }')"
+if [[ -z "$ready" && -z "$MODEL" ]]; then
+  echo "no ready model; deploy one or set MODEL=NAME" >&2
+  exit 1
+elif [[ -z "$ready" ]]; then
+  echo "$MODEL has no ready version; run platform deploy NAME:VERSION --wait first" >&2
+  exit 1
+fi
+MODEL="${ready%:*}"
+echo "using model $ready"
+
 suffix="$(openssl rand -hex 4)"
 
 check "gateway /healthz" 200 "$(status GET /healthz)"
-
-# The model must be registered and ready. Both steps do nothing if that is already true.
-if ! platform model show "$MODEL:1" >/dev/null 2>&1; then
-  platform model add "$MODEL" --name "$MODEL" --version 1 --license apache-2.0 >/dev/null
-fi
-if platform deploy "$MODEL:1" --wait --timeout 10m >/dev/null; then
-  pass "deploy $MODEL:1 --wait"
-else
-  fail "deploy $MODEL:1 --wait"
-  exit 1
-fi
 
 read -r KEY KEY_ID < <(create_key "smoke-$suffix") || {
   fail "create key with the CLI"

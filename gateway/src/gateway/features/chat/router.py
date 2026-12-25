@@ -49,4 +49,6 @@ async def chat_completions(request: Request, key: KeyRecord = Depends(require_ke
         )
 
     lease = state.balancer.acquire(route)
+    if route.canary is not None:
+        ctx.rollout_side = "canary" if lease.copy.version == route.canary else "stable"
     return await forward_chat(state.upstream, lease, body, chat.stream, ctx)

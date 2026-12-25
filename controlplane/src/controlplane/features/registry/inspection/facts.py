@@ -7,6 +7,8 @@ from enum import StrEnum
 class ModelFormat(StrEnum):
     SAFETENSORS = "safetensors"
     GGUF = "gguf"
+    # A fake engine file (`*.fake.json`), for testing rollouts (Phase 4 step 5).
+    FAKE = "fake"
 
 
 @dataclass(frozen=True)

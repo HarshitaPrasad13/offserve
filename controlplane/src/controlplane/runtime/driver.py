@@ -26,12 +26,29 @@ class ContainerSpec:
     mounts: tuple[Mount, ...] = ()
     network_alias: str = ""
     gpu: bool = False
+    # Locked down (Phase 5 step 5, rule 20): run as this "uid:gid" instead of the image's user,
+    # with a read-only root (only `tmpfs` folders writable, in memory), no way to gain
+    # privileges, and these Linux capabilities dropped. The defaults leave the image as it is.
+    user: str | None = None
+    read_only: bool = False
+    tmpfs: tuple[str, ...] = ()
+    no_new_privileges: bool = False
+    cap_drop: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class ContainerStatus:
     running: bool
     exit_code: int | None
+
+
+@dataclass(frozen=True)
+class NetworkMove:
+    """A model container that was also on other networks and now is on its own only."""
+
+    container: str
+    left: tuple[str, ...]
+    network: str
 
 
 class StartFailed(Exception):
@@ -53,3 +70,7 @@ class RuntimeDriver(Protocol):
 
     async def managed_deployment_ids(self) -> set[str]:
         """Deployment IDs of every container this platform started (found by label)."""
+
+    async def isolate(self, deployment_id: str) -> NetworkMove | None:
+        """Make sure the deployment's container is on the model network only, under the same
+        name, without restarting it. Returns what was moved, or None if nothing was."""
