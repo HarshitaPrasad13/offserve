@@ -70,9 +70,18 @@ the images were kept, and the user's own install was unchanged at the end.
 **Afterwards:** the temporary admin `claude-temp10` was disabled in the user's own install (a new
 login with it is refused with 401), and its password file was deleted.
 
+**A check that followed the old wording.** After the release notes were merged into `main`, CI
+(GitHub's automatic checks) failed on the last check of the installer's offline test: it looked
+for the words "same commit" in the known limit about the upgrade test, and the new wording says
+instead that rc.7 and 1.0.0 come from different commits with no database change between them.
+The check now looks for that limit by its title and for the sentence "no database migration
+changed", so it still fails if the limit is removed. All 21 offline checks that CI runs pass.
+The v1.0.0 tag and the bundle are not touched.
+
 ### Files changed
 - `docs/inventory.md`: a "v1.0.0 release" section with the bundle's and the verifier's SHA-256, the key fingerprint, the size and the commit.
 - `docs/known-limits.md`: the upgrade-test limit now names the v1.0.0 check (rc.7 to 1.0.0, no database change between them).
+- `tests/e2e/install-config.sh`: its check of that limit follows the new wording.
 
 ---
 

@@ -514,8 +514,9 @@ for limit in "A rebuild needs internet" "Golden datasets are read from the repos
   check "rule 32: known limits mark \"$limit\" as fixed" yes \
     "$(grep -qiE "^- \*\*Fixed in Phase 6: $limit" docs/known-limits.md && echo yes || echo no)"
 done
-check "known limits: the same-commit upgrade test is written down" yes \
-  "$(grep -q 'same commit' docs/known-limits.md && echo yes || echo no)"
+check "known limits: the upgrade test with no database change is written down" yes \
+  "$(grep -qE '^- \*\*The upgrade test does not cover a real database change\.\*\*.*no database migration changed' \
+    docs/known-limits.md && echo yes || echo no)"
 
 if [[ "$FAILED" -ne 0 ]]; then
   echo "install-config: FAILED"
