@@ -75,6 +75,23 @@ signature fits in the tar's end padding), SHA-256
 The CLI's wheels were downloaded once with `./dev.sh bundle --fetch-wheels` (15 files, 2.4 MB, from
 files.pythonhosted.org) into `~/.cache/offserve-bundle/wheels/`.
 
+## The v1.0.0 release (Phase 7)
+
+The bundle given to sites for v1.0.0. A site checks the first two codes below through a separate
+channel before trusting it (`docs/signing.md`).
+
+| What | Value |
+| --- | --- |
+| Signing key fingerprint | `79cc736b58dfc384ed7db5df78ba3c3c2651b1955a8f3c3ea62cde57ee82c7b9` (the key made on 2026-12-23) |
+| Verifier `offserve-1.0.0.verify.sh`, SHA-256 | `8fbeb125dfe300e867d374bbaa82559843a5a04452359e777237dc27736f5495` (the same as for rc.2 to rc.7: same key, same verifier program) |
+| Bundle `offserve-1.0.0.tar`, signed, SHA-256 | `0940372f0d7b46ce0888f3b5af65f2e3e75b4ad383812f13ae2cc3c6a602fd5b` |
+| Size (before and after signing) | 2,817,167,360 bytes (2.8 GB) |
+| Before signing, SHA-256 | `03834a78da17c92c57f90c1236a0a526b56f38a81ccc8b5b42141d7f91714f31` |
+| Built from | commit `f6ba89e` (tag `v1.0.0`), not dirty, on 2026-12-24, in 5 min 35 s |
+| Files checked by the verifier | 393 |
+| Trivy database inside | 2026-12-23 |
+| Upgrade tested from | `offserve-1.0.0-rc.7.tar` (signed 2026-12-24) |
+
 ## Measured numbers
 
 All on the hardware above, with the model deployed with the default `--max-model-len` 2048.

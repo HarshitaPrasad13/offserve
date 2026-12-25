@@ -6,6 +6,76 @@ and which files changed. The newest entry is at the top. The rules for writing e
 
 ---
 
+## Release v1.0.0: the signed bundle, its live check and its codes
+
+**Date and time:** 2026-12-25 19:38 IST
+
+### What the user wanted
+The user wanted to release offserve v1.0.0 (Phase 7, the last step): one signed offline bundle,
+`offserve-1.0.0.tar`, that a site can trust and install with no internet. Before signing it, the
+whole live check was to be rehearsed with a throwaway test key, nothing skipped (the
+zero-outbound test and the scan included), so that a bundle that fails is never signed. Then the
+user would sign the real bundle, run the install, upgrade from 1.0.0-rc.7, rollback and second
+upgrade with Wi-Fi off, and the rest (zero-outbound, scan, uninstall, purge) would be run with
+Wi-Fi on. The user's own install had to stay unchanged throughout. The codes a site needs (the
+bundle's SHA-256, the verifier's SHA-256 and the key fingerprint) were to be written down, and
+the temporary admin used for the check removed at the end.
+
+### What changed
+No program changed in this step; this entry records how v1.0.0 was checked and what was given
+out. (The one change needed on the way, the live check's new options, has its own entry below.)
+
+**The v1.0.0 bundle.** Built from commit `f6ba89e` (the commit tagged `v1.0.0`), signed by the
+user with the offserve signing key:
+
+| What | Value |
+| --- | --- |
+| Signing key fingerprint | `79cc736b58dfc384ed7db5df78ba3c3c2651b1955a8f3c3ea62cde57ee82c7b9` |
+| Verifier `offserve-1.0.0.verify.sh`, SHA-256 | `8fbeb125dfe300e867d374bbaa82559843a5a04452359e777237dc27736f5495` |
+| Bundle `offserve-1.0.0.tar`, signed, SHA-256 | `0940372f0d7b46ce0888f3b5af65f2e3e75b4ad383812f13ae2cc3c6a602fd5b` |
+| Size | 2,817,167,360 bytes (2.8 GB); 393 files checked by the verifier |
+
+The verifier's SHA-256 is the same as for rc.2 to rc.7, because the key and the verifier program
+did not change. A site checks the fingerprint and the verifier's SHA-256 with us through a
+separate channel (a phone call, paper), as `docs/signing.md` says.
+
+**The rehearsal (Wi-Fi on, test key).** A test copy of 1.0.0 was built from the same commit and
+signed with a throwaway key made with openssl in a temporary folder. The real verifier refused
+it, as it must. The live check then ran through the real verifier and installer, with the real
+script and `--wifi-on`, which skips only the "Wi-Fi must be off" check:
+
+- install 1.0.0-rc.7 (the real signed bundle) as a separate test install (`offserve-t`), upgrade
+  to the test 1.0.0, roll back, upgrade again: 60 of 60 checks passed, the two `.env` settings
+  were kept each time;
+- then the zero-outbound test (10 minutes: 0 outbound attempts from 8 containers),
+  `./dev.sh scan` in the install folder, uninstall and purge: 32 of 32 passed.
+
+An earlier practice run from the commit before had passed as well. Only after this did the test
+key and test copies get deleted and the real bundle get built.
+
+**Wi-Fi off (run by the user, 2026-12-25): 60 of 60 checks passed.** The rc.7 verifier checked
+357 files and the 1.0.0 verifier 393, both signed by `79cc736b…c7b9`. The install of rc.7, a chat
+with a new team's key, the upgrade to 1.0.0, the rollback to rc.7 (which waited for
+`Ready again: qwen3-0.6b-gguf:1` before saying `Rolled back`) and the second upgrade all worked
+with no internet. Users, the team, the key, the models, the audit chain and the `.env` settings
+were kept each time, and the user's own install was unchanged.
+
+**Wi-Fi on afterwards: 32 of 32 checks passed.** WSL had at least 4.63 GiB of memory free before
+each deploy and before the zero-outbound test. The zero-outbound test saw both of its test probes
+(so it was really watching) and **0 outbound attempts from 8 containers in 10 minutes**;
+`./dev.sh scan` passed in the 1.0.0 install folder (the bug of rc.6 and rc.7 is gone). Uninstall
+kept the data, purge removed every container, volume, network and the folder of `offserve-t`,
+the images were kept, and the user's own install was unchanged at the end.
+
+**Afterwards:** the temporary admin `claude-temp10` was disabled in the user's own install (a new
+login with it is refused with 401), and its password file was deleted.
+
+### Files changed
+- `docs/inventory.md`: a "v1.0.0 release" section with the bundle's and the verifier's SHA-256, the key fingerprint, the size and the commit.
+- `docs/known-limits.md`: the upgrade-test limit now names the v1.0.0 check (rc.7 to 1.0.0, no database change between them).
+
+---
+
 ## The installer's live check takes its versions and admin as options
 
 **Date and time:** 2026-12-24 22:27 IST
